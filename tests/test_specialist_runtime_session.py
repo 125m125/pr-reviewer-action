@@ -1446,6 +1446,19 @@ def test_review_threads_are_hidden_until_explicitly_assigned():
     assert "review_thread_state" in session._cumulative_checkpoint_payload()["latest_checkpoint"]
 
 
+def test_historical_reassessment_asks_for_material_corrections_even_if_reviewer_replied_last():
+    session = make_session([])
+    session.apply_review_thread_feedback(({
+        "target": "H1", "path": "a.py", "line": 1, "thread_id": "T1",
+        "head_sha": "a" * 40, "comments": [{"body": "A historical claim"}],
+        "discussion_complete": True,
+    },))
+    prompt = session.conversation.events[-1]["content"]
+    assert "materially changes your previous answer" in prompt
+    assert "even if you were the last to reply" in prompt
+    assert "Leave update empty if you have nothing substantive to add" in prompt
+
+
 @pytest.mark.parametrize("via_anchor", [False, True])
 def test_historical_retrieval_only_opens_shared_evidence_for_current_thread(via_anchor):
     from pr_reviewer.specialist_runtime.evidence import EvidenceProvenance
