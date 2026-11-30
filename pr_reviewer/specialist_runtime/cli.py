@@ -194,7 +194,9 @@ _ROLE_SYSTEM = {
         "than scheduling another exploration."
         " Coverage means investigation complete, not defect-free code. An active "
         "finding or failing test does not by itself justify another attempt. "
-        "Schedule only a concrete unanswered evidence question, never a task to "
+        "Choose one concrete unanswered evidence question per follow-up, with the smallest "
+        "source check that could answer it. Do not bundle separate questions in the reason. "
+        "Do not schedule a task to "
         "fix a reported defect, wait for a fix, or prove the corrected tests pass."
     ),
     "critic": (

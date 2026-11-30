@@ -6917,6 +6917,12 @@ class SpecialistSession:
                 for action in self.obligation_assessments.assessment(target).next_actions
             )
             source_reminder = self._external_source_reminder() if next_actions else ""
+            question_rule = (
+                "Work on one concrete unanswered question from the selected scope. "
+                "Record the answer before investigating anything else: once evidence answers "
+                "the question, supports a defect, or identifies a concrete blocker, record the "
+                "outcome and stop. Do not recheck unrelated code or continue after sufficient evidence."
+            )
             self._continuation_scope = (
                 " Continue only the latest controller-selected gaps: "
                 + json.dumps([target for value in normalized
@@ -6927,7 +6933,8 @@ class SpecialistSession:
                 "(or obligation_updates in the requested checkpoint). If the answer is already "
                 "known, use retained evidence without rereading completed work. Then stop issuing tools; the controller will "
                 "request a checkpoint. Do not reopen other gaps, repeat completed checks, "
-                "or resubmit active candidates. Resuming after compaction does not expand this task."
+                "or resubmit active candidates. Resuming after compaction does not expand this task. "
+                + question_rule
                 + source_reminder
             )
             self.conversation.add_user(
@@ -6949,7 +6956,8 @@ class SpecialistSession:
                 "with a brief response; the controller will request a checkpoint. If not recorded "
                 "via tool, include the outcome in that checkpoint's obligation_updates. Other obligations remain "
                 "controller-owned: do not reopen or resolve them during this follow-up. "
-                "An active finding does not prevent completion of the selected investigation."
+                "An active finding does not prevent completion of the selected investigation. "
+                + question_rule
                 + source_reminder
             )
             self.obligation_assessments.consume_next_actions(normalized)

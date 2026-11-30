@@ -1011,7 +1011,62 @@ def test_timeout_after_thread_create_reconciles_by_fingerprint(tmp_path):
     assert any(item["operation"] == "reconcile_add_review_thread" for item in result["journal"])
 
 
-def test_timeout_after_pending_review_create_reconciles_by_run_marker(tmp_path):
+@pytest.mark.parametrize("head_changes", [False, True])
+@pytest.mark.parametrize("draft_marker", [None, "", "c" * 32])
+def test_pending_review_conflict_falls_back_without_touching_the_draft(tmp_path, head_changes, draft_marker):
+    class ConflictingDraftClient(_FakeClient):
+        def create_pending_review(self, *args):
+            self.calls.append(("pending", *args))
+            raise RuntimeError("gh: User can only have one pending review per pull request\n")
+
+        def query_pr_identity(self, repo, pr_number):
+            result = super().query_pr_identity(repo, pr_number)
+            if head_changes and any(call[0] == "pending" for call in self.calls):
+                result["head_ref_oid"] = "b" * 40
+            return result
+
+        def upsert_general_comment(self, repo, pr_number, prior, body):
+            result = super().upsert_general_comment(repo, pr_number, prior, body)
+            self.managed_state["fallback_comments"] = [{**result, "body": body}]
+            return result
+
+    draft_text = "Private draft text"
+    client = ConflictingDraftClient({
+        "reviews": [] if draft_marker is None else [{
+            "id": "PRR_pending", "url": _review_url(77), "state": "PENDING",
+            "body": (f"<!-- ai-pr-reviewer-specialist:{draft_marker}:event=COMMENT -->\n" if draft_marker else "")
+                    + draft_text,
+            "commit": {"oid": "b" * 40},
+        }],
+    })
+    kwargs = dict(mode="review_verdict", verdict="request_changes", notes=(_note(),))
+    state, _ = _publish(tmp_path, client, **kwargs)
+    diagnostic = state["pending_review_conflict"]
+    assert diagnostic["visibility"] == ("not_visible" if draft_marker is None else "visible")
+    assert diagnostic["drafts"] == ([] if draft_marker is None else [{
+        "id": "PRR_pending", "url": _review_url(77), "commit_sha": "b" * 40,
+        "managed_publication_id": draft_marker or None,
+    }])
+    assert draft_text not in json.dumps(state)
+    assert not state["review_completed"]
+    assert not any(call[0] in {"add", "submit", "dismiss", "minimize"} for call in client.calls)
+    if head_changes:
+        assert "fallback_comment" not in state
+        assert not any(call[0] == "general" for call in client.calls)
+    else:
+        assert state["fallback_comment"]["url"] == _issue_url(902)
+        assert state["publication_errors"] == []
+        body = next(call[-1] for call in client.calls if call[0] == "general")
+        assert "Sparse handoff" in body and "Detailed claim" in body
+        assert "No native review" in body
+        assert f"https://github.com/owner/repo/blob/{'a' * 40}/a.py#L6" in body
+        retried, _ = _publish(tmp_path, client, **kwargs)
+        assert retried["fallback_comment"] == state["fallback_comment"]
+        assert sum(call[0] == "general" for call in client.calls) == 1
+
+
+@pytest.mark.parametrize("pending_conflict", [False, True])
+def test_pending_review_create_reconciles_by_run_marker(tmp_path, pending_conflict):
     head_sha = "a" * 40
 
     class AmbiguousPendingClient(_FakeClient):
@@ -1038,6 +1093,8 @@ def test_timeout_after_pending_review_create_reconciles_by_run_marker(tmp_path):
         def create_pending_review(self, pull_request_id, received_sha, body):
             self.calls.append(("pending", pull_request_id, received_sha, body))
             self.pending_body = body
+            if pending_conflict:
+                raise RuntimeError("gh: User can only have one pending review per pull request")
             raise TimeoutError("server committed before timeout")
 
     client = AmbiguousPendingClient()
@@ -1048,6 +1105,9 @@ def test_timeout_after_pending_review_create_reconciles_by_run_marker(tmp_path):
     submit = [call for call in client.calls if call[0] == "submit"][0]
     assert submit[1] == "review-timeout"
     assert any(item["operation"] == "reconcile_create_pending_review" for item in result["journal"])
+    if pending_conflict:
+        assert result["publication_errors"] == []
+        assert "fallback_comment" not in result
 
 
 def test_timeout_after_submit_reconciles_by_owned_review_marker(tmp_path):
@@ -2588,6 +2648,13 @@ def test_managed_state_paginates_threads_comments_and_thread_comments(monkeypatc
                 "viewerDidAuthor": page is not None,
                 "author": {"login": "bot" if page is not None else "human"},
             }]
+            nodes.append({
+                "databaseId": 303 if page is None else 404,
+                "url": _issue_url(303 if page is None else 404),
+                "body": f"<!-- ai-pr-reviewer-specialist:{'a' * 32}:event=FALLBACK -->\nHandoff",
+                "viewerDidAuthor": page is not None,
+                "author": {"login": "bot" if page is not None else "human"},
+            })
             return {"data": {"node": {"comments": _connection(
                 nodes, has_next=page is None, cursor="ic1" if page is None else None
             )}}}
@@ -2602,6 +2669,7 @@ def test_managed_state_paginates_threads_comments_and_thread_comments(monkeypatc
     assert [item["fingerprint"] for item in state["threads"]] == ["fp-page2"]
     assert state["threads"][0]["generation"] == 1
     assert [item["fingerprint"] for item in state["general_comments"]] == ["fp-general"]
+    assert [item["id"] for item in state["fallback_comments"]] == [404]
     assert state["changed_files"] == ("a.py",)
     assert state["changed_files_complete"] is True
     assert sum("ManagedReviewThreads" in query for query, _ in calls) == 2

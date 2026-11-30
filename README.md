@@ -942,6 +942,11 @@ The action supports three publish modes via the `publish_mode` input:
 | 📝 `review_comment` | Submits a non-blocking native PR review comment via `gh pr review --comment`. | 🟢 None — review comments don't affect status checks |
 | ⚖️ `review_verdict` | Submits a native PR review verdict (`approve` or `request_changes`) via `gh pr review`. Affects branch protection and status checks. | 🔴 Yes — counts as a real review |
 
+If a pending GitHub review blocks native specialist publication and cannot be
+resumed for this run, the action leaves that draft alone and publishes the handoff
+and findings as a regular PR comment. This fallback does not create a native
+verdict or apply inline suggestions; the artifact records `published_fallback`.
+
 ### 🔑 Permissions per publish mode
 
 Each publish mode requires different GitHub token permissions in your workflow:

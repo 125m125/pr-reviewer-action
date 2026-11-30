@@ -8337,6 +8337,7 @@ def test_coverage_feedback_resumes_same_conversation_and_budget():
     assert second.budget.tool_calls == 2
     assert gateway.requests[2].messages_contain("tests/test_a.py") is False
     assert gateway.requests[2].messages_contain("a.py") is True
+    assert gateway.requests[2].messages_contain("Record the answer before investigating anything else")
     assert all(request.deadline_at == session.lease.deadline_at for request in gateway.requests)
 
 

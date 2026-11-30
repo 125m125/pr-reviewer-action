@@ -66,6 +66,11 @@ _OWN_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 _FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,160}$")
+_FALLBACK_MARKER_RE = re.compile(r"<!-- ai-pr-reviewer-specialist:[0-9a-f]{32}:event=FALLBACK -->")
+_NATIVE_PUBLICATION_MARKER_RE = re.compile(
+    r"<!-- ai-pr-reviewer-specialist:([0-9a-f]{32}):event=(?:COMMENT|APPROVE|REQUEST_CHANGES) -->"
+)
+_PENDING_REVIEW_CONFLICT = "user can only have one pending review per pull request"
 
 
 @dataclass(frozen=True)
@@ -770,6 +775,33 @@ def _publication_marker(publication_id: str, event: str) -> str:
     return f"<!-- ai-pr-reviewer-specialist:{publication_id}:event={event} -->"
 
 
+def _pending_review_conflict_diagnostic(
+    managed: object, publication_id: str,
+) -> dict[str, Any]:
+    drafts = []
+    if isinstance(managed, Mapping):
+        for review in managed.get("reviews", ()):
+            if not isinstance(review, Mapping) or review.get("state") != "PENDING":
+                continue
+            commit = review.get("commit")
+            oid = str(commit.get("oid") or "") if isinstance(commit, Mapping) else ""
+            marker = _NATIVE_PUBLICATION_MARKER_RE.fullmatch(
+                str(review.get("body") or "").partition("\n")[0],
+            )
+            drafts.append({
+                "id": review.get("id"),
+                "url": _canonical_github_result_url(review.get("url")),
+                "commit_sha": oid if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid) else None,
+                "managed_publication_id": marker.group(1) if marker else None,
+            })
+    return {
+        "requested_publication_id": publication_id,
+        "visibility": "lookup_failed" if not isinstance(managed, Mapping)
+        else "visible" if drafts else "not_visible",
+        "drafts": drafts,
+    }
+
+
 def _concern_inventory(children: Iterable[tuple[str, str]]) -> str:
     encoded = json.dumps(sorted(children), separators=(",", ":"), ensure_ascii=True)
     return "<!-- ai-pr-review-block-inventory:" + hashlib.sha256(encoded.encode()).hexdigest() + " -->"
@@ -1432,10 +1464,11 @@ class GitHubReviewPublisher:
 
         pull_request_id = str(managed.get("pull_request_id") or "")
         review_marker = _publication_marker(publication_id, desired_event)
-        review_body = (
-            review_marker + "\n" + _handoff_body(handoff, artifact_links)
+        handoff_body = (
+            _handoff_body(handoff, artifact_links)
             + f"\n\nReviewed head: `{head_sha}` · Scope: {approval_policy.effective_scope}."
         )
+        review_body = review_marker + "\n" + handoff_body
         receipt = assessment_receipt(review_thread_assessments)
         if receipt:
             review_body += "\n\n" + receipt
@@ -1526,7 +1559,9 @@ class GitHubReviewPublisher:
             and review_marker in str(item.get("body") or "")
         ), None)
         review_operation = "resume_pending_review" if review is not None else "create_pending_review"
+        conflict = None
         if review is None:
+            error_start = len(self._errors)
             review = self._call(
                 "create_pending_review",
                 self.client.create_pending_review,
@@ -1534,6 +1569,10 @@ class GitHubReviewPublisher:
                 head_sha,
                 review_marker,
             )
+            conflict = next((
+                error for error in self._errors[error_start:]
+                if _PENDING_REVIEW_CONFLICT in error["error"].casefold()
+            ), None)
             if review is not None and not _valid_pending_review(review, review_marker):
                 self._errors.append({
                     "operation": "create_pending_review",
@@ -1548,6 +1587,10 @@ class GitHubReviewPublisher:
                 pr_number,
                 retry_safe=True,
             )
+            if conflict is not None:
+                state["pending_review_conflict"] = _pending_review_conflict_diagnostic(
+                    reconciled, publication_id,
+                )
             if isinstance(reconciled, Mapping):
                 review = next((
                     item
@@ -1558,6 +1601,13 @@ class GitHubReviewPublisher:
                 ), None)
                 if review is not None:
                     review_operation = "reconcile_create_pending_review"
+                elif conflict is not None and reconciled.get("head_ref_oid") == head_sha:
+                    self._publish_pending_conflict_fallback(
+                        state, reconciled, identity_method, conflict, handoff_body,
+                        tuple(note for source, note in zip(notes_snapshot, normalized)
+                              if source.kind == ReviewNoteKind.FINDING),
+                        safe_run_url,
+                    )
         if review is not None and not _valid_pending_review(review, review_marker):
             self._errors.append({
                 "operation": review_operation,
@@ -1740,6 +1790,8 @@ class GitHubReviewPublisher:
                     reconciled_submission = submitted is not None
             if isinstance(submitted, Mapping):
                 state["review_completed"] = True
+                if conflict is not None and review_operation == "reconcile_create_pending_review":
+                    self._errors.remove(conflict)
                 state["review"] = {
                     "id": review_id,
                     "url": submitted.get("url"),
@@ -1771,6 +1823,63 @@ class GitHubReviewPublisher:
         state["notes"].sort(key=lambda item: str(item.get("fingerprint", "")))
         self._write_state(state)
         return state
+
+    def _publish_pending_conflict_fallback(
+        self, state, managed, identity_method, conflict, handoff_body, findings, safe_run_url,
+    ) -> None:
+        repo, pr_number, head = state["repo"], state["pr_number"], state["head_sha"]
+        marker = _publication_marker(state["publication_id"], "FALLBACK")
+        # Only reuse a comment whose author and PR were verified by the live scan.
+        published = next((
+            item for item in managed.get("fallback_comments", ())
+            if _valid_comment_result(item) and str(item.get("body", "")).startswith(marker + "\n")
+        ), None)
+        if published is None:
+            body = (
+                marker + "\n\n"
+                "> GitHub already has a pending review for this account. "
+                "No native review, inline suggestions, or approval state was published.\n\n"
+                + handoff_body
+            )
+            github_host = urlsplit(safe_run_url).netloc if safe_run_url else "github.com"
+            if safe_run_url:
+                body += f"\n\n[Workflow run and structured review artifact](<{safe_run_url}>)"
+            if findings:
+                body += "\n\n### Findings"
+            for finding in findings:
+                anchor = finding.anchor
+                location = ""
+                if anchor:
+                    path = quote(anchor.path, safe="/")
+                    line = f"#L{anchor.line}" if anchor.line is not None else ""
+                    location = f"\n\n[Source at reviewed commit](<https://{github_host}/{repo}/blob/{head}/{path}{line}>)"
+                markdown = re.sub(r"(?im)^([ \t]*```+)suggestion\b", r"\1", finding.markdown)
+                section = "\n\n---\n\n" + markdown + location
+                if len((body + section).encode("utf-8")) > 60_000:
+                    body += "\n\nAdditional findings are available in the structured review artifact."
+                    break
+                body += section
+            live = self._call("fallback_live_identity", identity_method, repo, pr_number, retry_safe=True)
+            if not isinstance(live, Mapping) or live.get("head_ref_oid") != head:
+                self._errors.append({
+                    "operation": "fallback_live_identity",
+                    "error": "live pull request head could not be confirmed before fallback publication",
+                })
+                return
+            published = self._call(
+                "publish_fallback_comment", self.client.upsert_general_comment, repo, pr_number, None, body,
+            )
+        if not _valid_comment_result(published):
+            self._errors.append({
+                "operation": "publish_fallback_comment", "error": "fallback comment was not confirmed",
+            })
+            return
+        state["fallback_comment"] = {"id": published["id"], "url": published["url"]}
+        self._errors.remove(conflict)
+        state.setdefault("publication_warnings", []).append({
+            **conflict, "fallback_comment_url": published["url"],
+        })
+        self._checkpoint(state, "publish_fallback_comment", published)
 
     def _historical_decision(self, state, record, repo, pr_number, head_sha, *, association):
         snapshot = record["snapshot"]
@@ -2034,7 +2143,7 @@ _MANAGED_REVIEWS_QUERY = """
 query ManagedReviews($pullRequestId: ID!, $cursor: String) {
   node(id: $pullRequestId) { ... on PullRequest {
     reviews(first: 100, after: $cursor) {
-      nodes { id url body state isMinimized viewerDidAuthor author { login } }
+      nodes { id url body state isMinimized viewerDidAuthor author { login } commit { oid } }
       pageInfo { hasNextPage endCursor }
     }
   } }
@@ -2732,6 +2841,7 @@ class GhReviewClient:
             label="pull request comments",
         )
         general = []
+        fallback_comments = []
         handoff_comments = []
         general_answered: set[str] = set()
         general_answered_identities: set[str] = set()
@@ -2748,6 +2858,11 @@ class GhReviewClient:
                 handoff_comments.append({
                     "node_id": node.get("id"),
                     "is_minimized": node.get("isMinimized") is True,
+                })
+            if owned and isinstance(body, str) and _FALLBACK_MARKER_RE.fullmatch(body.partition("\n")[0]):
+                fallback_comments.append({
+                    **self._validated_issue_comment(node, label="fallback review comment"),
+                    "body": body,
                 })
             if answer is not None and owned:
                 if all(answer.group(index) is not None for index in (2, 3, 4)):
@@ -2850,6 +2965,7 @@ class GhReviewClient:
             "viewer_login": viewer_login,
             "threads": threads,
             "general_comments": general,
+            "fallback_comments": fallback_comments,
             "handoff_comments": handoff_comments,
             "general_answered_fingerprints": tuple(sorted(general_answered)),
             "general_answered_identities": tuple(sorted(general_answered_identities)),
