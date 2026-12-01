@@ -70,6 +70,7 @@ _FALLBACK_MARKER_RE = re.compile(r"<!-- ai-pr-reviewer-specialist:[0-9a-f]{32}:e
 _NATIVE_PUBLICATION_MARKER_RE = re.compile(
     r"<!-- ai-pr-reviewer-specialist:([0-9a-f]{32}):event=(?:COMMENT|APPROVE|REQUEST_CHANGES) -->"
 )
+_DRAFT_RUN_MARKER_RE = re.compile(r"<!-- ai-pr-reviewer-run:([1-9][0-9]{0,19}):([1-9][0-9]{0,9}) -->")
 _PENDING_REVIEW_CONFLICT = "user can only have one pending review per pull request"
 
 
@@ -135,6 +136,8 @@ class ReviewPublishClient(Protocol):
     def create_pending_review(
         self, pull_request_id: str, head_sha: str, body: str
     ) -> Mapping[str, Any]: ...
+    def get_workflow_attempt(self, repo: str, run_id: int, attempt: int) -> Any: ...
+    def delete_pending_review(self, repo: str, pr_number: int, review_id: int) -> None: ...
     def add_review_thread(self, variables: Mapping[str, Any]) -> Mapping[str, Any]: ...
     def submit_review(self, review_id: str, event: str, body: str) -> Mapping[str, Any]: ...
     def minimize_comment(self, node_id: str, classifier: str) -> Mapping[str, Any]: ...
@@ -933,6 +936,7 @@ class GitHubReviewPublisher:
         access_policy: Mapping[str, Any] | ReviewPolicy | None = None,
         allowed_github_repositories: Iterable[str] = (),
         run_url: str = "",
+        workflow_attempt: tuple[int, int] | None = None,
         review_thread_snapshots: Sequence[Mapping[str, Any]] = (),
         review_thread_assessments: Sequence[Mapping[str, Any]] = (),
         review_thread_associations: Sequence[Mapping[str, Any]] = (),
@@ -1464,6 +1468,9 @@ class GitHubReviewPublisher:
 
         pull_request_id = str(managed.get("pull_request_id") or "")
         review_marker = _publication_marker(publication_id, desired_event)
+        draft_body = review_marker
+        if workflow_attempt:
+            draft_body += f"\n<!-- ai-pr-reviewer-run:{workflow_attempt[0]}:{workflow_attempt[1]} -->"
         handoff_body = (
             _handoff_body(handoff, artifact_links)
             + f"\n\nReviewed head: `{head_sha}` · Scope: {approval_policy.effective_scope}."
@@ -1556,7 +1563,7 @@ class GitHubReviewPublisher:
             for item in managed.get("reviews", ())
             if isinstance(item, Mapping)
             and item.get("state") == "PENDING"
-            and review_marker in str(item.get("body") or "")
+            and item.get("body") in (review_marker, draft_body)
         ), None)
         review_operation = "resume_pending_review" if review is not None else "create_pending_review"
         conflict = None
@@ -1567,13 +1574,13 @@ class GitHubReviewPublisher:
                 self.client.create_pending_review,
                 pull_request_id,
                 head_sha,
-                review_marker,
+                draft_body,
             )
             conflict = next((
                 error for error in self._errors[error_start:]
                 if _PENDING_REVIEW_CONFLICT in error["error"].casefold()
             ), None)
-            if review is not None and not _valid_pending_review(review, review_marker):
+            if review is not None and not _valid_pending_review(review, draft_body):
                 self._errors.append({
                     "operation": "create_pending_review",
                     "error": "pending review response is missing a valid id and URL",
@@ -1597,18 +1604,27 @@ class GitHubReviewPublisher:
                     for item in reconciled.get("reviews", ())
                     if isinstance(item, Mapping)
                     and item.get("state") == "PENDING"
-                    and review_marker in str(item.get("body") or "")
+                    and item.get("body") in (review_marker, draft_body)
                 ), None)
                 if review is not None:
                     review_operation = "reconcile_create_pending_review"
                 elif conflict is not None and reconciled.get("head_ref_oid") == head_sha:
-                    self._publish_pending_conflict_fallback(
-                        state, reconciled, identity_method, conflict, handoff_body,
-                        tuple(note for source, note in zip(notes_snapshot, normalized)
-                              if source.kind == ReviewNoteKind.FINDING),
-                        safe_run_url,
-                    )
-        if review is not None and not _valid_pending_review(review, review_marker):
+                    if workflow_attempt and cleanup_previous_reviews:
+                        review = self._reclaim_pending_review(
+                            state, reconciled, workflow_attempt, draft_body,
+                        )
+                        if review is not None:
+                            review_operation = "reconcile_create_pending_review"
+                    if review is None:
+                        self._publish_pending_conflict_fallback(
+                            state, reconciled, identity_method, conflict, handoff_body,
+                            tuple(note for source, note in zip(notes_snapshot, normalized)
+                                  if source.kind == ReviewNoteKind.FINDING),
+                            safe_run_url,
+                        )
+        if review is not None and not (
+            _valid_pending_review(review, draft_body) or _valid_pending_review(review, review_marker)
+        ):
             self._errors.append({
                 "operation": review_operation,
                 "error": "pending review response is missing a valid id and URL",
@@ -1823,6 +1839,62 @@ class GitHubReviewPublisher:
         state["notes"].sort(key=lambda item: str(item.get("fingerprint", "")))
         self._write_state(state)
         return state
+
+    def _reclaim_pending_review(self, state, managed, workflow_attempt, draft_body):
+        repo, pr, head = state["repo"], state["pr_number"], state["head_sha"]
+        pending = [row for row in managed.get("reviews", ())
+                   if isinstance(row, Mapping) and row.get("state") == "PENDING"]
+        if len(pending) != 1:
+            return None
+        draft = pending[0]
+        marker, _, provenance = str(draft.get("body") or "").partition("\n")
+        origin = _DRAFT_RUN_MARKER_RE.fullmatch(provenance)
+        url = _canonical_github_result_url(draft.get("url"))
+        location = urlsplit(url) if url else None
+        review_id = re.fullmatch(r"pullrequestreview-([1-9][0-9]*)", location.fragment) if location else None
+        if not (
+            origin and _NATIVE_PUBLICATION_MARKER_RE.fullmatch(marker)
+            and review_id and location.path.casefold() == f"/{repo}/pull/{pr}".casefold()
+            and _valid_review_result(draft)
+        ):
+            return None
+        run_id, attempt = map(int, origin.groups())
+        commit = draft.get("commit")
+        draft_head = commit.get("oid") if isinstance(commit, Mapping) else None
+        # A newer attempt of the same run may be publishing; do not reclaim its draft.
+        if (
+            not isinstance(draft_head, str)
+            or not re.fullmatch(r"[0-9a-f]{40,64}", draft_head)
+            or (run_id == workflow_attempt[0] and attempt >= workflow_attempt[1])
+        ):
+            return None
+        warnings = state.setdefault("publication_warnings", [])
+        error_start = len(self._errors)
+        try:
+            run = self.client.get_workflow_attempt(repo, run_id, attempt)
+            if not isinstance(run, Mapping) or (
+                run.get("id"), run.get("run_attempt"), run.get("status"), run.get("head_sha")
+            ) != (run_id, attempt, "completed", draft_head):
+                return None
+            live = self._call("pre_delete_pending_draft", self.client.query_managed_state, repo, pr)
+            if (
+                not isinstance(live, Mapping) or live.get("head_ref_oid") != head
+                or not any(row == draft for row in live.get("reviews", ()))
+            ):
+                return None
+            self.client.delete_pending_review(repo, pr, int(review_id[1]))
+            self._checkpoint(state, "discard_stale_pending_review", draft)
+            review = self._call(
+                "retry_create_pending_review", self.client.create_pending_review,
+                str(live.get("pull_request_id") or ""), head, draft_body,
+            )
+            return review if _valid_pending_review(review, draft_body) else None
+        except Exception as exc:
+            warnings.append({"operation": "discard_stale_pending_review", "error": mask_secrets(str(exc))[:500]})
+            return None
+        finally:
+            warnings.extend(self._errors[error_start:])
+            del self._errors[error_start:]
 
     def _publish_pending_conflict_fallback(
         self, state, managed, identity_method, conflict, handoff_body, findings, safe_run_url,
@@ -3022,6 +3094,19 @@ class GhReviewClient:
         ):
             raise RuntimeError("pending review response is missing a valid id and URL")
         return review
+
+    def get_workflow_attempt(self, repo: str, run_id: int, attempt: int) -> Any:
+        self._split_repo(repo)
+        return self._api_get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}")
+
+    def delete_pending_review(self, repo: str, pr_number: int, review_id: int) -> None:
+        self._split_repo(repo)
+        result = self._input_call(
+            ["api", f"repos/{repo}/pulls/{pr_number}/reviews/{review_id}", "--method", "DELETE"],
+            {},
+        )
+        if result.get("id") != review_id or result.get("state") != "PENDING":
+            raise RuntimeError("stale draft deletion was not confirmed")
 
     def add_review_thread(self, variables: Mapping[str, Any]) -> Mapping[str, Any]:
         result = self._graphql(_ADD_THREAD_MUTATION, variables)

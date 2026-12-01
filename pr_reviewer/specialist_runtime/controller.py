@@ -1865,11 +1865,14 @@ class _IsolatedSessionHandle:
             return
         self.accepted_work = archived
 
-    def apply_coverage_feedback(self, gaps: Iterable[str]) -> None:
+    def apply_coverage_feedback(self, gaps: Iterable[str], question: str = "") -> None:
         callback = getattr(self.session, "apply_coverage_feedback", None)
         if not callable(callback):
             raise TypeError("resumed session must support apply_coverage_feedback")
-        callback(tuple(gaps))
+        if question:
+            callback(tuple(gaps), question)
+        else:
+            callback(tuple(gaps))
 
     def apply_review_thread_feedback(self, threads, candidates, evidence) -> None:
         self.evidence.merge_completed_snapshot(evidence)
@@ -4558,6 +4561,7 @@ class ReviewController:
                 "lead_ids": action.lead_ids,
                 "estimated_turns": action.estimated_turns,
                 "reason": action.reason,
+                "question": action.question,
             })
             if action.kind == "record_unknown":
                 for obligation_id in action.obligation_ids:
@@ -4638,6 +4642,7 @@ class ReviewController:
                         "apply_coverage_feedback",
                         RunPhase.FOLLOWUP,
                         action.obligation_ids,
+                        *((action.question,) if action.question else ()),
                     )
                 if succeeded:
                     result.append(assignment)
@@ -4648,6 +4653,7 @@ class ReviewController:
                     "kind": action.kind,
                     "session_id": action.session_id,
                     "obligation_ids": action.obligation_ids,
+                    "question": action.question,
                     "lead_ids": tuple(item.lead_id for item in batch) if action.lead_ids and succeeded else action.lead_ids,
                     "outcome": outcome,
                 })
@@ -7743,6 +7749,17 @@ class ReviewController:
                 )
                 if not actions:
                     break
+                question_targets = {
+                    (action.session_id, obligation_id): action.question
+                    for action in actions if action.question
+                    for obligation_id in action.obligation_ids
+                }
+                previous_versions = {
+                    (session_id, assessment.obligation_id): assessment.assessment_version
+                    for (_, session_id), result in state.session_results.items()
+                    for assessment in getattr(result.checkpoint, "obligation_assessments", ())
+                    if (session_id, assessment.obligation_id) in question_targets
+                }
                 followups = self._followup_assignments(state, actions)
                 followup, followup_snapshot = self._run_wave(
                     state, followups, RunPhase.FOLLOWUP,
@@ -7750,6 +7767,22 @@ class ReviewController:
                 next_reconciliation = self._reconcile(
                     state, followup, followup_snapshot,
                 )
+                for item in followup.results:
+                    result = item.session_result
+                    for assessment in getattr(result.checkpoint, "obligation_assessments", ()):
+                        key = (result.session_id, assessment.obligation_id)
+                        if (
+                            key in question_targets
+                            and assessment.assessment_version > previous_versions.get(key, 0)
+                        ):
+                            journal.emit("followup_question_disposition", {
+                                "session_id": result.session_id,
+                                "obligation_id": assessment.obligation_id,
+                                "question": question_targets[key],
+                                "disposition": assessment.disposition.value,
+                                "reason": assessment.reason,
+                                "evidence_ids": assessment.evidence_ids,
+                            })
                 next_reconciliation = self._refresh_boundary_coverage(state, next_reconciliation)
                 completed_sessions = {
                     item.session_result.session_id for item in followup.results

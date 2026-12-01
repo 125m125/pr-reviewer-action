@@ -8327,7 +8327,7 @@ def test_coverage_feedback_resumes_same_conversation_and_budget():
     session = make_session(gateway, tool_calls=4, model_turns=8)
     first = session.explore()
     conversation_identity = id(session.conversation)
-    session.apply_coverage_feedback(["OB-tests"])
+    session.apply_coverage_feedback(["OB-tests"], "Does the fixture exercise an empty input?")
     second = session.explore()
 
     assert id(session.conversation) == conversation_identity
@@ -8338,6 +8338,7 @@ def test_coverage_feedback_resumes_same_conversation_and_budget():
     assert gateway.requests[2].messages_contain("tests/test_a.py") is False
     assert gateway.requests[2].messages_contain("a.py") is True
     assert gateway.requests[2].messages_contain("Record the answer before investigating anything else")
+    assert gateway.requests[2].messages_contain("Does the fixture exercise an empty input?")
     assert all(request.deadline_at == session.lease.deadline_at for request in gateway.requests)
 
 

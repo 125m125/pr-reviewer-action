@@ -474,12 +474,14 @@ def test_compact_negotiation_uses_controller_target_handle_and_derives_authority
         "kind": "resume",
         "target": target["handle"],
         "reason": "The durable owner needs one bounded implementation check.",
+        "question": "Does the mapper preserve float precision?",
     }, state)
 
     assert proposal.actions[0].obligation_ids == ("OB2",)
     assert proposal.actions[0].session_id == "S2"
     assert proposal.actions[0].expected_evidence == ("implementation",)
     assert proposal.actions[0].estimated_turns == 1
+    assert proposal.actions[0].question == "Does the mapper preserve float precision?"
 
 
 def test_compact_negotiation_offers_resume_only_for_novel_checkpoint_action():

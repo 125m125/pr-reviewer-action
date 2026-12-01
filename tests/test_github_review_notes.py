@@ -1065,6 +1065,65 @@ def test_pending_review_conflict_falls_back_without_touching_the_draft(tmp_path,
         assert sum(call[0] == "general" for call in client.calls) == 1
 
 
+@pytest.mark.parametrize("origin_status", [
+    "completed", "in_progress", None, "wrong_origin_head", "pr_moved", "delete_race",
+])
+def test_stale_managed_draft_cleanup_requires_completed_attempt(tmp_path, origin_status):
+    class DraftClient(_FakeClient):
+        def create_pending_review(self, *args):
+            if self.managed_state["reviews"]:
+                self.calls.append(("pending", *args))
+                raise RuntimeError("User can only have one pending review per pull request")
+            return super().create_pending_review(*args)
+
+        def get_workflow_attempt(self, repo, run_id, attempt):
+            self.calls.append(("attempt", repo, run_id, attempt))
+            if origin_status is None:
+                raise RuntimeError("Actions read permission missing")
+            status = "in_progress" if origin_status == "in_progress" else "completed"
+            head = ("e" if origin_status == "wrong_origin_head" else "d") * 40
+            return {"id": 123, "run_attempt": 2, "status": status, "head_sha": head}
+
+        def query_managed_state(self, repo, pr_number):
+            state = super().query_managed_state(repo, pr_number)
+            if origin_status == "pr_moved" and any(call[0] == "attempt" for call in self.calls):
+                return {**state, "head_ref_oid": "b" * 40}
+            return state
+
+        def query_pr_identity(self, repo, pr_number):
+            state = super().query_pr_identity(repo, pr_number)
+            if origin_status == "pr_moved" and any(call[0] == "attempt" for call in self.calls):
+                state["head_ref_oid"] = "b" * 40
+            return state
+
+        def delete_pending_review(self, repo, pr_number, review_id):
+            self.calls.append(("delete", repo, pr_number, review_id))
+            if origin_status == "delete_race":
+                raise RuntimeError("Draft no longer pending")
+            self.managed_state["reviews"] = []
+
+    client = DraftClient({
+        "reviews": [{"id": "stale", "url": _review_url(77), "state": "PENDING", "commit": {"oid": "d" * 40},
+                     "body": f"<!-- ai-pr-reviewer-specialist:{'c' * 32}:event=COMMENT -->\n"
+                             "<!-- ai-pr-reviewer-run:123:2 -->"}],
+    })
+    state, _ = _publish(tmp_path, client, workflow_attempt=(456, 1))
+    assert ("attempt", "owner/repo", 123, 2) in client.calls
+    if origin_status == "completed":
+        assert ("delete", "owner/repo", 17, 77) in client.calls
+        assert state["review_completed"] and not state["publication_errors"]
+        assert "ai-pr-reviewer-run:456:1" in [item[-1] for item in client.calls if item[0] == "pending"][-1]
+    elif origin_status == "pr_moved":
+        assert not any(item[0] == "delete" for item in client.calls)
+        assert "fallback_comment" not in state
+    elif origin_status == "delete_race":
+        assert [item[0] for item in client.calls].count("pending") == 1
+        assert state["fallback_comment"]["id"] == 902
+    else:
+        assert not any(item[0] == "delete" for item in client.calls)
+        assert state["fallback_comment"]["id"] == 902
+
+
 @pytest.mark.parametrize("pending_conflict", [False, True])
 def test_pending_review_create_reconciles_by_run_marker(tmp_path, pending_conflict):
     head_sha = "a" * 40

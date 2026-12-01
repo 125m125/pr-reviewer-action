@@ -946,6 +946,10 @@ If a pending GitHub review blocks native specialist publication and cannot be
 resumed for this run, the action leaves that draft alone and publishes the handoff
 and findings as a regular PR comment. This fallback does not create a native
 verdict or apply inline suggestions; the artifact records `published_fallback`.
+With native cleanup enabled and `actions: read`, the publisher first tries to
+discard an action-owned pending draft whose originating workflow attempt is
+confirmed complete, then retries native publishing once. Drafts without verified
+workflow provenance stay untouched.
 
 ### 🔑 Permissions per publish mode
 

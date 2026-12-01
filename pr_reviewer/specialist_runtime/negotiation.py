@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 import re
 from typing import Any
@@ -250,6 +250,7 @@ class NegotiationAction:
     lead_ids: tuple[str, ...] = ()
     session_id: str | None = None
     resolution_policies: tuple[tuple[str, str], ...] = ()
+    question: str = ""
 
     @property
     def resolution_policy(self) -> str | None:
@@ -732,7 +733,7 @@ def _compact_raw_to_legacy(
     state: NegotiationState,
 ) -> dict[str, Any]:
     fields = set(raw)
-    unsupported = sorted(fields - {"kind", "target", "reason"})
+    unsupported = sorted(fields - {"kind", "target", "reason", "question"})
     if unsupported:
         raise NegotiationError(
             "compact proposal has unsupported fields: " + ", ".join(unsupported)
@@ -1136,9 +1137,18 @@ def validate_compact_negotiation(
         if isinstance(actions, list) and len(actions) != 1:
             raise NegotiationError("compact proposal must contain exactly one action")
         raise NegotiationError(
-            "compact proposal must contain kind, target, and reason, not actions"
+            "compact proposal must contain kind, target, reason and, for an obligation follow-up, question; not actions"
         )
-    return validate_negotiation(_compact_raw_to_legacy(raw, state), state)
+    proposal = validate_negotiation(_compact_raw_to_legacy(raw, state), state)
+    if "question" not in raw or raw["question"] == "":
+        return proposal
+    action = proposal.actions[0]
+    question = raw["question"]
+    if not isinstance(question, str) or not question.strip() or len(question) > 400:
+        raise NegotiationError("question must be a non-empty string of at most 400 characters")
+    if not action.obligation_ids or action.kind not in {"resume", "consult"}:
+        raise NegotiationError("question is only valid for an obligation resume or consult")
+    return NegotiationProposal((replace(action, question=" ".join(question.split())),))
 
 
 def fallback_next_action(state: NegotiationState) -> NegotiationAction:

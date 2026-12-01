@@ -6895,7 +6895,7 @@ class SpecialistSession:
             else checkpoint
         )
 
-    def apply_coverage_feedback(self, gaps: list[str] | tuple[str, ...]) -> None:
+    def apply_coverage_feedback(self, gaps: list[str] | tuple[str, ...], question: str = "") -> None:
         """Append targeted controller gaps without replacing lifetime state."""
         if self._final_result is not None:
             return
@@ -6916,6 +6916,8 @@ class SpecialistSession:
                 if not self.obligation_assessments.assessment(target).next_actions_consumed
                 for action in self.obligation_assessments.assessment(target).next_actions
             )
+            if question:
+                next_actions = (question,)
             source_reminder = self._external_source_reminder() if next_actions else ""
             question_rule = (
                 "Work on one concrete unanswered question from the selected scope. "
@@ -6923,6 +6925,11 @@ class SpecialistSession:
                 "the question, supports a defect, or identifies a concrete blocker, record the "
                 "outcome and stop. Do not recheck unrelated code or continue after sufficient evidence."
             )
+            if question:
+                question_rule += (
+                    " State the selected question's answer or blocker in the disposition reason. "
+                    "Keep the obligation partial or unresolved if this answer does not establish full coverage."
+                )
             self._continuation_scope = (
                 " Continue only the latest controller-selected gaps: "
                 + json.dumps([target for value in normalized
