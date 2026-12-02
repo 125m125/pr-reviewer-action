@@ -66,6 +66,11 @@ _OWN_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 _FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,160}$")
+_FALLBACK_MARKER_RE = re.compile(r"<!-- ai-pr-reviewer-specialist:[0-9a-f]{32}:event=FALLBACK -->")
+_NATIVE_PUBLICATION_MARKER_RE = re.compile(
+    r"<!-- ai-pr-reviewer-specialist:([0-9a-f]{32}):event=(?:COMMENT|APPROVE|REQUEST_CHANGES) -->"
+)
+_PENDING_REVIEW_CONFLICT = "user can only have one pending review per pull request"
 
 
 @dataclass(frozen=True)
@@ -336,6 +341,17 @@ def _clean_markdown(value: object) -> str:
     text = str(value or "").strip()
     text = _OWN_MARKER_RE.sub("", strip_reserved_markers(text))
     return sanitize_markdown(mask_secrets(text)).strip()
+
+
+def _latest_owned_fix_reply(snapshot: Mapping[str, Any]) -> Mapping[str, Any]:
+    comments = snapshot.get("comments", ())
+    last = comments[-1] if len(comments) > 1 else {}
+    marker = _PUBLISHER_RESOLUTION_RE.search(str(last.get("body", "")))
+    if (last.get("viewer_owned") is True and last.get("id") == snapshot.get("last_comment_id")
+            and marker is not None and marker.group(1) == snapshot.get("fingerprint")
+            and _clean_markdown(last.get("body"))):
+        return last
+    return {}
 
 
 def _note_marker(
@@ -757,6 +773,33 @@ def _publication_id(
 
 def _publication_marker(publication_id: str, event: str) -> str:
     return f"<!-- ai-pr-reviewer-specialist:{publication_id}:event={event} -->"
+
+
+def _pending_review_conflict_diagnostic(
+    managed: object, publication_id: str,
+) -> dict[str, Any]:
+    drafts = []
+    if isinstance(managed, Mapping):
+        for review in managed.get("reviews", ()):
+            if not isinstance(review, Mapping) or review.get("state") != "PENDING":
+                continue
+            commit = review.get("commit")
+            oid = str(commit.get("oid") or "") if isinstance(commit, Mapping) else ""
+            marker = _NATIVE_PUBLICATION_MARKER_RE.fullmatch(
+                str(review.get("body") or "").partition("\n")[0],
+            )
+            drafts.append({
+                "id": review.get("id"),
+                "url": _canonical_github_result_url(review.get("url")),
+                "commit_sha": oid if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid) else None,
+                "managed_publication_id": marker.group(1) if marker else None,
+            })
+    return {
+        "requested_publication_id": publication_id,
+        "visibility": "lookup_failed" if not isinstance(managed, Mapping)
+        else "visible" if drafts else "not_visible",
+        "drafts": drafts,
+    }
 
 
 def _concern_inventory(children: Iterable[tuple[str, str]]) -> str:
@@ -1229,18 +1272,48 @@ class GitHubReviewPublisher:
         failed_associations = set()
         current_targets = set()
         current_fingerprints = set(current)
-        for record in review_thread_associations:
+        recurrence_updates = {}
+        for assessment in review_thread_assessments:
+            snapshot = assessment["snapshot"]
+            if (assessment.get("assessment") == "still_present" and assessment.get("evidence_ids")
+                    and snapshot.get("discussion_complete") is True and snapshot.get("is_resolved") is False
+                    and _latest_owned_fix_reply(snapshot)):
+                reason = _clean_markdown(assessment.get("update")) or _clean_markdown(assessment.get("reason"))
+                if reason:
+                    recurrence_updates[assessment["target"]] = (
+                        f"This issue was previously verified fixed, but it is present again at `{head_sha[:12]}`.\n\n{reason}"
+                    )
+        associations = list(review_thread_associations)
+        associated_fingerprints = {record.get("fingerprint") for record in associations}
+        for target, snapshot in snapshots.items():
+            fingerprint = snapshot.get("fingerprint")
+            if (target in recurrence_updates and fingerprint in current
+                    and current[fingerprint].kind == ReviewNoteKind.FINDING
+                    and fingerprint not in associated_fingerprints):
+                associations.append({"target": target, "kind": "duplicate",
+                                     "fingerprint": fingerprint, "snapshot": snapshot})
+                associated_fingerprints.add(fingerprint)
+        replied_to_recurrences = set()
+        for record in associations:
             fingerprint = record.get("fingerprint")
             if fingerprint not in current or record.get("kind") not in {"duplicate", "update"}:
                 continue
             current_targets.add(record["target"])
+            recurrence = (record["target"] in recurrence_updates
+                          and current[fingerprint].kind == ReviewNoteKind.FINDING)
+            if recurrence and record.get("kind") == "duplicate":
+                record = {**record, "kind": "update", "update": recurrence_updates[record["target"]]}
             if self._historical_decision(state, record, repo, pr_number, head_sha, association=True):
                 del current[fingerprint]
+                if recurrence:
+                    replied_to_recurrences.add(record["target"])
                 state["notes"].append({"fingerprint": fingerprint, "id": record["snapshot"]["thread_id"],
                                        "resolution": record["kind"], "confirmed": True, "publication_errors": []})
             else:
                 failed_associations.add(fingerprint)
         for record in review_thread_assessments:
+            if record["target"] in replied_to_recurrences and record.get("assessment") == "still_present":
+                continue
             resolves = record.get("assessment") in {"fixed", "disproven"}
             if not resolves and not _clean_markdown(record.get("update")):
                 continue
@@ -1391,10 +1464,11 @@ class GitHubReviewPublisher:
 
         pull_request_id = str(managed.get("pull_request_id") or "")
         review_marker = _publication_marker(publication_id, desired_event)
-        review_body = (
-            review_marker + "\n" + _handoff_body(handoff, artifact_links)
+        handoff_body = (
+            _handoff_body(handoff, artifact_links)
             + f"\n\nReviewed head: `{head_sha}` · Scope: {approval_policy.effective_scope}."
         )
+        review_body = review_marker + "\n" + handoff_body
         receipt = assessment_receipt(review_thread_assessments)
         if receipt:
             review_body += "\n\n" + receipt
@@ -1485,7 +1559,9 @@ class GitHubReviewPublisher:
             and review_marker in str(item.get("body") or "")
         ), None)
         review_operation = "resume_pending_review" if review is not None else "create_pending_review"
+        conflict = None
         if review is None:
+            error_start = len(self._errors)
             review = self._call(
                 "create_pending_review",
                 self.client.create_pending_review,
@@ -1493,6 +1569,10 @@ class GitHubReviewPublisher:
                 head_sha,
                 review_marker,
             )
+            conflict = next((
+                error for error in self._errors[error_start:]
+                if _PENDING_REVIEW_CONFLICT in error["error"].casefold()
+            ), None)
             if review is not None and not _valid_pending_review(review, review_marker):
                 self._errors.append({
                     "operation": "create_pending_review",
@@ -1507,6 +1587,10 @@ class GitHubReviewPublisher:
                 pr_number,
                 retry_safe=True,
             )
+            if conflict is not None:
+                state["pending_review_conflict"] = _pending_review_conflict_diagnostic(
+                    reconciled, publication_id,
+                )
             if isinstance(reconciled, Mapping):
                 review = next((
                     item
@@ -1517,6 +1601,13 @@ class GitHubReviewPublisher:
                 ), None)
                 if review is not None:
                     review_operation = "reconcile_create_pending_review"
+                elif conflict is not None and reconciled.get("head_ref_oid") == head_sha:
+                    self._publish_pending_conflict_fallback(
+                        state, reconciled, identity_method, conflict, handoff_body,
+                        tuple(note for source, note in zip(notes_snapshot, normalized)
+                              if source.kind == ReviewNoteKind.FINDING),
+                        safe_run_url,
+                    )
         if review is not None and not _valid_pending_review(review, review_marker):
             self._errors.append({
                 "operation": review_operation,
@@ -1699,6 +1790,8 @@ class GitHubReviewPublisher:
                     reconciled_submission = submitted is not None
             if isinstance(submitted, Mapping):
                 state["review_completed"] = True
+                if conflict is not None and review_operation == "reconcile_create_pending_review":
+                    self._errors.remove(conflict)
                 state["review"] = {
                     "id": review_id,
                     "url": submitted.get("url"),
@@ -1731,6 +1824,63 @@ class GitHubReviewPublisher:
         self._write_state(state)
         return state
 
+    def _publish_pending_conflict_fallback(
+        self, state, managed, identity_method, conflict, handoff_body, findings, safe_run_url,
+    ) -> None:
+        repo, pr_number, head = state["repo"], state["pr_number"], state["head_sha"]
+        marker = _publication_marker(state["publication_id"], "FALLBACK")
+        # Only reuse a comment whose author and PR were verified by the live scan.
+        published = next((
+            item for item in managed.get("fallback_comments", ())
+            if _valid_comment_result(item) and str(item.get("body", "")).startswith(marker + "\n")
+        ), None)
+        if published is None:
+            body = (
+                marker + "\n\n"
+                "> GitHub already has a pending review for this account. "
+                "No native review, inline suggestions, or approval state was published.\n\n"
+                + handoff_body
+            )
+            github_host = urlsplit(safe_run_url).netloc if safe_run_url else "github.com"
+            if safe_run_url:
+                body += f"\n\n[Workflow run and structured review artifact](<{safe_run_url}>)"
+            if findings:
+                body += "\n\n### Findings"
+            for finding in findings:
+                anchor = finding.anchor
+                location = ""
+                if anchor:
+                    path = quote(anchor.path, safe="/")
+                    line = f"#L{anchor.line}" if anchor.line is not None else ""
+                    location = f"\n\n[Source at reviewed commit](<https://{github_host}/{repo}/blob/{head}/{path}{line}>)"
+                markdown = re.sub(r"(?im)^([ \t]*```+)suggestion\b", r"\1", finding.markdown)
+                section = "\n\n---\n\n" + markdown + location
+                if len((body + section).encode("utf-8")) > 60_000:
+                    body += "\n\nAdditional findings are available in the structured review artifact."
+                    break
+                body += section
+            live = self._call("fallback_live_identity", identity_method, repo, pr_number, retry_safe=True)
+            if not isinstance(live, Mapping) or live.get("head_ref_oid") != head:
+                self._errors.append({
+                    "operation": "fallback_live_identity",
+                    "error": "live pull request head could not be confirmed before fallback publication",
+                })
+                return
+            published = self._call(
+                "publish_fallback_comment", self.client.upsert_general_comment, repo, pr_number, None, body,
+            )
+        if not _valid_comment_result(published):
+            self._errors.append({
+                "operation": "publish_fallback_comment", "error": "fallback comment was not confirmed",
+            })
+            return
+        state["fallback_comment"] = {"id": published["id"], "url": published["url"]}
+        self._errors.remove(conflict)
+        state.setdefault("publication_warnings", []).append({
+            **conflict, "fallback_comment_url": published["url"],
+        })
+        self._checkpoint(state, "publish_fallback_comment", published)
+
     def _historical_decision(self, state, record, repo, pr_number, head_sha, *, association):
         snapshot = record["snapshot"]
         identity_keys = ("repository", "pr_number", "head_sha", "thread_id", "comment_id", "origin",
@@ -1759,24 +1909,33 @@ class GitHubReviewPublisher:
                        and live.get("origin") == "managed" and live.get("human_reply") is False
                        and bool(record.get("evidence_ids")))
             can_resolve = live.get("viewer_can_resolve") is not False
-            text = _clean_markdown(record.get("update") or (record.get("reason") if resolve else ""))
+            update = _clean_markdown(record.get("update"))
+            text = update or (_clean_markdown(record.get("reason")) if resolve else "")
             if not text:
                 return False
-            if resolve and not can_resolve:
-                text += "\n\nThe review token cannot resolve this conversation. A maintainer can resolve it."
-            if any(_clean_markdown(c["body"]) == text for c in live["comments"]):
-                return not resolve
-            if resolve:
-                text += f"\n\n<!-- ai-pr-review-resolution:{live['fingerprint']}:publisher -->"
-            reply = self.client.reply_thread(live["comment_id"], text)
-            if not _valid_comment_result(reply):
-                raise ValueError("thread reply was not confirmed")
-            self._checkpoint(state, "historical_thread_reply", reply)
+            manual_note = "\n\nThe review token cannot resolve this conversation. A maintainer can resolve it."
+            comments = live["comments"]
+            last = _latest_owned_fix_reply(live) if resolve else {}
+            previous_text = _clean_markdown(last.get("body")).removesuffix(manual_note).strip()
+            reuse_reply = bool(previous_text) and (not update or update == previous_text)
+            after = live
+            if not reuse_reply:
+                if resolve and not can_resolve:
+                    text += manual_note
+                if any(_clean_markdown(c["body"]) == text for c in comments):
+                    return not resolve
+                if resolve:
+                    text += f"\n\n<!-- ai-pr-review-resolution:{live['fingerprint']}:publisher -->"
+                reply = self.client.reply_thread(live["comment_id"], text)
+                if not _valid_comment_result(reply):
+                    raise ValueError("thread reply was not confirmed")
+                self._checkpoint(state, "historical_thread_reply", reply)
+                if resolve and can_resolve:
+                    after = fresh()
+                    if (after.get("last_comment_id") != reply["id"] or after.get("human_reply") is not False
+                            or list(after["comments"][:-1]) != list(comments) or after["comments"][-1]["body"] != text):
+                        raise ValueError("thread changed after explanatory reply; left unresolved")
             if resolve and can_resolve:
-                after = fresh()
-                if (after.get("last_comment_id") != reply["id"] or after.get("human_reply") is not False
-                        or list(after["comments"][:-1]) != list(live["comments"]) or after["comments"][-1]["body"] != text):
-                    raise ValueError("thread changed after explanatory reply; left unresolved")
                 if after.get("viewer_can_resolve") is False:
                     raise ValueError("GitHub no longer permits this token to resolve the thread; left unresolved")
                 result = self.client.resolve_thread(live["thread_id"])
@@ -1940,6 +2099,35 @@ query ManagedThreadComments($threadId: ID!, $cursor: String) {
 }
 """.strip()
 
+_FALSE_POSITIVE_REPLY = re.compile(r"\b(?:false[ -]+positive|not\s+(?:an?\s+)?(?:issue|bug))\b", re.I)
+_FALSE_POSITIVE_RETRACTION = re.compile(
+    r"\b(?:not|never|[a-z]+n['’]t)\s+(?:actually\s+)?(?:an?\s+)?false[ -]+positive\b",
+    re.I,
+)
+
+
+def _human_thread_objection(comments: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    for item in reversed(comments[1:]):
+        actor = item.get("author") or {}
+        login = actor.get("login")
+        body = item.get("body")
+        if (actor.get("__typename") != "User" or not login or login.lower().endswith("[bot]")
+                or not isinstance(body, str)):
+            continue
+        prose = re.sub(r"(?ms)^\s*(?:```|~~~)[^\n]*\n.*?(?:^\s*(?:```|~~~)[^\n]*$|\Z)", "", body)
+        prose = re.sub(r"(?m)^\s*>[^\n]*", "", prose)
+        if _FALSE_POSITIVE_RETRACTION.search(prose):
+            return None
+        if match := _FALSE_POSITIVE_REPLY.search(prose):
+            # Keep the objection itself even when it follows a long preamble.
+            start = max(0, match.start() - 150)
+            return {
+                "prior_finding": mask_secrets(str(comments[0].get("body") or ""))[:700],
+                "human_objection": mask_secrets(prose[start:])[:700].strip(),
+            }
+    return None
+
+
 _MANAGED_ISSUE_COMMENTS_QUERY = """
 query ManagedIssueComments($pullRequestId: ID!, $cursor: String) {
   node(id: $pullRequestId) { ... on PullRequest {
@@ -1955,7 +2143,7 @@ _MANAGED_REVIEWS_QUERY = """
 query ManagedReviews($pullRequestId: ID!, $cursor: String) {
   node(id: $pullRequestId) { ... on PullRequest {
     reviews(first: 100, after: $cursor) {
-      nodes { id url body state isMinimized viewerDidAuthor author { login } }
+      nodes { id url body state isMinimized viewerDidAuthor author { login } commit { oid } }
       pageInfo { hasNextPage endCursor }
     }
   } }
@@ -2381,7 +2569,8 @@ class GhReviewClient:
             raise RuntimeError("live pull request repository identity is invalid")
         return result
 
-    def query_review_threads(self, repo: str, pr_number: int, head_sha: str) -> tuple[dict, ...]:
+    def query_review_threads(self, repo: str, pr_number: int, head_sha: str, *,
+                             objection_locations: Sequence[str] = ()) -> tuple[dict, ...]:
         owner, name = self._split_repo(repo)
         def identity():
             data = self._graphql(_MANAGED_IDENTITY_QUERY, {"owner": owner, "name": name, "number": pr_number})["data"]
@@ -2393,8 +2582,9 @@ class GhReviewClient:
             return pr["id"], data["viewer"]["login"]
         pr_id, viewer = identity()
         snapshots = []
-        for thread in self._paged_nodes(_MANAGED_THREADS_QUERY, {"pullRequestId": pr_id},
-                                        connection_name="reviewThreads", label="review threads"):
+        threads = self._paged_nodes(_MANAGED_THREADS_QUERY, {"pullRequestId": pr_id},
+                                    connection_name="reviewThreads", label="review threads")
+        for thread in (() if objection_locations else threads):
             if thread["isResolved"] is not False or thread.get("subjectType") != "LINE":
                 continue
             line = thread.get("originalLine") or thread.get("line")
@@ -2445,6 +2635,11 @@ class GhReviewClient:
                                   fingerprint=marker.group(1) if marker else None, repository=repo, pr_number=pr_number,
                                   head_sha=head_sha, discussion_complete=complete, human_reply=human_reply,
                                   comments=retained, is_resolved=False, viewer_can_resolve=thread.get("viewerCanResolve")))
+            snapshot = snapshots[-1]
+            if _latest_owned_fix_reply(snapshot):
+                snapshot["previously_reported_fixed"] = True
+            if complete and _human_thread_objection(comments):
+                snapshot["has_human_objection"] = True
         if snapshots:
             reviews = self._paged_nodes(_MANAGED_REVIEWS_QUERY, {"pullRequestId": pr_id},
                                         connection_name="reviews", label="review assessment receipts")
@@ -2458,6 +2653,36 @@ class GhReviewClient:
                     prior = receipt_assessment(str(review["body"]), snapshot)
                     if prior:
                         snapshot["prior_assessment"] = prior
+        # Rank cheap anchors before paying for comment bodies. Closed threads
+        # are never part of the open H# inventory.
+        by_path: dict[str, list[int | None]] = {}
+        for location in objection_locations:
+            path, _, line = location.partition(":")
+            by_path.setdefault(path, []).append(int(line) if line.isascii() and line.isdecimal() else None)
+        ranked = []
+        if by_path:
+            for index, thread in enumerate(threads):
+                lines = by_path.get(thread.get("path"))
+                line = thread.get("line") or thread.get("originalLine")
+                if (thread["isResolved"] is not True or thread.get("subjectType") != "LINE"
+                        or thread.get("diffSide") not in {"LEFT", "RIGHT"} or not lines
+                        or type(line) is not int or line < 1):
+                    continue
+                distance = min(9 if target is None else abs(target - line) for target in lines)
+                if distance <= 8 or None in lines:
+                    ranked.append((distance, -index, line, thread))
+        for _, _, line, thread in sorted(ranked)[:8]:
+            try:
+                response = self._graphql(_MANAGED_THREAD_COMMENTS_QUERY, {"threadId": thread["id"], "cursor": None})
+                comments, has_next, _ = self._connection(
+                    response["data"]["node"]["comments"], label="closed thread comments")
+            except subprocess.TimeoutExpired:
+                break
+            except (KeyError, TypeError, RuntimeError, subprocess.SubprocessError, ValueError):
+                continue
+            # Avoid treating an old objection as current when later replies are unseen.
+            if not has_next and (objection := _human_thread_objection(comments)):
+                snapshots.append(dict(path=thread["path"], line=line, is_resolved=True, **objection))
         if identity() != (pr_id, viewer):
             raise RuntimeError("review-thread snapshot identity changed")
         return tuple(snapshots)
@@ -2616,6 +2841,7 @@ class GhReviewClient:
             label="pull request comments",
         )
         general = []
+        fallback_comments = []
         handoff_comments = []
         general_answered: set[str] = set()
         general_answered_identities: set[str] = set()
@@ -2632,6 +2858,11 @@ class GhReviewClient:
                 handoff_comments.append({
                     "node_id": node.get("id"),
                     "is_minimized": node.get("isMinimized") is True,
+                })
+            if owned and isinstance(body, str) and _FALLBACK_MARKER_RE.fullmatch(body.partition("\n")[0]):
+                fallback_comments.append({
+                    **self._validated_issue_comment(node, label="fallback review comment"),
+                    "body": body,
                 })
             if answer is not None and owned:
                 if all(answer.group(index) is not None for index in (2, 3, 4)):
@@ -2734,6 +2965,7 @@ class GhReviewClient:
             "viewer_login": viewer_login,
             "threads": threads,
             "general_comments": general,
+            "fallback_comments": fallback_comments,
             "handoff_comments": handoff_comments,
             "general_answered_fingerprints": tuple(sorted(general_answered)),
             "general_answered_identities": tuple(sorted(general_answered_identities)),

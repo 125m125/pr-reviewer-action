@@ -309,6 +309,34 @@ def test_explicit_reassessment_needs_live_owned_uncontested_thread(
         assert not result.get("confirmed_historical_resolutions")
 
 
+@pytest.mark.parametrize("permission,owned,update,expected", [
+    (False, True, "", []),
+    (True, True, "", ["resolve"]),
+    (False, False, "", ["reply"]),
+    (False, True, "The regression test now covers the empty token case.", ["reply"]),
+])
+def test_reassessment_reuses_only_owned_verified_fix_reply(tmp_path, permission, owned, update, expected):
+    client = _FakeClient()
+    snapshot = dict(target="H1", origin="managed", repository="owner/repo", pr_number=17,
+                    head_sha="a"*40, thread_id="T", comment_id=10, last_comment_id=11,
+                    path="a.py", line=6, side="RIGHT", fingerprint="fp-old", review_id="R",
+                    discussion_complete=True, human_reply=False, is_resolved=False,
+                    viewer_can_resolve=permission, comments=[
+                        {"id":10,"author":"bot","body":"Concern."},
+                        {"id":11,"author":"bot","viewer_owned":owned,
+                         "body":"Previous explanation.\n\n<!-- ai-pr-review-resolution:fp-old:publisher -->"},
+                    ])
+    client.query_review_threads = lambda *_: (snapshot,)
+    result, _ = _publish(tmp_path, client, review_thread_snapshots=[snapshot], review_thread_assessments=[
+        dict(target="H1", assessment="fixed", reason="Same fix, with different wording.",
+             evidence_ids=["E1"], update=update, snapshot=snapshot)])
+    assert result["review_completed"]
+    assert [c[0] for c in client.calls if c[0] in {"reply", "resolve"}] == expected
+    if expected == ["resolve"]:
+        confirmation, = result["confirmed_historical_resolutions"]
+        assert confirmation["last_comment_id"] == 11
+
+
 def test_unchanged_historical_assessment_does_not_revalidate_for_publication(tmp_path):
     client = _FakeClient()
     snapshot = dict(target="H1", origin="managed", repository="owner/repo", pr_number=17,
@@ -371,6 +399,49 @@ def test_retry_associated_update_recognizes_only_its_own_exact_intervening_reply
                                         update=update,snapshot=snapshot)])
     assert result["review_completed"]
     assert [c[0] for c in client.calls if c[0] in {"reply", "add"}] == expected
+
+
+@pytest.mark.parametrize("association,assessment,owned,posted,expected", [
+    (False, "still_present", True, False, ["reply"]),
+    (True, "still_present", True, False, ["reply"]),
+    (True, "still_present", True, True, []),
+    (True, "unverified", True, False, []),
+    (True, "still_present", False, False, []),
+])
+def test_verified_recurrence_updates_the_existing_open_thread(
+    tmp_path, association, assessment, owned, posted, expected,
+):
+    snapshot = dict(target="H1", origin="managed", repository="owner/repo", pr_number=17,
+                    head_sha="a"*40, thread_id="T", comment_id=10, last_comment_id=11,
+                    path="a.py", line=6, side="RIGHT", fingerprint="fp-old", review_id="R",
+                    discussion_complete=True, human_reply=False, is_resolved=False, comments=[
+                        {"id": 10, "body": "Original report."},
+                        {"id": 11, "viewer_owned": owned, "body":
+                         "The fix is verified.\n\n<!-- ai-pr-review-resolution:fp-old:publisher -->"},
+                    ])
+    client = _FakeClient({"threads": [snapshot]})
+    live = snapshot
+    if posted:
+        live = {**snapshot, "last_comment_id": 12, "comments": [*snapshot["comments"], {
+            "id": 12, "viewer_owned": True,
+            "body": f"This issue was previously verified fixed, but it is present again at `{'a'*12}`.\n\n"
+                    "The retry again applies the change twice.",
+        }]}
+    client.query_review_threads = lambda *_: (live,)
+    fingerprint = "fp-new" if association else "fp-old"
+    result, _ = _publish(
+        tmp_path, client, notes=[_note(fingerprint)], review_thread_snapshots=[snapshot],
+        review_thread_associations=[dict(target="H1", kind="duplicate", candidate_id="C1",
+                                         fingerprint=fingerprint, snapshot=snapshot)] if association else (),
+        review_thread_assessments=[dict(target="H1", assessment=assessment, evidence_ids=["E1"],
+                                        reason="The retry again applies the change twice.", snapshot=snapshot)],
+    )
+    assert result["review_completed"]
+    assert [c[0] for c in client.calls if c[0] in {"reply", "add", "resolve"}] == expected
+    if expected:
+        reply = next(c for c in client.calls if c[0] == "reply")
+        assert reply[1] == 10
+        assert "present again" in reply[2] and "retry again applies the change twice" in reply[2]
 
 
 def test_empty_unmanaged_review_is_left_untouched(tmp_path):
@@ -940,7 +1011,62 @@ def test_timeout_after_thread_create_reconciles_by_fingerprint(tmp_path):
     assert any(item["operation"] == "reconcile_add_review_thread" for item in result["journal"])
 
 
-def test_timeout_after_pending_review_create_reconciles_by_run_marker(tmp_path):
+@pytest.mark.parametrize("head_changes", [False, True])
+@pytest.mark.parametrize("draft_marker", [None, "", "c" * 32])
+def test_pending_review_conflict_falls_back_without_touching_the_draft(tmp_path, head_changes, draft_marker):
+    class ConflictingDraftClient(_FakeClient):
+        def create_pending_review(self, *args):
+            self.calls.append(("pending", *args))
+            raise RuntimeError("gh: User can only have one pending review per pull request\n")
+
+        def query_pr_identity(self, repo, pr_number):
+            result = super().query_pr_identity(repo, pr_number)
+            if head_changes and any(call[0] == "pending" for call in self.calls):
+                result["head_ref_oid"] = "b" * 40
+            return result
+
+        def upsert_general_comment(self, repo, pr_number, prior, body):
+            result = super().upsert_general_comment(repo, pr_number, prior, body)
+            self.managed_state["fallback_comments"] = [{**result, "body": body}]
+            return result
+
+    draft_text = "Private draft text"
+    client = ConflictingDraftClient({
+        "reviews": [] if draft_marker is None else [{
+            "id": "PRR_pending", "url": _review_url(77), "state": "PENDING",
+            "body": (f"<!-- ai-pr-reviewer-specialist:{draft_marker}:event=COMMENT -->\n" if draft_marker else "")
+                    + draft_text,
+            "commit": {"oid": "b" * 40},
+        }],
+    })
+    kwargs = dict(mode="review_verdict", verdict="request_changes", notes=(_note(),))
+    state, _ = _publish(tmp_path, client, **kwargs)
+    diagnostic = state["pending_review_conflict"]
+    assert diagnostic["visibility"] == ("not_visible" if draft_marker is None else "visible")
+    assert diagnostic["drafts"] == ([] if draft_marker is None else [{
+        "id": "PRR_pending", "url": _review_url(77), "commit_sha": "b" * 40,
+        "managed_publication_id": draft_marker or None,
+    }])
+    assert draft_text not in json.dumps(state)
+    assert not state["review_completed"]
+    assert not any(call[0] in {"add", "submit", "dismiss", "minimize"} for call in client.calls)
+    if head_changes:
+        assert "fallback_comment" not in state
+        assert not any(call[0] == "general" for call in client.calls)
+    else:
+        assert state["fallback_comment"]["url"] == _issue_url(902)
+        assert state["publication_errors"] == []
+        body = next(call[-1] for call in client.calls if call[0] == "general")
+        assert "Sparse handoff" in body and "Detailed claim" in body
+        assert "No native review" in body
+        assert f"https://github.com/owner/repo/blob/{'a' * 40}/a.py#L6" in body
+        retried, _ = _publish(tmp_path, client, **kwargs)
+        assert retried["fallback_comment"] == state["fallback_comment"]
+        assert sum(call[0] == "general" for call in client.calls) == 1
+
+
+@pytest.mark.parametrize("pending_conflict", [False, True])
+def test_pending_review_create_reconciles_by_run_marker(tmp_path, pending_conflict):
     head_sha = "a" * 40
 
     class AmbiguousPendingClient(_FakeClient):
@@ -967,6 +1093,8 @@ def test_timeout_after_pending_review_create_reconciles_by_run_marker(tmp_path):
         def create_pending_review(self, pull_request_id, received_sha, body):
             self.calls.append(("pending", pull_request_id, received_sha, body))
             self.pending_body = body
+            if pending_conflict:
+                raise RuntimeError("gh: User can only have one pending review per pull request")
             raise TimeoutError("server committed before timeout")
 
     client = AmbiguousPendingClient()
@@ -977,6 +1105,9 @@ def test_timeout_after_pending_review_create_reconciles_by_run_marker(tmp_path):
     submit = [call for call in client.calls if call[0] == "submit"][0]
     assert submit[1] == "review-timeout"
     assert any(item["operation"] == "reconcile_create_pending_review" for item in result["journal"])
+    if pending_conflict:
+        assert result["publication_errors"] == []
+        assert "fallback_comment" not in result
 
 
 def test_timeout_after_submit_reconciles_by_owned_review_marker(tmp_path):
@@ -2399,6 +2530,46 @@ def test_thread_snapshot_authenticates_roots_and_keeps_latest_comment_after_clip
     assert not snapshots[1]["discussion_complete"] and snapshots[0]["discussion_complete"]
 
 
+def test_closed_thread_objections_are_opt_in_human_replies(monkeypatch, tmp_path):
+    client = GhReviewClient(action_root=tmp_path)
+    replies = {
+        "1": [("User", "False positive: this fallback is intentional.")],
+        "2": [("Bot", "False positive.")],
+        "3": [("User", "This is not a false positive."), ("User", "> Not an issue")],
+        "4": [("User", "Not an issue.")],
+        "5": [("User", "False positive."), ("User", "Correction: this isn't a false positive.")],
+        "6": [("User", "Not an issue with this check, but please fix the caller.")],
+        **{str(i): [("User", "Not an issue elsewhere in this file.")] for i in range(7, 16)},
+    }
+    loaded = []
+    def graphql(query, variables):
+        if "ManagedReviewIdentity" in query:
+            return {"data": {"viewer": {"login": "bot"}, "repository": {"nameWithOwner": "o/r",
+                    "pullRequest": {"id": "P", "headRefOid": "a"*40, "baseRepository": {"nameWithOwner": "o/r"}}}}}
+        if "ManagedReviewThreads" in query:
+            return {"data": {"node": {"reviewThreads": _connection([
+                {"id": i, "isResolved": True, "subjectType": "LINE", "path": "other.py" if i == "4" else "a.py",
+                 "line": 6 if int(i) < 7 else 100, "originalLine": 4, "diffSide": "RIGHT"} for i in replies
+            ])}}}
+        tid = variables["threadId"]
+        loaded.append(tid)
+        comments = [{"body": "Earlier finding", "author": {"__typename": "Bot", "login": "bot"}}]
+        comments += [{"body": body, "author": {"__typename": kind, "login": "reviewer"}}
+                     for kind, body in replies[tid]]
+        return {"data": {"node": {"comments": _connection(comments)}}}
+    monkeypatch.setattr(client, "_graphql", graphql)
+
+    assert client.query_review_threads("o/r", 17, "a"*40) == ()
+    assert loaded == []
+    objections = client.query_review_threads("o/r", 17, "a"*40, objection_locations=("a.py:6",))
+    assert "4" not in loaded
+    assert set(loaded) == {"1", "2", "3", "5", "6"}
+    assert [(item["line"], item["prior_finding"], item["human_objection"]) for item in objections] == [
+        (6, "Earlier finding", replies[i][0][1]) for i in ("6", "1")
+    ]
+    assert all(item["is_resolved"] and "target" not in item for item in objections)
+
+
 @pytest.mark.parametrize('body', ['<!-- ai-pr-reviewer-specialist:old -->', ''])
 def test_review_ownership_diagnostics_keep_viewer_author_requirement(monkeypatch, tmp_path, body):
     client = GhReviewClient(action_root=tmp_path)
@@ -2477,6 +2648,13 @@ def test_managed_state_paginates_threads_comments_and_thread_comments(monkeypatc
                 "viewerDidAuthor": page is not None,
                 "author": {"login": "bot" if page is not None else "human"},
             }]
+            nodes.append({
+                "databaseId": 303 if page is None else 404,
+                "url": _issue_url(303 if page is None else 404),
+                "body": f"<!-- ai-pr-reviewer-specialist:{'a' * 32}:event=FALLBACK -->\nHandoff",
+                "viewerDidAuthor": page is not None,
+                "author": {"login": "bot" if page is not None else "human"},
+            })
             return {"data": {"node": {"comments": _connection(
                 nodes, has_next=page is None, cursor="ic1" if page is None else None
             )}}}
@@ -2491,6 +2669,7 @@ def test_managed_state_paginates_threads_comments_and_thread_comments(monkeypatc
     assert [item["fingerprint"] for item in state["threads"]] == ["fp-page2"]
     assert state["threads"][0]["generation"] == 1
     assert [item["fingerprint"] for item in state["general_comments"]] == ["fp-general"]
+    assert [item["id"] for item in state["fallback_comments"]] == [404]
     assert state["changed_files"] == ("a.py",)
     assert state["changed_files_complete"] is True
     assert sum("ManagedReviewThreads" in query for query, _ in calls) == 2

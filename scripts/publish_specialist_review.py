@@ -38,6 +38,9 @@ from scripts.redact import mask_secrets  # noqa: E402
 
 
 def _report_publication(state: Mapping[str, Any], artifact_path: str | None) -> None:
+    if state.get("pending_review_conflict") is not None:
+        print("[review-publisher] pending review conflict: "
+              + mask_secrets(json.dumps(state["pending_review_conflict"])), file=sys.stderr)
     for warning in state.get("publication_warnings", ()):
         print("[review-publisher] warning: " + mask_secrets(json.dumps(warning)), file=sys.stderr)
     for error in state.get('publication_errors', ()):
@@ -49,8 +52,7 @@ def _report_publication(state: Mapping[str, Any], artifact_path: str | None) -> 
         path = Path(artifact_path)
         artifact = json.loads(path.read_text(encoding='utf-8'))
         publishing = artifact.setdefault('publishing', {})
-        publishing['status'] = ('published' if state.get('review_completed') is True
-                                and not state.get('publication_errors') else 'failed')
+        publishing['status'] = _publication_status(state)
         # Consumers already upload this artifact on failure; keep the actual publisher state with it.
         publishing['publication_state'] = state
         temporary = None
@@ -63,6 +65,15 @@ def _report_publication(state: Mapping[str, Any], artifact_path: str | None) -> 
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+
+def _publication_status(state: Mapping[str, Any]) -> str:
+    if not state.get("publication_errors"):
+        if state.get("review_completed") is True:
+            return "published"
+        if state.get("fallback_comment"):
+            return "published_fallback"
+    return "failed"
 
 
 def _json(path: str) -> Any:
@@ -345,10 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         print('[review-publisher] previous review cleanup: '
               + json.dumps(state['previous_review_cleanup'], sort_keys=True), file=sys.stderr)
     _report_publication(state, args.review_artifact)
-    if (
-        state.get("review_completed") is not True
-        or bool(state.get("publication_errors"))
-    ):
+    if _publication_status(state) == "failed":
         print(
             "Specialist review publication was not fully confirmed",
             file=sys.stderr,

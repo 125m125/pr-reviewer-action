@@ -59,6 +59,24 @@ def test_cli_defaults_keep_cleanup_enabled_without_inventing_grants(publication)
     assert not captured["run_url"]
 
 
+def test_cli_records_fallback_as_success_without_a_native_review(publication, tmp_path, monkeypatch, capsys):
+    args, _ = publication
+    path = tmp_path / "artifact.json"
+    path.write_text(json.dumps(artifact()), encoding="utf-8")
+    fallback = {"id": 42, "url": "https://github.com/owner/repo/pull/17#issuecomment-42"}
+    diagnostic = {"visibility": "visible", "drafts": [{"id": "PRR_pending"}]}
+    monkeypatch.setattr(cli.GitHubReviewPublisher, "publish", lambda *args, **kwargs: {
+        "review_completed": False, "fallback_comment": fallback, "publication_errors": [],
+        "pending_review_conflict": diagnostic,
+    })
+    assert cli.main(args + ["--review-artifact", str(path)]) == 0
+    result = json.loads(path.read_text(encoding="utf-8"))["publishing"]
+    assert result["status"] == "published_fallback"
+    assert result["publication_state"]["fallback_comment"] == fallback
+    assert result["publication_state"]["pending_review_conflict"] == diagnostic
+    assert "PRR_pending" in capsys.readouterr().err
+
+
 def test_cli_uses_bound_effective_authorization_and_cleanup_switch(publication, tmp_path):
     args, captured = publication
     path = tmp_path / "artifact.json"
