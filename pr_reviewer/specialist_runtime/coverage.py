@@ -10,7 +10,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
 from typing import Any
 
-from pr_reviewer.specialists import classify_file_roles
+from pr_reviewer.specialists import LOCKFILE_NAMES, classify_file_roles
 
 from .assignments import Assignment
 from .boundary_evaluation import _source_diagnostic
@@ -259,6 +259,11 @@ def _rule_matches(
     return populated
 
 
+def is_lockfile(path: str) -> bool:
+    name = PurePosixPath(path).name.casefold()
+    return name in LOCKFILE_NAMES or name.endswith((".lock", "lock.json"))
+
+
 def derive_obligations(
     topology: Mapping[str, Any],
     classification: Mapping[str, Any] | None,
@@ -271,6 +276,8 @@ def derive_obligations(
     changed = tuple(path for path in _paths(topology.get("changed_files")) if not any(
         fnmatch.fnmatchcase(path, pattern) for pattern in excluded_paths
     ))
+    # Keep generated dependency inventories optional in a mixed change.
+    changed = tuple(path for path in changed if not is_lockfile(path)) or changed
     component_by_id = {str(item["id"]): item for item in policy.components}
     owner_paths: dict[str, tuple[str, ...]] = {}
     for component in topology.get("components", ()):

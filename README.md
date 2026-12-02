@@ -579,6 +579,7 @@ or publishing authority.
 |-------|-------------|----------|---------|
 | `evidence_providers_file` | Optional JSON file in the reviewed repo defining evidence provider commands | No | `""` |
 | `specialist_test_results_file` | Optional repository-local normalized test manifest. When empty on GitHub, bounded same-head artifacts named like JUnit/test-results are discovered and normalized automatically. | No | `""` |
+| `specialist_dependency_lookup` | Enable exact-version, read-only dependency inspection for same-repository specialist reviews. Currently requires npm on the runner; reuses its configured registry, proxy, authentication and cache without installing packages or running scripts. Disabled by default because requested package names are sent to the configured registry. | No | `false` |
 | `evidence_provider_timeout_sec` | Default timeout in seconds for each evidence provider command | No | `30` |
 | `evidence_provider_max_output_bytes` | Max stdout or stderr bytes captured per provider command | No | `20000` |
 | `evidence_provider_parallelism` | Max evidence provider commands run concurrently (set `1` to force serial execution) | No | `4` |

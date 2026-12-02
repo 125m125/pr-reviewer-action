@@ -535,3 +535,15 @@ def test_component_and_lens_exclusions_are_materialized_as_recipe_suppression():
     assert CoverageLedger(obligations).recipe_statuses() == {
         "worker-check": "suppressed_by_policy",
     }
+
+
+def test_mixed_lockfiles_are_optional_but_lockfile_only_change_is_reviewed():
+    from pr_reviewer.specialist_runtime.coverage import derive_obligations
+    from pr_reviewer.specialist_runtime.policy import ReviewPolicy
+
+    def scope(paths):
+        return {path for item in derive_obligations({"changed_files": paths}, {}, ReviewPolicy.minimal())
+                for path in item.scope}
+
+    assert scope(["app/package.json", "app/pnpm-lock.yaml"]) == {"app/package.json"}
+    assert scope(["app/pnpm-lock.yaml"]) == {"app/pnpm-lock.yaml"}
