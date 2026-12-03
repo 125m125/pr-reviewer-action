@@ -500,6 +500,10 @@ inputs:
     description: Optional repository-local normalized CI test manifest; when empty on GitHub, same-head JUnit/test-results artifacts are discovered and normalized automatically
     required: false
     default: ""
+  specialist_dependency_lookup:
+    description: Allow specialists to inspect exact published packages via supported package managers installed on the runner; set false to disable
+    required: false
+    default: "true"
   evidence_provider_timeout_sec:
     description: Default timeout in seconds for each evidence provider command
     required: false
@@ -1117,6 +1121,7 @@ runs:
         CI_STATUS_FINAL: ${{ steps.ci_status.outputs.ci_status_final }}
         CI_STATUS_SKIPPED: ${{ steps.ci_status.outputs.ci_status_skipped }}
         CI_CHECKS_FILE: ${{ runner.temp }}/ci-checks-context.md
+        SPECIALIST_DEPENDENCY_LOOKUP: ${{ inputs.specialist_dependency_lookup }}
         REVIEW_SCOPE: ${{ inputs.review_scope }}
         EFFECTIVE_SCOPE: ${{ steps.precheck.outputs.effective_review_scope }}
         PREVIOUS_HEAD_SHA: ${{ steps.precheck.outputs.previous_head_sha }}

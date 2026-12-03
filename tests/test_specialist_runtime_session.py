@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import pytest
 
 from pr_reviewer.conversation import Conversation
+from pr_reviewer.specialist_runtime.adjudication import adjudicate_candidates
 from pr_reviewer.specialist_runtime.budget import (
     BudgetExhausted,
     BudgetLedger,
@@ -2705,6 +2706,9 @@ def test_investigation_lead_tool_is_bounded_and_resolution_is_assignment_scoped(
 
     assert "report_investigation_lead" in ordinary_tools
     assert "resolve_investigation_lead" not in ordinary_tools
+    lead_tool = next(item for item in ordinary.conversation.tool_schemas
+                     if item["name"] == "report_investigation_lead")
+    assert "checkpoint" not in lead_tool["description"].casefold()
     report_schema = ordinary_tools["report_investigation_lead"]
     assert report_schema["properties"]["evidence_ids"]["maxItems"] == 8
     assert report_schema["properties"]["affected_paths"]["maxItems"] == 8
@@ -2793,7 +2797,7 @@ def test_completion_message_is_not_an_investigation_lead_or_progress(next_action
     assert progressed is False
     response = json.loads(session.conversation.events[-1]["content"])
     assert response["accepted"] is False
-    assert "without tool calls" in response["reason"]
+    assert "checkpoint" not in response["reason"].casefold()
     assert session._snapshot().investigation_leads == ()
 
 
@@ -2848,6 +2852,85 @@ def test_assigned_investigation_lead_can_be_explicitly_resolved():
     resolution = session._snapshot().investigation_lead_resolutions[0]
     assert resolution.lead_id == "lead:abc123"
     assert resolution.status is InvestigationLeadStatus.RESOLVED_NO_ISSUE
+
+
+@pytest.mark.parametrize("mode", ["no_issue", "blocked", "candidate", "candidate_repair", "mixed"])
+def test_lead_followup_finishes_only_after_reported_work_is_saved(mode):
+    lead = InvestigationLead(
+        lead_id="lead:followup", summary="The changed branch may fail.",
+        affected_paths=("a.py",), evidence_ids=(),
+        next_action="Check the changed branch.", required_capability="repository",
+        origin_session_id="S0",
+    )
+    gateway = ScriptedGateway([])
+    session = make_session(gateway, assignment=SpecialistAssignment(
+        assignment_id="lead-only", objective="Investigate the lead",
+        seed_paths=("a.py",), investigation_leads=(lead,),
+        primary_obligation_ids=("OB-code",) if mode == "mixed" else (),
+    ))
+    evidence = seed_successful_tool_exchange(
+        session, call_id="lead-read", path="a.py", content="return wrong_state",
+    )
+    has_candidate = mode in {"candidate", "candidate_repair"}
+    no_issue = tool_call_response("resolve_investigation_lead", {
+        "target": "L1", "status": "blocked" if mode == "blocked" else "resolved_no_issue",
+        "reason": "The caller supplies a fallback.", "evidence_ids": [evidence.id],
+    }, call_id="resolve")
+    if has_candidate:
+        candidate = {
+            "claim": "The changed branch returns the wrong state.",
+            "affected_location": "a.py:4",
+            "causal_chain": "The changed state reaches invalid branch through the invalid return branch.",
+            "severity": "major", "category": "correctness",
+            "supporting_evidence_ids": [evidence.id],
+            "contradicting_evidence_ids": [],
+            "related_targets": [],
+            "consequence_support": reachable_consequence_support(),
+            "user_visible_consequence": "The operation returns the wrong state.",
+            "manual_validation": "Run the changed state-transition test.",
+        }
+        submission = tool_call_response("report_candidate", candidate, call_id="finding")
+        if mode == "candidate":
+            # A trailing "no issue" call must not replace an admitted finding.
+            submission = replace(submission, tool_calls=submission.tool_calls + no_issue.tool_calls)
+        if mode == "candidate_repair":
+            invalid = tool_call_response(
+                "report_candidate", {**candidate, "severity": ""}, call_id="invalid",
+            )
+            gateway.responses.append(replace(no_issue, tool_calls=no_issue.tool_calls + invalid.tool_calls))
+    else:
+        submission = no_issue
+    gateway.responses.extend([submission, checkpoint_response(inspected=[], unresolved=[])])
+
+    result = session.explore()
+    if mode != "mixed":
+        session.settle_for_scheduling()
+        result = session.finalize()
+
+    resolution, = result.investigation_lead_resolutions
+    expected_status = (
+        "resolved_candidate" if has_candidate else "blocked" if mode == "blocked" else "resolved_no_issue"
+    )
+    assert resolution.status.value == expected_status
+    assert resolution.evidence_ids == (evidence.id,)
+    assert resolution.candidate_ids == result.checkpoint.candidate_finding_ids
+    assert len(result.checkpoint.candidate_finding_ids) == has_candidate
+    assert len(gateway.requests) == (2 if mode in {"mixed", "candidate_repair"} else 1)
+    if mode == "mixed":
+        assert result.checkpoint.working_summary == "The checkpoint retains the current working state."
+        assert "without a final checkpoint" not in gateway.requests[0].messages
+    else:
+        assert "without a final checkpoint" in gateway.requests[0].messages
+    if has_candidate:
+        review = adjudicate_candidates(
+            session.candidate_findings,
+            {"decisions": [{"candidate_id": resolution.candidate_ids[0], "action": "keep"}]},
+            session.evidence_store,
+            obligations={},
+            changed_files=("a.py",),
+        )
+        finding, = review.accepted
+        assert finding.investigation_lead_id == lead.lead_id
 
 
 def test_single_assigned_lead_is_resolved_when_it_produces_a_candidate():
@@ -8327,7 +8410,7 @@ def test_coverage_feedback_resumes_same_conversation_and_budget():
     session = make_session(gateway, tool_calls=4, model_turns=8)
     first = session.explore()
     conversation_identity = id(session.conversation)
-    session.apply_coverage_feedback(["OB-tests"])
+    session.apply_coverage_feedback(["OB-tests"], "Does the fixture exercise an empty input?")
     second = session.explore()
 
     assert id(session.conversation) == conversation_identity
@@ -8338,6 +8421,7 @@ def test_coverage_feedback_resumes_same_conversation_and_budget():
     assert gateway.requests[2].messages_contain("tests/test_a.py") is False
     assert gateway.requests[2].messages_contain("a.py") is True
     assert gateway.requests[2].messages_contain("Record the answer before investigating anything else")
+    assert gateway.requests[2].messages_contain("Does the fixture exercise an empty input?")
     assert all(request.deadline_at == session.lease.deadline_at for request in gateway.requests)
 
 

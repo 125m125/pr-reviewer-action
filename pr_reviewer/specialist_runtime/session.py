@@ -198,7 +198,7 @@ _CANDIDATE_DRAFT_PROPERTIES: dict[str, Any] = {
     },
     "related_targets": {
         "type": "array", "items": {"type": "string"},
-        "description": "Assigned obligation handles such as O1.",
+        "description": "Assigned obligation handles such as O1. Use [] for a lead-only assignment with no obligations.",
     },
     "consequence_support": _CONSEQUENCE_SUPPORT_SCHEMA,
     "user_visible_consequence": {"type": "string"},
@@ -392,8 +392,7 @@ _OBLIGATION_LOCAL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "Report a concrete, evidence-backed suspicion outside the current "
             "assignment that warrants separate investigation. If the defect is "
             "already proven, use report_candidate instead. Do not report completion "
-            "or 'no further work' as a lead. If finished, respond without tool calls; "
-            "the controller will request a checkpoint."
+            "or 'no further work' as a lead. Follow your assignment's completion instructions."
         ),
         "parameters": {"type": "object", "properties": {
             "summary": {"type": "string", "maxLength": 500},
@@ -1852,6 +1851,8 @@ class SpecialistSession:
         )
         payload = json.loads(prompt.split("\n", 1)[1])
         payload["delegation_receipts"] = self._delegation_receipts
+        if self._lead_only_followup():
+            payload["investigation_lead_completion"] = self._lead_only_completion_instruction()
         if include_followup_reminder and (reminder := self._external_source_reminder()):
             payload["followup_source_reminder"] = reminder.strip()
         payload["ownership_instruction"] = (
@@ -2034,6 +2035,20 @@ class SpecialistSession:
         all_ids = tuple(getattr(self.assignment, "obligation_ids", ()))
         independent = tuple(getattr(self.assignment, "independent_obligation_ids", ()))
         return tuple(dict.fromkeys((*primary, *all_ids, *independent)))
+
+    def _lead_only_followup(self) -> bool:
+        return bool(self._assigned_investigation_lead_ids) and not self._assigned_obligation_ids()
+
+    @staticmethod
+    def _lead_only_completion_instruction() -> str:
+        return (
+            "Report a supported defect with report_candidate and related_targets: []; "
+            "an accepted candidate resolves the sole assigned lead. Otherwise use "
+            "resolve_investigation_lead for a no-issue or blocked outcome. "
+            "Once the controller accepts the outcome, it ends this follow-up without a final "
+            "checkpoint or another turn. Gather the evidence first; if there are multiple supported "
+            "findings, submit their report_candidate calls in the same turn."
+        )
 
     def _repository_source_provenance(
         self, tool: str, arguments: Mapping[str, Any],
@@ -3189,6 +3204,17 @@ class SpecialistSession:
             if self._tool_calls_deferred_for_checkpoint:
                 self._tool_calls_deferred_for_checkpoint = False
                 return self._checkpoint_and_resume("deferred-tool-result-growth")
+            if (
+                self._lead_only_followup()
+                and self._assigned_investigation_lead_ids <= self._investigation_lead_resolutions.keys()
+                and all(
+                    self._tool_activity_outcomes.get(str(call.get("id") or "")) == "successful"
+                    for call in turn.tool_calls if call.get("name") == "report_candidate"
+                )
+            ):
+                # The whole batch has run; accepted outcomes are already in the ledger.
+                self.state = SessionState.CHECKPOINT
+                return self._snapshot(degraded=self._checkpoint_state_degraded)
             if self._repeated_obligation_rejection:
                 self._repeated_obligation_rejection = False
                 return self.request_checkpoint(
@@ -3484,6 +3510,16 @@ class SpecialistSession:
                 }
                 self._add_tool_result(call_id, payload)
                 return False
+            previous = self._investigation_lead_resolutions.get(lead_id)
+            if (
+                self._lead_only_followup() and previous is not None
+                and previous.status is InvestigationLeadStatus.RESOLVED_CANDIDATE
+            ):
+                self._add_tool_result(call_id, {
+                    "accepted": False, "target": target,
+                    "reason": "An active candidate already resolved this lead.",
+                })
+                return False
             evidence_ids = tuple(dict.fromkeys(
                 item for value in _tool_string_list(arguments.get("evidence_ids"))
                 if (item := _resolve_retained_evidence_id(value, retained)) is not None
@@ -3524,8 +3560,7 @@ class SpecialistSession:
                 "accepted": False,
                 "reason": (
                     "A lead requires a concrete unanswered question and next action, "
-                    "not a completion message. If finished, respond without tool calls; "
-                    "the controller will request a checkpoint."
+                    "not a completion message. Follow your assignment's completion instructions."
                 ),
             })
             return False
@@ -3704,6 +3739,9 @@ class SpecialistSession:
                 if item.candidate_id != candidate_id
             )
             self._candidate_statuses[candidate_id] = "withdrawn"
+            for lead_id, resolution in tuple(self._investigation_lead_resolutions.items()):
+                if candidate_id in resolution.candidate_ids:
+                    del self._investigation_lead_resolutions[lead_id]
             self._candidate_withdrawals[candidate_id] = {
                 "reason": reason,
                 "evidence_ids": list(evidence_ids),
@@ -6492,7 +6530,10 @@ class SpecialistSession:
         if "related_targets" in value and "related_obligation_ids" in value:
             return None, "use only related_targets, not both obligation linkage fields"
         raw_obligations = _strings(value.get("related_targets", value.get("related_obligation_ids")))
-        if not raw_obligations:
+        lead_id = ""
+        if self._lead_only_followup() and len(self._assigned_investigation_lead_ids) == 1:
+            lead_id = next(iter(self._assigned_investigation_lead_ids))
+        if not raw_obligations and not lead_id:
             return None, "candidate has no related obligation targets"
         obligations: list[str] = []
         for target in raw_obligations:
@@ -6531,6 +6572,7 @@ class SpecialistSession:
             supporting_evidence_ids=supporting,
             contradicting_evidence_ids=contradicting,
             related_obligation_ids=resolved_obligations,
+            investigation_lead_id=lead_id,
             collector_session_id=self.session_id,
             model_identity=(
                 next(iter(model_identities)) if len(model_identities) == 1 else ""
@@ -6895,7 +6937,7 @@ class SpecialistSession:
             else checkpoint
         )
 
-    def apply_coverage_feedback(self, gaps: list[str] | tuple[str, ...]) -> None:
+    def apply_coverage_feedback(self, gaps: list[str] | tuple[str, ...], question: str = "") -> None:
         """Append targeted controller gaps without replacing lifetime state."""
         if self._final_result is not None:
             return
@@ -6916,6 +6958,8 @@ class SpecialistSession:
                 if not self.obligation_assessments.assessment(target).next_actions_consumed
                 for action in self.obligation_assessments.assessment(target).next_actions
             )
+            if question:
+                next_actions = (question,)
             source_reminder = self._external_source_reminder() if next_actions else ""
             question_rule = (
                 "Work on one concrete unanswered question from the selected scope. "
@@ -6923,6 +6967,11 @@ class SpecialistSession:
                 "the question, supports a defect, or identifies a concrete blocker, record the "
                 "outcome and stop. Do not recheck unrelated code or continue after sufficient evidence."
             )
+            if question:
+                question_rule += (
+                    " State the selected question's answer or blocker in the disposition reason. "
+                    "Keep the obligation partial or unresolved if this answer does not establish full coverage."
+                )
             self._continuation_scope = (
                 " Continue only the latest controller-selected gaps: "
                 + json.dumps([target for value in normalized
@@ -7004,19 +7053,23 @@ class SpecialistSession:
             )
         self.state = SessionState.COVERAGE_EVALUATION
         source_reminder = self._external_source_reminder()
+        completion = (
+            self._lead_only_completion_instruction()
+            if self._lead_only_followup() else
+            "Report a proven defect with report_candidate, or close the lead with "
+            "resolve_investigation_lead. Once resolved, stop without tool calls so "
+            "the controller can checkpoint."
+        )
         self._continuation_scope = (
             " Continue only the controller-selected lead " + normalized_target
             + ": " + lead.summary + ". Next action: " + lead.next_action
-            + ". Once the lead is resolved, stop without tool calls; the controller will "
-            "request a checkpoint. Do not reopen other gaps, repeat completed checks, "
+            + ". " + completion + " Do not reopen other gaps, repeat completed checks, "
             "or resubmit active candidates. Resuming after compaction does not expand this task."
             + source_reminder
         )
         self.conversation.add_user(
             "Controller-selected investigation lead. Tools are available again. "
-            "Investigate only this lead, report a proven defect with report_candidate, "
-            "or explicitly close it with resolve_investigation_lead. Once resolved, "
-            "stop without tool calls so the controller can checkpoint; do not reopen "
+            "Investigate only this lead. " + completion + " Do not reopen "
             "other obligations or resubmit active candidates. Lead: "
             + json.dumps({
                 "target": normalized_target,

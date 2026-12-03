@@ -2116,6 +2116,48 @@ def test_handoff_summarizer_prompt_limits_prose_to_controller_facts(
     assert "do not refer to hidden questions" in prompt_lower
 
 
+@pytest.mark.parametrize("enabled, npm, fork, advertised", [
+    (None, "npm", "false", True),
+    (True, None, "false", False),
+    (False, "npm", "false", False),
+    (True, "npm", "true", False),
+    (True, "npm", "false", True),
+])
+def test_dependency_tool_advertises_installed_backends_unless_disabled(
+    monkeypatch, tmp_path, enabled, npm, fork, advertised,
+):
+    from pr_reviewer.specialist_runtime.assignments import Assignment
+    from pr_reviewer.specialist_runtime.coverage import CoverageLedger
+    from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+
+    monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
+    monkeypatch.setenv("AI_MODEL", "local-model")
+    if enabled is None:
+        monkeypatch.delenv("SPECIALIST_DEPENDENCY_LOOKUP", raising=False)
+    else:
+        monkeypatch.setenv("SPECIALIST_DEPENDENCY_LOOKUP", str(enabled).lower())
+    monkeypatch.setenv("IS_FORK_PR", fork)
+    monkeypatch.setenv("TOOL_ENABLE_FOR_FORKS", "true")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(tmp_path / npm) if npm else None)
+    controller = cli.build_controller(cli.CliConfig.from_env(workspace=workspace))
+    assignment = Assignment(
+        id="dependencies", title="Dependencies", objective="Review the dependency changes",
+        obligation_ids=(), recipe_ids=(), lenses=(), seed_paths=(), boundary_paths=(),
+        expected_evidence=(), estimated_turns=1, priority="normal",
+    )
+    session = controller._cli_session_factory(
+        assignment, SessionLease(RunPhase.INITIAL, 10**20), None,
+        EvidenceStore(), CoverageLedger(()), (), "session:test:g0",
+    )
+    tool = next((tool for tool in session.conversation.tool_schemas
+                 if tool["name"] == "inspect_dependency"), None)
+    assert (tool is not None) == advertised
+    if tool:
+        assert tool["parameters"]["properties"]["ecosystem"]["enum"] == ["npm"]
+
+
 def test_specialist_prompt_requires_exact_honest_changed_locations(
     monkeypatch, tmp_path,
 ):

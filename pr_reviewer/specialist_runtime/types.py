@@ -217,6 +217,7 @@ class CandidateFinding:
     manual_validation: str = ""
     contributor_candidate_ids: tuple[str, ...] = ()
     controller_root_fingerprint: str = ""
+    investigation_lead_id: str = ""
 
 
 @dataclass(frozen=True)

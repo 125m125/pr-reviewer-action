@@ -291,6 +291,15 @@ def test_compact_negotiation_routes_open_lead_to_capable_existing_session():
     assert action.obligation_ids == ()
     assert action.session_id == "S2"
 
+    action = validate_compact_negotiation({
+        "kind": "new_session", "target": "L1",
+        "reason": "A fresh specialist can check the lead.",
+        "question": "Can another source answer this?",
+    }, state).actions[0]
+    assert action.kind == "new_session"
+    assert action.lead_ids == ("lead:web",)
+    assert action.question == ""
+
 
 def test_lead_negotiation_retains_previous_attempt_outcome():
     lead = InvestigationLead(
@@ -474,12 +483,14 @@ def test_compact_negotiation_uses_controller_target_handle_and_derives_authority
         "kind": "resume",
         "target": target["handle"],
         "reason": "The durable owner needs one bounded implementation check.",
+        "question": "Does the mapper preserve float precision?",
     }, state)
 
     assert proposal.actions[0].obligation_ids == ("OB2",)
     assert proposal.actions[0].session_id == "S2"
     assert proposal.actions[0].expected_evidence == ("implementation",)
     assert proposal.actions[0].estimated_turns == 1
+    assert proposal.actions[0].question == "Does the mapper preserve float precision?"
 
 
 def test_compact_negotiation_offers_resume_only_for_novel_checkpoint_action():

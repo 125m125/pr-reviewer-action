@@ -100,6 +100,7 @@ class AcceptedFinding:
     contributor_candidate_ids: tuple[str, ...] = ()
     user_visible_consequences: tuple[str, ...] = ()
     manual_validations: tuple[str, ...] = ()
+    investigation_lead_id: str = ""
 
     @property
     def affected_location(self) -> str:
@@ -1111,6 +1112,7 @@ def _candidate_from_accepted(value: AcceptedFinding | CandidateFinding) -> Candi
         manual_validation=value.manual_validation,
         contributor_candidate_ids=value.contributor_candidate_ids,
         controller_root_fingerprint=value.root_cause_fingerprint,
+        investigation_lead_id=value.investigation_lead_id,
     )
 
 
@@ -1159,7 +1161,7 @@ def _authorize(
         for item in validations
     ):
         return None, "non-distinct-required-finding-detail"
-    if not candidate.related_obligation_ids:
+    if not (candidate.related_obligation_ids or candidate.investigation_lead_id):
         return None, "missing-related-obligation"
     if any(obligation_id not in obligations for obligation_id in candidate.related_obligation_ids):
         return None, "unknown-related-obligation"
@@ -1235,6 +1237,7 @@ def _authorize(
         contributor_candidate_ids=(
             candidate.contributor_candidate_ids or (candidate.candidate_id,)
         ),
+        investigation_lead_id=candidate.investigation_lead_id,
     ), ""
 
 

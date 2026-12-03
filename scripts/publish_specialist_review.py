@@ -320,6 +320,11 @@ def main(argv: list[str] | None = None) -> int:
                 or type(snapshot.get("pr_number")) is not int or snapshot["pr_number"] != args.pr_number):
             raise ValueError("review-thread snapshot identity mismatch")
     run_url = _run_url(args.run_url, args.repo)
+    workflow_attempt = None
+    if run_url and run_url == _run_url(None, args.repo):
+        match = re.search(r"/runs/([0-9]+)(?:/attempts/([0-9]+))?$", run_url)
+        if match:
+            workflow_attempt = (int(match[1]), int(match[2] or "1"))
     client = GhReviewClient(action_root=args.action_root)
     publisher = GitHubReviewPublisher(
         client, state_path=args.state, max_attempts=args.max_attempts
@@ -343,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         review_thread_associations=threads.get("associations", ()),
         allowed_github_repositories=allowed_repositories,
         run_url=run_url,
+        workflow_attempt=workflow_attempt,
         cleanup_previous_reviews=args.cleanup_previous_reviews,
         approval_policy=PublisherApprovalPolicy(
             allow_approve=args.allow_approve,
