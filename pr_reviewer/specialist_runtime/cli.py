@@ -176,10 +176,11 @@ _ROLE_SYSTEM = {
     ),
     "negotiator": (
         "Choose exactly one bounded action for one controller-provided target handle. "
-        "Return only {\"kind\":string,\"target\":string,\"reason\":string,\"question\":string}. "
-        "For an obligation resume or consult, put the one concrete evidence question to hand "
-        "to the specialist in question (400 characters max). Put scheduling justification in reason. "
-        "For other actions leave question empty. "
+        "Return only {\"kind\":string,\"target\":string,\"reason\":string}, plus question "
+        "only for resume or consult on an obligation (a U# target). In that case, put the "
+        "single concrete evidence question for the specialist in question (400 characters max). "
+        "For any L# target, use the lead's existing next action: omit question and put only "
+        "the scheduling justification in reason. For new_session or record_unknown, omit question. "
         "The action vocabulary is resume, consult, new_session, and record_unknown. "
         "Choose kind only from the selected target's allowed_actions; the overall "
         "vocabulary does not make every action legal for every target. In particular, "
@@ -1226,7 +1227,7 @@ def build_controller(
     )
     npm = (
         shutil.which("npm")
-        if config.environment.get("SPECIALIST_DEPENDENCY_LOOKUP", "").strip().lower() == "true"
+        if config.environment.get("SPECIALIST_DEPENDENCY_LOOKUP", "true").strip().lower() == "true"
         else None
     )
     # Never execute a package manager binary supplied by the reviewed tree.

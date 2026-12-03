@@ -1140,14 +1140,16 @@ def validate_compact_negotiation(
             "compact proposal must contain kind, target, reason and, for an obligation follow-up, question; not actions"
         )
     proposal = validate_negotiation(_compact_raw_to_legacy(raw, state), state)
-    if "question" not in raw or raw["question"] == "":
-        return proposal
     action = proposal.actions[0]
-    question = raw["question"]
+    # Lead actions already have a controller-owned next_action. An extra
+    # question must neither override it nor discard an otherwise valid choice.
+    if not action.obligation_ids or action.kind not in {"resume", "consult"}:
+        return proposal
+    question = raw.get("question", "")
+    if question == "":
+        return proposal
     if not isinstance(question, str) or not question.strip() or len(question) > 400:
         raise NegotiationError("question must be a non-empty string of at most 400 characters")
-    if not action.obligation_ids or action.kind not in {"resume", "consult"}:
-        raise NegotiationError("question is only valid for an obligation resume or consult")
     return NegotiationProposal((replace(action, question=" ".join(question.split())),))
 
 

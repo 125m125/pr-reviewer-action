@@ -2117,12 +2117,13 @@ def test_handoff_summarizer_prompt_limits_prose_to_controller_facts(
 
 
 @pytest.mark.parametrize("enabled, npm, fork, advertised", [
+    (None, "npm", "false", True),
     (True, None, "false", False),
     (False, "npm", "false", False),
     (True, "npm", "true", False),
     (True, "npm", "false", True),
 ])
-def test_dependency_tool_only_advertises_installed_opted_in_backends(
+def test_dependency_tool_advertises_installed_backends_unless_disabled(
     monkeypatch, tmp_path, enabled, npm, fork, advertised,
 ):
     from pr_reviewer.specialist_runtime.assignments import Assignment
@@ -2131,7 +2132,10 @@ def test_dependency_tool_only_advertises_installed_opted_in_backends(
 
     monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("AI_MODEL", "local-model")
-    monkeypatch.setenv("SPECIALIST_DEPENDENCY_LOOKUP", str(enabled).lower())
+    if enabled is None:
+        monkeypatch.delenv("SPECIALIST_DEPENDENCY_LOOKUP", raising=False)
+    else:
+        monkeypatch.setenv("SPECIALIST_DEPENDENCY_LOOKUP", str(enabled).lower())
     monkeypatch.setenv("IS_FORK_PR", fork)
     monkeypatch.setenv("TOOL_ENABLE_FOR_FORKS", "true")
     workspace = tmp_path / "checkout"

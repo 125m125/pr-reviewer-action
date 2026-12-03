@@ -4955,7 +4955,8 @@ class ReviewController:
             unambiguous = all((
                 item.claim.strip(), item.affected_location.strip(), item.causal_chain.strip(),
                 item.user_visible_consequence.strip(), item.manual_validation.strip(),
-                item.supporting_evidence_ids, item.related_obligation_ids,
+                item.supporting_evidence_ids,
+                item.related_obligation_ids or item.investigation_lead_id,
             ))
             decisions.append({
                 "candidate_id": item.candidate_id,

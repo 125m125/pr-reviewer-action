@@ -501,9 +501,9 @@ inputs:
     required: false
     default: ""
   specialist_dependency_lookup:
-    description: Allow specialists to inspect exact published packages via supported package managers installed on the runner
+    description: Allow specialists to inspect exact published packages via supported package managers installed on the runner; set false to disable
     required: false
-    default: "false"
+    default: "true"
   evidence_provider_timeout_sec:
     description: Default timeout in seconds for each evidence provider command
     required: false
