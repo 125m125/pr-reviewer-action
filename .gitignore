@@ -28,3 +28,7 @@ test_uploads/
 
 # Local subagent-driven development progress
 .superpowers/
+
+# Local competition inputs and results
+/competition-results/
+/examples/competition.local.json
