@@ -1227,6 +1227,26 @@ You can force specific behavior:
     review_scope: incremental
 ```
 
+## Local model competition
+
+Use [the example config](examples/competition.json) to benchmark local models on one GitHub pull request, including a closed or merged PR. Install PyYAML in your Python environment and have Git, GitHub CLI, and a Linux Docker engine available. Set `GH_TOKEN` to a read-only token with access to the target PR and any repository data the reviewer needs.
+
+```powershell
+python -m pip install PyYAML
+python scripts/competition.py examples/competition.local.json
+```
+
+Copy the example to `examples/competition.local.json` and update its PR URL, checkout, and model commands. The checkout must already be at the PR head commit. The runner reads the commit's `.github/workflows/ai-review.yml` by default. Set `workflow_file` to use another workflow with a single `pr-reviewer-action` step. Its review inputs provide the defaults, then the config's shared `inputs` and each model's `inputs` override them. The runner uses the reviewer code from this checkout and the digest-pinned movieHRdb runtime by default. Set `image` to choose another compatible image.
+
+- Set `inputs.search_url` to the search endpoint reachable inside Docker, or provide the workflow variable through `variables`. The example leaves search unset. For values such as `ai_api_key`, use `{"env": "MY_MODEL_API_KEY"}` to read a credential from the host environment.
+- Set `evidence_providers_file` explicitly in the local config if you trust that file at the PR head and want to run its commands. The other review tools and live enrichment use the workflow settings.
+- `ready_url` is probed from the host. `ai_base_url` is used from inside Docker, so use a hostname or address that reaches the host server from your Docker engine. Readiness uses a successful HTTP response and sends no inference request.
+- Use a foreground `start` command as an argument list. An optional `stop` argument list runs before advancing to the next model. Without it, the runner terminates the foreground process. Set `cwd` relative to the config to run both commands from a different directory. Set `server_log` relative to that working directory to copy a separate server log after shutdown.
+- `attempts` defaults to one. The process stays up between attempts. `startup_timeout_sec` defaults to 300 and `review_timeout_sec` to 10800. For model-to-model comparisons, point any configured specialist, routing, and fallback model inputs at the same model being benchmarked.
+- Windows stays awake through the run. Set `shutdown_after_run` to `true` for the one-minute countdown with **Shut down now** and **Cancel**. Closing the window also cancels shutdown. The window appears after the final model is cleaned up, including when some review attempts failed.
+
+Results go under a timestamped directory inside `output_dir`. Start with `summary.json` for attempt status, timing, verdict, and available usage data. `grading/` contains the PR context and reviews keyed by anonymous run ID. Model folders contain console logs, step outputs, and per-attempt workspaces with the checked-out source and full reviewer artifacts. Allow disk space for a checkout per attempt. The container runs the review itself with live enrichment and tools, and omits the action's GitHub publishing stages.
+
 ## 🔧 Local model troubleshooting
 
 The action is designed local-model-first (ollama, llama.cpp, vLLM, or anything behind an OpenAI/Anthropic-compatible proxy like LiteLLM). The settings below cover the failure modes that come up most often with self-hosted endpoints.

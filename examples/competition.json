@@ -1,0 +1,46 @@
+{
+  "pull_request": "https://github.com/125m125/movieHRdb/pull/1234",
+  "checkout": "../../movieHRdb",
+  "output_dir": "../competition-results",
+  "shutdown_after_run": false,
+  "inputs": {
+    "ai_request_timeout_sec": 1200,
+    "search_url": ""
+  },
+  "models": [
+    {
+      "name": "qwen-27b-iq4",
+      "start": [
+        "C:/llm/ik_llama/llama-server.exe",
+        "--model", "C:/llm/models/qwen-27b-iq4.gguf",
+        "--ctx-size", "65536",
+        "--host", "0.0.0.0",
+        "--port", "8080"
+      ],
+      "ready_url": "http://127.0.0.1:8080/health",
+      "attempts": 2,
+      "inputs": {
+        "ai_model": "qwen-27b-iq4",
+        "ai_base_url": "http://host.docker.internal:8080/v1",
+        "model_context_tokens": 65536
+      }
+    },
+    {
+      "name": "qwen-35b",
+      "start": [
+        "C:/llm/ik_llama/llama-server.exe",
+        "--model", "C:/llm/models/qwen-35b.gguf",
+        "--ctx-size", "65536",
+        "--host", "0.0.0.0",
+        "--port", "8080"
+      ],
+      "ready_url": "http://127.0.0.1:8080/health",
+      "attempts": 2,
+      "inputs": {
+        "ai_model": "qwen-35b",
+        "ai_base_url": "http://host.docker.internal:8080/v1",
+        "model_context_tokens": 65536
+      }
+    }
+  ]
+}
