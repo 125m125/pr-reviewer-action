@@ -508,6 +508,7 @@ class CliConfig:
     response_format: str
     tokens_param: str
     reasoning_effort: str | None
+    no_reasoning_effort: str
     structured_chat_template_kwargs: Mapping[str, object]
     request_timeout_sec: int
     max_tokens: int
@@ -644,6 +645,7 @@ class CliConfig:
             response_format=source.get("AI_RESPONSE_FORMAT", "off").strip().lower(),
             tokens_param=tokens_param,
             reasoning_effort=(source.get("AI_REASONING_EFFORT", "").strip() or None),
+            no_reasoning_effort=source.get("AI_NO_REASONING_EFFORT", "").strip() or "none",
             structured_chat_template_kwargs=structured_template_kwargs,
             request_timeout_sec=request_timeout,
             max_tokens=_positive_int(source, "SPECIALIST_MAX_TOKENS", 4096),
@@ -690,21 +692,27 @@ class _ConfiguredGateway(OpenAIModelGateway):
 
     def __init__(
         self, *args: object, default_temperature: float, tokens_param: str,
-        reasoning_effort: str | None, **kwargs: object,
+        reasoning_effort: str | None, no_reasoning_effort: str, **kwargs: object,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.default_temperature = default_temperature
         self.tokens_param = tokens_param
         self.reasoning_effort = reasoning_effort
+        self.no_reasoning_effort = no_reasoning_effort
 
     def complete(self, request: ModelTurnRequest):
+        # Controller and session use an explicit "none" for forced structured turns.
+        effort = (
+            self.no_reasoning_effort if request.reasoning_effort == "none"
+            else request.reasoning_effort or self.reasoning_effort
+        )
         request = replace(
             request,
             temperature=(
                 self.default_temperature if request.temperature is None else request.temperature
             ),
             tokens_param=self.tokens_param,
-            reasoning_effort=request.reasoning_effort or self.reasoning_effort,
+            reasoning_effort=effort,
         )
         return super().complete(request)
 
@@ -892,6 +900,11 @@ def _policy(config: CliConfig) -> tuple[ReviewPolicy, bool, str]:
 
 def _manual_policy_authorization(config: CliConfig) -> bool:
     event_name = config.environment.get("GITHUB_EVENT_NAME", "").strip()
+    if not event_name:
+        return (
+            config.environment.get("PR_REVIEWER_LOCAL_COMPETITION") == "true"
+            and config.environment.get("GITHUB_ACTIONS") != "true"
+        )
     if event_name == "workflow_dispatch":
         return True
     event_path = config.environment.get("GITHUB_EVENT_PATH", "").strip()
@@ -1101,6 +1114,7 @@ def load_workspace(config: CliConfig) -> ReviewWorkspace:
             "response_format": config.response_format,
             "tokens_param": config.tokens_param,
             "reasoning_effort": config.reasoning_effort,
+            "no_reasoning_effort": config.no_reasoning_effort,
             "request_timeout_sec": config.request_timeout_sec,
             "max_tokens": config.max_tokens,
             "planner_max_tokens": config.planner_max_tokens,
@@ -1222,6 +1236,7 @@ def build_controller(
         default_temperature=config.temperature,
         tokens_param=config.tokens_param,
         reasoning_effort=config.reasoning_effort,
+        no_reasoning_effort=config.no_reasoning_effort,
         structured_chat_template_kwargs=config.structured_chat_template_kwargs,
         evidence_handle_logger=runtime_logger,
     )

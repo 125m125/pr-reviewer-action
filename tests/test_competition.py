@@ -1,10 +1,42 @@
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from scripts import competition
+
+
+def test_arena_config_passes_policy_and_model_efforts_to_review_container(tmp_path, monkeypatch):
+    env = competition.review_environment(
+        {"review_policy_file": ".github/pr-policy.json"},
+        {"review_policy_file": ".github/replacement.json"},
+        {"ai_model": "qwen4", "ai_reasoning_effort": "high", "ai_no_reasoning_effort": "off"},
+        {},
+    )
+    launches = []
+
+    def docker(*args, **kwargs):
+        if args[0] == "create":
+            launches.append((args, kwargs["env"]))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(competition, "docker_command", docker)
+    assert competition.run_attempt(
+        attempt_dir=tmp_path,
+        settings=env,
+        target={"repo": "owner/repo", "number": "216", "head": "abc", "image": "image",
+                "objects": tmp_path, "token": "test-token"},
+        timeout=30,
+    ) == 0
+    (args, docker_env), = launches
+    assert ("--env", "PR_REVIEWER_LOCAL_COMPETITION") in tuple(zip(args, args[1:]))
+    assert docker_env["PR_REVIEWER_LOCAL_COMPETITION"] == "true"
+    assert docker_env["REVIEW_POLICY_FILE"] == ".github/replacement.json"
+    assert docker_env["AI_REASONING_EFFORT"] == "high"
+    assert docker_env["AI_NO_REASONING_EFFORT"] == "off"
+    assert docker_env["ALLOW_APPROVE"] == "false"
 
 
 def test_workflow_settings_precedence(tmp_path):
@@ -125,10 +157,70 @@ def test_specialist_stats_are_in_attempt_summary(tmp_path):
             ],
         },
         "evaluation_status": "degraded",
+        "policy": {"digest": "test-digest", "authorization": {"authorized": True}},
     }), encoding="utf-8")
     record = {"status": "timeout"}
     competition.record_review(tmp_path, tmp_path, record)
     assert record["evaluation_status"] == "degraded"
+    assert record["policy"] == {"digest": "test-digest", "authorization": {"authorized": True}}
     assert record["usage"]["specialist"] == {
         "model_turns": 2, "tool_calls": 5, "prompt_tokens": 100, "completion_tokens": 30
     }
+
+
+def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch):
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    (examples / "workflow.yml").write_text(
+        "jobs: {review: {steps: [{uses: 125m125/pr-reviewer-action@rev}]}}",
+        encoding="utf-8",
+    )
+    config = examples / "competition.local.json"
+    config.write_text(json.dumps({
+        "checkout": "..",
+        "pull_request": "https://github.com/example/project/pull/16",
+        "workflow_file": "workflow.yml",
+        "output_dir": "../competition-results",
+        "models": [{
+            "name": "local",
+            "start": ["model-server"],
+            "ready_url": "http://localhost:8080/health",
+            "inputs": {"ai_model": "local", "ai_base_url": "http://host.docker.internal:8080/v1"},
+        }],
+    }), encoding="utf-8")
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setattr(competition.subprocess, "check_output", lambda *args, **kwargs: json.dumps({
+        "number": 16, "head": {"sha": "abc"}, "base": {"sha": "def"},
+    }))
+    monkeypatch.setattr(competition, "git_output", lambda *args: "abc")
+    monkeypatch.setattr(competition, "docker_command", lambda *args, **kwargs: SimpleNamespace(
+        stdout="linux\n", returncode=0,
+    ))
+
+    def collect_fixture_review(models, base, output, target):
+        attempt = output / "local" / "attempt-01"
+        workspace = attempt / "workspace"
+        grading = output / "grading"
+        workspace.mkdir(parents=True)
+        grading.mkdir()
+        competition.write_json(workspace / "ai-output.json", {
+            "verdict": "request_changes", "findings": [{"title": "Incorrect total"}],
+            "review_markdown": "Fix the total.",
+        })
+        competition.write_json(workspace / "specialist-review-artifact.json", {
+            "evaluation_status": "complete", "budgets": {"totals": {"model_turns": 2}},
+        })
+        record = {"id": "test-review", "status": "completed"}
+        competition.record_review(attempt, grading, record)
+        competition.write_json(output / "summary.json", [record])
+        return 0
+
+    monkeypatch.setattr(competition, "run_models", collect_fixture_review)
+    assert competition.competition(config) == 0
+    run, = (tmp_path / "competition-results").iterdir()
+    grading = json.loads((run / "grading" / "test-review.json").read_text(encoding="utf-8"))
+    assert grading["findings"] == [{"title": "Incorrect total"}]
+    record, = json.loads((run / "summary.json").read_text(encoding="utf-8"))
+    assert record["verdict"] == "request_changes"
+    assert record["findings_count"] == 1
+    assert record["usage"]["specialist"] == {"model_turns": 2}

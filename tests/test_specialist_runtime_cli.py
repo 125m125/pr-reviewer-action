@@ -1487,14 +1487,17 @@ def _successful_transport(captured):
     return transport
 
 
+@pytest.mark.parametrize("no_reasoning_effort", [None, "off"])
 def test_change_summarizer_continues_truncated_reasoning_then_forces_json_response(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, no_reasoning_effort,
 ):
     monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("AI_MODEL", "local-model")
     monkeypatch.setenv("AI_RESPONSE_FORMAT", "json_schema")
     monkeypatch.setenv("AI_REASONING_EFFORT", "high")
     monkeypatch.setenv("SPECIALIST_PLANNER_MAX_TOKENS", "8192")
+    if no_reasoning_effort is not None:
+        monkeypatch.setenv("AI_NO_REASONING_EFFORT", no_reasoning_effort)
     controller = cli.build_controller(cli.CliConfig.from_env(workspace=tmp_path))
     payloads = []
     responses = iter((
@@ -1562,7 +1565,8 @@ def test_change_summarizer_continues_truncated_reasoning_then_forces_json_respon
         }
         for message in payloads[2]["messages"]
     )
-    assert payloads[2]["reasoning_effort"] == "none"
+    assert payloads[0]["reasoning_effort"] == "high"
+    assert payloads[2]["reasoning_effort"] == (no_reasoning_effort or "none")
     assert payloads[2]["response_format"] == {"type": "json_object"}
 
 
@@ -1732,11 +1736,14 @@ def test_change_summarizer_repair_keeps_reasoning_and_partial_content(
     assert payloads[1]["reasoning_effort"] == "none"
 
 
+@pytest.mark.parametrize("no_reasoning_effort", [None, "off"])
 def test_finalizer_continues_length_response_even_when_interim_text_is_empty(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, no_reasoning_effort,
 ):
     monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("AI_MODEL", "local-model")
+    if no_reasoning_effort is not None:
+        monkeypatch.setenv("AI_NO_REASONING_EFFORT", no_reasoning_effort)
     controller = cli.build_controller(cli.CliConfig.from_env(workspace=tmp_path))
     payloads = []
     responses = iter((
@@ -1768,7 +1775,7 @@ def test_finalizer_continues_length_response_even_when_interim_text_is_empty(
         _role_request("finalizer", RunPhase.FINALIZATION)
     ) == {"recommendation": "Review the boundary."}
     assert len(payloads) == 2
-    assert payloads[1]["reasoning_effort"] == "none"
+    assert payloads[1]["reasoning_effort"] == (no_reasoning_effort or "none")
 
 
 def test_finalizer_continues_reasoning_only_response_even_when_provider_says_stop(
@@ -2067,6 +2074,36 @@ def test_default_lm_studio_requests_use_role_and_session_protocols_not_legacy_ve
     assert "read_compacted_evidence" in {
         item["function"]["name"] for item in specialist_payload["tools"]
     }
+
+
+def test_specialist_structured_payload_uses_configured_no_reasoning_effort(monkeypatch, tmp_path):
+    from pr_reviewer.specialist_runtime.assignments import Assignment
+    from pr_reviewer.specialist_runtime.coverage import CoverageLedger
+    from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+
+    config = cli.CliConfig.from_env({
+        "AI_BASE_URL": "http://localhost:8080/v1", "AI_MODEL": "qwen4",
+        "AI_REASONING_EFFORT": "high", "AI_NO_REASONING_EFFORT": "off",
+    }, workspace=tmp_path)
+    controller = cli.build_controller(config)
+    session = controller._cli_session_factory(
+        Assignment(
+            id="a", title="A", objective="Review", obligation_ids=(), recipe_ids=(),
+            lenses=(), seed_paths=(), boundary_paths=(), expected_evidence=(),
+            estimated_turns=1, priority="normal",
+        ),
+        SessionLease(RunPhase.INITIAL, 10**20), None, EvidenceStore(), CoverageLedger(()),
+        (), "session:test:g0",
+    )
+    gateway = controller.change_summarizer.gateway
+    payloads = []
+    gateway.transport = _successful_transport(payloads)
+    for tools, budget in ((True, None), (False, None), (False, 256)):
+        gateway.complete(session._renderable_request(
+            tools_enabled=tools, schema=None, max_tokens=512, thinking_budget_tokens=budget,
+        ))
+
+    assert [payload["reasoning_effort"] for payload in payloads] == ["high", "off", "high"]
 
 
 def test_json_schema_mode_uses_json_object_for_each_controller_role(monkeypatch, tmp_path):
@@ -2672,7 +2709,37 @@ def test_automatic_policy_change_uses_base_head_non_widening_policy(
     assert "non-widening" in " ".join(workspace.inputs.configuration_warnings)
 
 
-def test_manual_rereview_authorizes_validated_head_policy(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("environment", "allowed"), [
+    ({"PR_REVIEWER_LOCAL_COMPETITION": "true"}, True),
+    ({"GITHUB_EVENT_NAME": "pull_request", "PR_REVIEWER_LOCAL_COMPETITION": "true"}, False),
+    ({"GITHUB_ACTIONS": "true", "PR_REVIEWER_LOCAL_COMPETITION": "true"}, False),
+])
+def test_head_only_policy_source_requires_arena_or_hosted_authorization(
+    monkeypatch, tmp_path, environment, allowed,
+):
+    policy_path = tmp_path / "arena-policy.json"
+    policy_path.write_text(json.dumps({
+        "version": 3,
+        "sources": [{"host": "developer.themoviedb.org", "path_prefixes": ["/reference"]}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout=b'{"version":3,"sources":[]}',
+    ))
+    config = cli.CliConfig.from_env({
+        "REVIEW_POLICY_FILE": "arena-policy.json", **environment,
+    }, workspace=tmp_path)
+
+    decision, degraded, _ = cli._authorized_policy(config, base_sha="a" * 40)
+
+    assert decision.authorized is allowed
+    assert degraded is not allowed
+    assert [source.host for source in decision.policy.sources] == (
+        ["developer.themoviedb.org"] if allowed else []
+    )
+
+
+@pytest.mark.parametrize("event_name", ["workflow_dispatch", "pull_request"])
+def test_manual_rereview_authorizes_validated_head_policy(monkeypatch, tmp_path, event_name):
     write_review_workspace(tmp_path)
     policy = tmp_path / ".github" / "ai-review-policy.json"
     policy.parent.mkdir(exist_ok=True)
@@ -2695,7 +2762,12 @@ def test_manual_rereview_authorizes_validated_head_policy(monkeypatch, tmp_path)
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("REPO", "owner/repo")
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event_name)
+    if event_name == "pull_request":
+        event_path = tmp_path / "event.json"
+        event_path.write_text('{"action":"labeled","label":{"name":"ai-review"}}', encoding="utf-8")
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+        monkeypatch.setenv("REREVIEW_LABEL", "ai-review")
     monkeypatch.setattr(cli, "_git_changed_files", lambda *_: ("src/app.py",))
     monkeypatch.setattr(cli, "_tracked_paths", lambda *_: ())
     monkeypatch.setattr(cli.subprocess, "run", lambda *args, **kwargs: Result())

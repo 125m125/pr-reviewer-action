@@ -161,6 +161,7 @@ def run_attempt(*, attempt_dir, settings, target, timeout):
     env = {
         **settings,
         "PLATFORM": "github",
+        "PR_REVIEWER_LOCAL_COMPETITION": "true",
         "REPO": target["repo"],
         "PR_NUMBER": target["number"],
         "PR_HEAD_SHA": target["head"],
@@ -211,6 +212,8 @@ def record_review(attempt_dir, grading_dir, record):
     specialist = read_artifact(workspace / "specialist-review-artifact.json")
     if isinstance(specialist, dict):
         record["evaluation_status"] = specialist.get("evaluation_status")
+        if isinstance(specialist.get("policy"), dict):
+            record["policy"] = specialist["policy"]
         budgets = specialist.get("budgets", {})
         usage = dict(budgets.get("totals", {}))
         attempts = budgets.get("request_attempts", [])
@@ -433,12 +436,13 @@ def competition(config_path):
         raise ValueError("The competition runner requires a Linux Docker engine")
     if docker_command("image", "inspect", image, capture_output=True, timeout=30).returncode:
         docker_command("pull", image, check=True)
-    output = base / config.get("output_dir", "competition-results")
+    output = (base / config.get("output_dir", "competition-results")).resolve()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = output / f"{stamp}-{uuid.uuid4().hex[:8]}"
     output.mkdir(parents=True)
     write_json(output / "run.json", {
         "pr": config["pull_request"], "head": head, "base": pr["base"]["sha"], "image": image,
+        "policy_selection": "head",
         "reviewer_head": git_output(ROOT, "rev-parse", "HEAD"),
         "models": [
             {"name": model["name"], "attempts": model.get("attempts", 1),
