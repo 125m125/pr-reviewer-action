@@ -622,6 +622,8 @@ class SourcePolicy:
         canonical = [{
             "host": rule.host,
             "include_subdomains": rule.include_subdomains,
+            **({"subdomain_label_pattern": rule.subdomain_label_pattern}
+               if rule.subdomain_label_pattern is not None else {}),
             "path_prefixes": list(rule.path_prefixes),
             "classification": rule.classification,
             "max_age_hours": rule.max_age_hours,
@@ -664,6 +666,8 @@ class SourcePolicy:
             priority, similarity, reason = rank
             item = {
                 'host': rule.host, 'include_subdomains': rule.include_subdomains,
+                **({'subdomain_label_pattern': rule.subdomain_label_pattern}
+                   if rule.subdomain_label_pattern is not None else {}),
                 'path_prefixes': list(rule.path_prefixes), 'schemes': list(rule.schemes),
                 'match_reason': reason, 'content_verified': False,
             }
@@ -710,10 +714,7 @@ class SourcePolicy:
             "",
         ))
         for index, rule in enumerate(self.rules):
-            host_matches = host == rule.host or (
-                rule.include_subdomains and host.endswith("." + rule.host)
-            )
-            if not host_matches:
+            if not rule.matches_host(host):
                 continue
             if rule.path_prefixes and not any(
                 path == prefix or path.startswith(prefix.rstrip("/") + "/")

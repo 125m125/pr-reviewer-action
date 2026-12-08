@@ -432,21 +432,92 @@ def test_source_rule_normalizes_valid_https_policy(tmp_path):
     assert rule.schemes == ("https",)
 
 
-def test_subdomain_source_grants_are_rejected_until_registrable_domain_validation_exists(
-    tmp_path,
-):
-    path = tmp_path / "policy.json"
-    path.write_text(json.dumps({
-        "version": 3,
-        "sources": [{
-            "host": "docs.example.com",
-            "include_subdomains": True,
-            "schemes": ["https"],
-        }],
-    }), encoding="utf-8")
+@pytest.mark.parametrize("host", ["co.uk", "github.io", "b.kawasaki.jp"])
+def test_public_suffix_cannot_grant_subdomain_access(host):
+    with pytest.raises(ValueError, match="public suffix"):
+        parse_review_policy({
+            "version": 3,
+            "sources": [{"host": host, "include_subdomains": True}],
+        })
 
-    with pytest.raises(ValueError, match="include_subdomains"):
-        load_review_policy(path)
+
+def test_validated_subdomain_rule_keeps_host_path_and_scheme_boundaries():
+    from pr_reviewer.specialist_runtime.web_evidence import SourcePolicy
+
+    policy = SourcePolicy.from_review_policy(parse_review_policy({
+        "version": 3,
+        "sources": [
+            {"host": "angular.dev", "path_prefixes": ["/guide", "/api"]},
+            {"host": "material.angular.dev", "include_subdomains": True,
+             "path_prefixes": ["/components"]},
+            {"host": "amazonaws.com", "include_subdomains": True, "path_prefixes": ["/docs"]},
+        ],
+    }))
+    for url in (
+        "https://angular.dev/api/core",
+        "https://material.angular.dev/components",
+        "https://v21.material.angular.dev/components/button/overview",
+    ):
+        assert policy.classify(url).approved, url
+
+    for url in (
+        "https://v21.angular.dev/guide",
+        "https://notmaterial.angular.dev/components",
+        "https://material.angular.dev.example.com/components",
+        "https://v21.material.angular.dev/components-extra",
+        "http://v21.material.angular.dev/components",
+        "https://tenant.s3.amazonaws.com/docs",
+    ):
+        assert not policy.classify(url).approved, url
+
+
+@pytest.mark.parametrize(("pattern", "allowed_label", "denied_label"), [
+    ("v[0-9]+", "v21", "21"),
+    ("[0-9]+", "21", "v21"),
+    ("v[0-9]+|release-[0-9]{1,3}", "release-21", "release-2021"),
+])
+def test_subdomain_label_pattern_matches_one_dns_label(pattern, allowed_label, denied_label):
+    from pr_reviewer.specialist_runtime.web_evidence import SourcePolicy
+
+    rule = {"host": "material.angular.dev", "subdomain_label_pattern": pattern,
+            "include_subdomains": False, "path_prefixes": ["/components"]}
+    policy = SourcePolicy.from_review_policy(parse_review_policy({"version": 3, "sources": [rule]}))
+    for url in (
+        "https://material.angular.dev/components",
+        f"https://{allowed_label}.material.angular.dev/components/button/overview",
+    ):
+        assert policy.classify(url).approved, url
+    for url in (
+        f"https://{denied_label}.material.angular.dev/components",
+        f"https://foo.{allowed_label}.material.angular.dev/components",
+        f"https://{allowed_label}.notmaterial.angular.dev/components",
+        f"https://{allowed_label}.material.angular.dev.example.com/components",
+        f"https://{allowed_label}.material.angular.dev/components-extra",
+        f"https://{allowed_label}{'1' * 63}.material.angular.dev/components",
+        f"http://{allowed_label}.material.angular.dev/components",
+        f"https://{allowed_label}.material.angular.dev:8443/components",
+    ):
+        assert not policy.classify(url).approved, url
+    denied = f"https://{denied_label}.material.angular.dev/components"
+    assert policy.authorized_alternatives(denied)[0]["subdomain_label_pattern"] == pattern
+    exact = {key: value for key, value in rule.items() if key != "subdomain_label_pattern"}
+    exact_policy = SourcePolicy.from_review_policy(parse_review_policy({"version": 3, "sources": [exact]}))
+    assert policy.policy_hash != exact_policy.policy_hash
+
+
+@pytest.mark.parametrize(("rule", "message"), [
+    ({"include_subdomains": True, "subdomain_label_pattern": "v[0-9]+"}, "include_subdomains"),
+    ({"subdomain_label_pattern": ""}, "non-empty regex"),
+    ({"subdomain_label_pattern": None}, "non-empty regex"),
+    ({"subdomain_label_pattern": "[9-0]+"}, "subdomain_label_pattern is invalid"),
+    ({"subdomain_label_pattern": "(a+)+"}, "at most one repetition"),
+    ({"subdomain_label_pattern": "a*a*a*"}, "at most one repetition"),
+    ({"subdomain_label_pattern": "a" * 129}, "at most 128 characters"),
+    ({"host": "github.io", "subdomain_label_pattern": "v[0-9]+"}, "public suffix"),
+])
+def test_invalid_subdomain_label_pattern_fails_at_policy_load(rule, message):
+    with pytest.raises(ValueError, match=message):
+        parse_review_policy({"version": 3, "sources": [{"host": "material.angular.dev", **rule}]})
 
 
 @pytest.mark.parametrize(

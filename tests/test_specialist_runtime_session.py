@@ -27,6 +27,7 @@ from pr_reviewer.specialist_runtime.obligation_assessment import (
 from pr_reviewer.specialist_runtime.model_gateway import (
     ModelTurnResult,
     OpenAIModelGateway,
+    is_context_limit_error,
 )
 from pr_reviewer.specialist_runtime.request_attempts import RequestAttemptJournal
 from pr_reviewer.specialist_runtime.session import (
@@ -36,7 +37,6 @@ from pr_reviewer.specialist_runtime.session import (
     TEST_RESULTS_TOOL_NAME,
     SpecialistSession,
     _candidate_retention_signal,
-    _is_context_limit_error,
     _resolve_retained_evidence_id,
     _rewrite_rationale_evidence_ids,
     specialist_assignment_prompt,
@@ -69,7 +69,7 @@ def test_context_limit_error_classifies_only_approved_provider_signals(
 ):
     error = ModelRequestError(message, status=400, body=body)
 
-    assert _is_context_limit_error(error) is True
+    assert is_context_limit_error(error) is True
 
 
 def test_context_limit_error_rejects_unrelated_http_500():
@@ -79,7 +79,7 @@ def test_context_limit_error_rejects_unrelated_http_500():
         body='{"error":"internal server error"}',
     )
 
-    assert _is_context_limit_error(error) is False
+    assert is_context_limit_error(error) is False
 
 
 @pytest.mark.parametrize(
@@ -92,7 +92,7 @@ def test_context_limit_error_rejects_unrelated_http_500():
     ),
 )
 def test_context_limit_error_does_not_reclassify_timeout_auth_or_cancellation(error):
-    assert _is_context_limit_error(error) is False
+    assert is_context_limit_error(error) is False
 
 
 def tool_call_response(name, arguments, call_id=None):
@@ -2296,6 +2296,57 @@ def test_delegated_summary_retains_raw_source_but_returns_only_focused_result(so
     assert records[0].content.startswith("irrelevant preface")
     assert session.budget.snapshot().tool_calls == 1
     assert session.budget.snapshot().model_turns == 1
+
+
+@pytest.mark.parametrize("outcome", ["retry-succeeds", "still-too-large", "repair-overflows", "stream-overflows"])
+def test_delegated_summary_repackages_when_provider_rejects_context(outcome):
+    source = "feature=true\n" + "{/-/[] sample}\n" * 800
+    requests = []
+    done = delegated_summary_response(start_line=1, end_line=1).text
+
+    def transport(_url, _api_format, payload, _key, _timeout, **_kwargs):
+        requests.append(payload)
+        attempt = len(requests)
+        if outcome == "still-too-large" or attempt == (2 if outcome == "repair-overflows" else 1):
+            if outcome == "stream-overflows":
+                assert payload["stream"]
+                return {"error": {"type": "exceed_context_size_error"}}
+            raise ModelRequestError(
+                "provider rejected request", status=400,
+                body='{"error":{"type":"exceed_context_size_error"}}',
+            )
+        return {"choices": [{"message": {"content": "invalid" if attempt == 1 else done},
+                             "finish_reason": "stop"}]}
+
+    gateway = OpenAIModelGateway(base_url="http://model/v1", api_key="", default_model="qwen4",
+                                 transport=transport)
+    session = make_session(gateway, tool_schemas=[{"name": "read_file", "parameters": {"type": "object"}}],
+                           execute_tool=lambda *args, **kwargs: {"status": "ok", "result": {"content": source}})
+    session.stream = outcome == "stream-overflows"
+    payload, record, _ = session._execute_delegated_summary(
+        {"tool_requests": [{"tool_name": "read_file", "arguments": {"path": "a.py"}}],
+         "target": "feature", "question": "Is it enabled?"},
+        timeout=10, requested_obligation_ids=(), requested_targets=(),
+    )
+    assert len(requests) == (3 if outcome == "repair-overflows" else 2)
+    def summary_prompt(request):
+        return json.loads(next(message["content"] for message in request["messages"] if message["role"] == "user"))
+
+    original, repacked = map(summary_prompt, (requests[0], requests[-1]))
+    assert len(repacked["numbered_source"]) < len(original["numbered_source"])
+    assert not original["source_metadata"]["prompt_truncated"]
+    assert repacked["source_metadata"]["prompt_truncated"]
+    assert all("response_format" in item for item in requests)
+    assert payload["source_evidence_id"] == record.id
+    assert payload["source_truncated"] is True
+    assert record.content == source
+    if outcome == "still-too-large":
+        assert "context" in payload["error"]
+        assert len(json.dumps(payload)) < 1000
+    else:
+        assert payload["status"] == "ok"
+        assert payload["source_metadata"]["prompt_truncated"] is True
+        assert payload["relevant_excerpts"][0]["text"] == "feature=true"
 
 
 def test_delegated_web_summary_preserves_upstream_truncation():
@@ -7088,6 +7139,33 @@ def test_prefill_rejection_handles_partial_text_and_remembers_provider_limit():
     # Once unsupported, subsequent interrupted turns must not retry a prefill.
     assert json.loads(gateway.requests[3].messages)[-1]["role"] == "user"
     assert "Checking the test." in gateway.requests[3].messages
+
+
+@pytest.mark.parametrize(("effort", "expected_role"), [("xhigh", "user"), ("off", "assistant")])
+def test_configured_thinking_exploration_starts_fresh_assistant_turn(tmp_path, effort, expected_role):
+    from pr_reviewer.specialist_runtime import cli
+
+    config = cli.CliConfig.from_env({
+        "AI_BASE_URL": "http://model/v1", "AI_MODEL": "qwen4",
+        "AI_REASONING_EFFORT": effort, "AI_NO_REASONING_EFFORT": "off",
+    }, workspace=tmp_path)
+    gateway = cli.build_controller(config).change_summarizer.gateway
+    wire = []
+
+    def transport(_url, _api_format, payload, _key, _timeout, **_kwargs):
+        wire.append(payload)
+        done = checkpoint_response(inspected=[], unresolved=["OB-code", "OB-tests"])
+        message = {"reasoning_content": "Still tracing the caller."} if len(wire) == 1 else {"content": done.text}
+        return {"choices": [{"message": message, "finish_reason": "length" if len(wire) == 1 else "stop"}]}
+
+    gateway.transport = transport
+    session = make_session(gateway, tool_schemas=[{"name": "read_file", "parameters": {"type": "object"}}])
+    assert not session.explore().degraded
+    assert len(wire) == 2
+    assert all(payload["reasoning_effort"] == effort for payload in wire)
+    assert all(payload["tools"] for payload in wire)
+    assert wire[1]["messages"][-1]["role"] == expected_role
+    assert "Still tracing the caller." in json.dumps(wire[1]["messages"])
 
 
 def test_failed_compaction_does_not_repeat_checkpoint_on_resume():

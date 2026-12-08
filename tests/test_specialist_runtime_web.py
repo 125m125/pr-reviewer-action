@@ -12,7 +12,7 @@ import time
 import pytest
 
 from pr_reviewer.specialist_runtime import web_evidence as web
-from pr_reviewer.specialist_runtime.policy import SourceRule
+from pr_reviewer.specialist_runtime.policy import SourceRule, parse_review_policy
 from pr_reviewer.specialist_runtime.evidence import EvidenceStore
 from pr_reviewer.specialist_runtime.web_evidence import (
     HttpRequest,
@@ -501,6 +501,24 @@ def test_redirect_must_remain_allowlisted():
         SecureFetcher(
             source_policy(), transport=transport, resolver=public_resolver,
         ).fetch("https://docs.example.com/a")
+
+
+@pytest.mark.parametrize("target", [
+    "https://foo.v21.material.angular.dev/components/button",
+    "https://old.material.angular.dev/components/button",
+    "https://v22.material.angular.dev/admin",
+])
+def test_redirect_cannot_escape_subdomain_label_rule(target):
+    source = "https://v21.material.angular.dev/components/start"
+    policy = SourcePolicy.from_review_policy(parse_review_policy({
+        "version": 3,
+        "sources": [{"host": "material.angular.dev", "subdomain_label_pattern": "v[0-9]+",
+                     "path_prefixes": ["/components"]}],
+    }))
+    transport = FakeHttpTransport.redirecting(source, target)
+    with pytest.raises(SourceDenied, match="redirect"):
+        SecureFetcher(policy, transport=transport, resolver=public_resolver).fetch(source)
+    assert [request.url for request in transport.requests] == [source]
 
 
 def test_every_redirect_is_resolved_and_connected_to_checked_ip():

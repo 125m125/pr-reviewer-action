@@ -2128,6 +2128,53 @@ def test_json_schema_mode_uses_json_object_for_each_controller_role(monkeypatch,
         assert payload["response_format"] == {"type": "json_object"}
 
 
+@pytest.mark.parametrize(("role", "phase"), [
+    ("change_summarizer", RunPhase.PLANNING),
+    ("negotiator", RunPhase.FOLLOWUP),
+    ("finalizer", RunPhase.FINALIZATION),
+])
+@pytest.mark.parametrize(("enable_thinking", "no_effort", "expected"), [
+    (False, "off", "off"),
+    (False, None, "none"),
+    (True, "off", "high"),
+])
+def test_controller_template_thinking_setting_agrees_with_effort_after_fallback(
+    tmp_path, role, phase, enable_thinking, no_effort, expected,
+):
+    from pr_reviewer.transport import ModelRequestError
+
+    env = {
+        "AI_BASE_URL": "http://localhost:8081/v1",
+        "AI_MODEL": "qwen4",
+        "AI_RESPONSE_FORMAT": "json_schema",
+        "AI_REASONING_EFFORT": "high",
+        "SPECIALIST_STRUCTURED_CHAT_TEMPLATE_KWARGS": json.dumps({
+            "enable_thinking": enable_thinking,
+        }),
+    }
+    if no_effort is not None:
+        env["AI_NO_REASONING_EFFORT"] = no_effort
+    controller = cli.build_controller(cli.CliConfig.from_env(env, workspace=tmp_path))
+    adapter = getattr(controller, role)
+    payloads = []
+    successful = _successful_transport(payloads)
+
+    def transport(*args, **kwargs):
+        if not payloads:
+            payloads.append(args[2])
+            raise ModelRequestError("unsupported response format", status=400)
+        return successful(*args, **kwargs)
+
+    adapter.gateway.transport = transport
+    assert adapter.complete(_role_request(role, phase)) == {}
+    structured, fallback = payloads
+    assert structured["response_format"] == {"type": "json_object"}
+    assert "response_format" not in fallback
+    for payload in payloads:
+        assert payload["chat_template_kwargs"]["enable_thinking"] is enable_thinking
+        assert payload["reasoning_effort"] == expected
+
+
 def test_handoff_summarizer_prompt_limits_prose_to_controller_facts(
     monkeypatch, tmp_path,
 ):

@@ -7087,6 +7087,8 @@ class ReviewController:
                     {
                         "host": item.host,
                         "include_subdomains": item.include_subdomains,
+                        **({"subdomain_label_pattern": item.subdomain_label_pattern}
+                           if item.subdomain_label_pattern is not None else {}),
                         "path_prefixes": list(item.path_prefixes),
                         "classification": item.classification,
                         "schemes": list(item.schemes),
@@ -8323,6 +8325,8 @@ class ReviewController:
                         {
                             "host": item.host,
                             "include_subdomains": item.include_subdomains,
+                            **({"subdomain_label_pattern": item.subdomain_label_pattern}
+                               if item.subdomain_label_pattern is not None else {}),
                             "path_prefixes": list(item.path_prefixes),
                             "classification": item.classification,
                             "schemes": list(item.schemes),

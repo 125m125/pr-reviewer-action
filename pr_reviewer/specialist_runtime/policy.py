@@ -10,6 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from .source_alternatives import domain_parts
 from .types import BudgetLimits, PhaseShares
 
 
@@ -43,7 +44,7 @@ _EVIDENCE_REQUIREMENT_KEYS = frozenset({
 })
 _SOURCE_KEYS = frozenset({
     "host", "include_subdomains", "path_prefixes", "classification",
-    "max_age_hours", "schemes",
+    "max_age_hours", "schemes", "subdomain_label_pattern",
 })
 _ARTIFACT_KEYS = frozenset({
     "id", "source_of_truth", "generator_config", "output_paths",
@@ -66,6 +67,10 @@ _UNRESOLVED_POLICIES = frozenset({
 })
 _HOST_RE = re.compile(
     r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+_DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_LABEL_PATTERN_ATOM = re.compile(
+    r"(?:[a-z0-9-]|\\d|\[[a-z0-9-]+\])(?P<repeat>[+*?]|\{[0-9]{1,2}(?:,[0-9]{0,2})?\})?"
 )
 
 
@@ -154,6 +159,21 @@ class SourceRule:
     classification: str = "reference"
     max_age_hours: int | None = None
     schemes: tuple[str, ...] = ("https",)
+    subdomain_label_pattern: str | None = field(default=None, metadata={"omit_none": True})
+
+    def matches_host(self, host: str) -> bool:
+        if host == self.host:
+            return True
+        suffix = "." + self.host
+        if not host.endswith(suffix):
+            return False
+        if self.subdomain_label_pattern is not None:
+            label = host[:-len(suffix)]
+            if not _DNS_LABEL_RE.fullmatch(label) or not re.fullmatch(self.subdomain_label_pattern, label):
+                return False
+        elif not self.include_subdomains:
+            return False
+        return domain_parts(host) == domain_parts(self.host)
 
 
 @dataclass(frozen=True)
@@ -564,6 +584,28 @@ def _boundary_policy(
     )
 
 
+def _validate_subdomain_label_pattern(value: object) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= 128:
+        raise ValueError("source rule subdomain_label_pattern must be a non-empty regex of at most 128 characters")
+    # Keep evaluation bounded even for repository-controlled patterns. Each
+    # alternative has at most one quantified atom and runs on a single DNS label.
+    for branch in value.split("|"):
+        offset = repetitions = 0
+        while atom := _LABEL_PATTERN_ATOM.match(branch, offset):
+            offset = atom.end()
+            repetitions += bool(atom["repeat"])
+        if not branch or offset != len(branch) or repetitions > 1:
+            raise ValueError(
+                "source rule subdomain_label_pattern supports literals, character classes, "
+                r"\d and alternatives with at most one repetition per alternative"
+            )
+    try:
+        re.compile(value)
+    except re.error as exc:
+        raise ValueError(f"source rule subdomain_label_pattern is invalid: {exc}") from exc
+    return value
+
+
 def _source_rule(raw: Mapping[str, Any]) -> SourceRule:
     unknown = set(raw) - _SOURCE_KEYS
     if unknown:
@@ -585,11 +627,13 @@ def _source_rule(raw: Mapping[str, Any]) -> SourceRule:
     include_subdomains = raw.get("include_subdomains", False)
     if not isinstance(include_subdomains, bool):
         raise ValueError("source rule include_subdomains must be boolean")
-    if include_subdomains:
-        raise ValueError(
-            "source rule include_subdomains is unsupported until registrable-domain "
-            "validation is available"
-        )
+    label_pattern = None
+    if "subdomain_label_pattern" in raw:
+        if include_subdomains:
+            raise ValueError("source rule subdomain_label_pattern cannot be combined with include_subdomains: true")
+        label_pattern = _validate_subdomain_label_pattern(raw["subdomain_label_pattern"])
+    if (include_subdomains or label_pattern is not None) and not domain_parts(host)[0]:
+        raise ValueError(f"source rule cannot grant access under a public suffix: {host}")
     path_prefixes = []
     for prefix in _strings(raw.get("path_prefixes", []), field_name="source rule path_prefixes"):
         if not prefix.startswith("/") or "/../" in f"{prefix}/" or "://" in prefix:
@@ -608,6 +652,7 @@ def _source_rule(raw: Mapping[str, Any]) -> SourceRule:
         classification=classification.strip()[:100],
         max_age_hours=max_age_hours,
         schemes=schemes,
+        subdomain_label_pattern=label_pattern,
     )
 
 

@@ -700,7 +700,11 @@ class _ConfiguredGateway(OpenAIModelGateway):
         self.reasoning_effort = reasoning_effort
         self.no_reasoning_effort = no_reasoning_effort
 
-    def complete(self, request: ModelTurnRequest):
+    @property
+    def thinking_enabled_for_exploration(self) -> bool:
+        return self.reasoning_effort not in {None, "none", "off", self.no_reasoning_effort}
+
+    def render_request(self, request: ModelTurnRequest) -> dict[str, Any]:
         # Controller and session use an explicit "none" for forced structured turns.
         effort = (
             self.no_reasoning_effort if request.reasoning_effort == "none"
@@ -714,7 +718,10 @@ class _ConfiguredGateway(OpenAIModelGateway):
             tokens_param=self.tokens_param,
             reasoning_effort=effort,
         )
-        return super().complete(request)
+        payload = super().render_request(request)
+        if payload.get("chat_template_kwargs", {}).get("enable_thinking") is False:
+            payload["reasoning_effort"] = self.no_reasoning_effort
+        return payload
 
 
 class _BoundedRoleAdapter(GatewayRoleAdapter):

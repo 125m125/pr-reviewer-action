@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import sys
@@ -37,6 +38,26 @@ def test_arena_config_passes_policy_and_model_efforts_to_review_container(tmp_pa
     assert docker_env["AI_REASONING_EFFORT"] == "high"
     assert docker_env["AI_NO_REASONING_EFFORT"] == "off"
     assert docker_env["ALLOW_APPROVE"] == "false"
+
+
+def test_arena_stages_operator_policy_for_the_container(tmp_path, monkeypatch):
+    policy = b'{"version":3,"sources":[{"host":"wiremock.org"}]}'
+    launches = []
+
+    def docker(*args, **kwargs):
+        if args[0] == "create":
+            launches.append(kwargs["env"]["REVIEW_POLICY_FILE"])
+            assert (tmp_path / "operator-policy.json").read_bytes() == policy
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(competition, "docker_command", docker)
+    assert competition.run_attempt(
+        attempt_dir=tmp_path, settings={"REVIEW_POLICY_FILE": ".github/pr-policy.json"},
+        target={"repo": "owner/repo", "number": "216", "head": "abc", "image": "image",
+                "objects": tmp_path, "token": "test-token", "operator_policy": policy},
+        timeout=30,
+    ) == 0
+    assert launches == [".pr-reviewer-competition-policy.json"]
 
 
 def test_workflow_settings_precedence(tmp_path):
@@ -108,15 +129,18 @@ def test_failed_attempt_is_recorded_before_next_model(tmp_path, monkeypatch):
     assert len(list((tmp_path / "grading").glob("*.json"))) == 2
 
 
-def test_shutdown_is_opt_in_and_respects_cancel(monkeypatch):
+def test_shutdown_waits_for_windows_handoff_only_when_confirmed(monkeypatch):
     calls = []
     monkeypatch.setattr(competition, "shutdown_dialog", lambda: False)
     monkeypatch.setattr(competition.subprocess, "run", lambda *args, **kwargs: calls.append(args[0]))
+    monkeypatch.setattr(competition.time, "sleep", lambda seconds: calls.append(seconds))
     competition.finish({"shutdown_after_run": True})
     assert calls == []
     monkeypatch.setattr(competition, "shutdown_dialog", lambda: True)
+    competition.finish({})
+    assert calls == []
     competition.finish({"shutdown_after_run": True})
-    assert calls == [["shutdown.exe", "/s", "/t", "0"]]
+    assert calls == [["shutdown.exe", "/s", "/t", "0"], 30]
 
 
 def test_running_endpoint_is_rejected_before_launch(tmp_path, monkeypatch):
@@ -168,7 +192,8 @@ def test_specialist_stats_are_in_attempt_summary(tmp_path):
     }
 
 
-def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_operator_policy", [False, True])
+def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch, use_operator_policy):
     examples = tmp_path / "examples"
     examples.mkdir()
     (examples / "workflow.yml").write_text(
@@ -176,11 +201,15 @@ def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     config = examples / "competition.local.json"
+    policy = b'{"version":3,"sources":[{"host":"wiremock.org"}]}'
+    if use_operator_policy:
+        (tmp_path / "historical-policy.json").write_bytes(policy)
     config.write_text(json.dumps({
         "checkout": "..",
         "pull_request": "https://github.com/example/project/pull/16",
         "workflow_file": "workflow.yml",
         "output_dir": "../competition-results",
+        **({"policy_file": "../historical-policy.json"} if use_operator_policy else {}),
         "models": [{
             "name": "local",
             "start": ["model-server"],
@@ -198,6 +227,8 @@ def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch):
     ))
 
     def collect_fixture_review(models, base, output, target):
+        assert target["token"] == "test-token"
+        assert target.get("operator_policy") == (policy if use_operator_policy else None)
         attempt = output / "local" / "attempt-01"
         workspace = attempt / "workspace"
         grading = output / "grading"
@@ -224,3 +255,9 @@ def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch):
     assert record["verdict"] == "request_changes"
     assert record["findings_count"] == 1
     assert record["usage"]["specialist"] == {"model_turns": 2}
+    metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
+    assert metadata["head"] == "abc" and metadata["base"] == "def"
+    assert metadata["policy_selection"] == ("operator_file" if use_operator_policy else "head")
+    if use_operator_policy:
+        assert metadata["policy_sha256"] == hashlib.sha256(policy).hexdigest()
+        assert metadata["models"][0]["review_settings"]["REVIEW_POLICY_FILE"] == ".pr-reviewer-competition-policy.json"

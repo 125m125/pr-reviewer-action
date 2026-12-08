@@ -1,4 +1,4 @@
-"""Navigation hints only; never used to authorize a source."""
+"""Public suffix parsing and navigation hints for denied sources."""
 
 from difflib import SequenceMatcher
 from functools import lru_cache

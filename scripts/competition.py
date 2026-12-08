@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "ghcr.io/125m125/moviehrdb-ai-review@sha256:03c863c7fc7a81416da98dbfb9778ad632476a483baaf9371ff8485ce2d29ef0"
 WORKFLOW = ".github/workflows/ai-review.yml"
+OPERATOR_POLICY_PATH = ".pr-reviewer-competition-policy.json"
 PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9][0-9]*)/?")
 ACTION_INPUT = re.compile(r"\$\{\{ inputs\.(\w+) \}\}")
 WORKFLOW_VAR = re.compile(r"\$\{\{\s*vars\.(\w+)\s*\}\}")
@@ -38,6 +40,13 @@ if [ -f /results/shallow ]; then
     cp /results/shallow /tmp/competition-git/shallow
 fi
 git -c advice.detachedHead=false checkout --quiet --detach "$PR_HEAD_SHA"
+if [ -f /results/operator-policy.json ]; then
+    if [ -e "$REVIEW_POLICY_FILE" ] || [ -L "$REVIEW_POLICY_FILE" ]; then
+        echo "Operator policy path already exists in the PR checkout: $REVIEW_POLICY_FILE" >&2
+        exit 1
+    fi
+    (set -o noclobber; cat /results/operator-policy.json > "$REVIEW_POLICY_FILE")
+fi
 cp /results/pr-object.json .
 exec bash /reviewer/scripts/run_review.sh
 """
@@ -172,6 +181,9 @@ def run_attempt(*, attempt_dir, settings, target, timeout):
         "GITHUB_STEP_SUMMARY": "/results/review-summary.md",
         "GH_TOKEN": target["token"],
     }
+    if target.get("operator_policy") is not None:
+        (attempt_dir / "operator-policy.json").write_bytes(target["operator_policy"])
+        env["REVIEW_POLICY_FILE"] = OPERATOR_POLICY_PATH
     for key in env:
         args.extend(("--env", key))
 
@@ -356,6 +368,9 @@ def shutdown_dialog():
 def finish(config):
     if config.get("shutdown_after_run") and shutdown_dialog():
         subprocess.run(["shutdown.exe", "/s", "/t", "0"], check=True)
+        # Windows accepts shutdown asynchronously. Keep the sleep hold in
+        # main() active while the system starts tearing down the session.
+        time.sleep(30)
 
 
 def git_output(checkout, *args):
@@ -387,7 +402,10 @@ def validate_models(config, inputs):
                     raise ValueError(f"{name}.{key} must be a non-empty argument list")
         if not model["ready_url"].startswith(("http://", "https://")):
             raise ValueError(f"{name}.ready_url must be an HTTP(S) URL")
-        env = review_environment(inputs, shared, model.get("inputs", {}), config.get("variables", {}))
+        overrides = dict(model.get("inputs", {}))
+        if "policy_file" in config:
+            overrides["review_policy_file"] = OPERATOR_POLICY_PATH
+        env = review_environment(inputs, shared, overrides, config.get("variables", {}))
         if not env["AI_BASE_URL"] or not env["AI_MODEL"]:
             raise ValueError(f"Set ai_base_url and ai_model for {name}")
         models.append((model, env))
@@ -405,6 +423,11 @@ def competition(config_path):
             raise ValueError("shutdown_after_run requires Windows")
         import tkinter  # Verify the host Python includes Tk before starting the run.
     base = config_path.parent
+    operator_policy = None
+    if "policy_file" in config:
+        operator_policy = (base / config["policy_file"]).read_bytes()
+        if not isinstance(json.loads(operator_policy.decode("utf-8")), dict):
+            raise ValueError("policy_file must contain a JSON object")
     checkout = (base / config["checkout"]).resolve(strict=True)
     match = PR_URL.fullmatch(config["pull_request"])
     if not match:
@@ -430,6 +453,7 @@ def competition(config_path):
         "repo": repo, "number": number, "head": head, "pr": pr, "token": token, "image": image,
         "objects": Path(git_output(checkout, "rev-parse", "--path-format=absolute", "--git-path", "objects")),
         "shallow": Path(git_output(checkout, "rev-parse", "--path-format=absolute", "--git-path", "shallow")),
+        "operator_policy": operator_policy,
     }
     runtime = docker_command("info", "--format", "{{.OSType}}", check=True, capture_output=True, text=True, timeout=30)
     if runtime.stdout.strip() != "linux":
@@ -442,7 +466,11 @@ def competition(config_path):
     output.mkdir(parents=True)
     write_json(output / "run.json", {
         "pr": config["pull_request"], "head": head, "base": pr["base"]["sha"], "image": image,
-        "policy_selection": "head",
+        "policy_selection": "operator_file" if operator_policy is not None else "head",
+        **({
+            "policy_file": config["policy_file"],
+            "policy_sha256": hashlib.sha256(operator_policy).hexdigest(),
+        } if operator_policy is not None else {}),
         "reviewer_head": git_output(ROOT, "rev-parse", "HEAD"),
         "models": [
             {"name": model["name"], "attempts": model.get("attempts", 1),

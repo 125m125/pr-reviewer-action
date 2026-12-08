@@ -144,7 +144,18 @@ without drive letters, leading slashes, or `..` segments.
 | `recipes[]` | Required `id`; `title` defaults to the ID; `objective` defaults to a generic correctness review. Set both explicitly. `execution` defaults to `integrated`; `match` defaults to an empty object; `lenses`, `seed_paths`, `related_paths`, `invariants`, `expected_evidence`, `evidence_requirements` default to empty arrays. `priority`: `critical`, `high`, `normal` (default), or `low`; unknown priorities currently fall back to `normal`. Legacy `source` is accepted but not needed. |
 | `coverage_rules[]` | Required `id` and nonempty `required_recipe_ids` referencing existing recipes. Put matching filters directly on the rule, not inside `match`. `risk_tier`: `critical`, `high` (default), `normal`, `low`. `unresolved_policy`: `block_when_unresolved` (default) or `record_unknown`. |
 | `recipes[].evidence_requirements[]` | Required `id` (unique within recipe) and `category`; optional `when`, `seed_paths`, `related_paths`. `mode`: `required` (default), `optional`, or `one_of:<group>` with lowercase alphanumeric/hyphen group name. See examples below. |
-| `sources[]` | Required concrete lowercase DNS `host`. `schemes` must be `["https"]` (default). `include_subdomains` must remain `false` (default; true is currently unsupported). `path_prefixes` default to empty, allowing the whole host: specify narrow absolute URL paths. `classification` defaults to `reference`. Optional `max_age_hours` must be a positive integer. |
+| `sources[]` | Required concrete lowercase DNS `host`. `schemes` must be `["https"]` (default). `include_subdomains` defaults to `false`. Set it to `true` for dot-delimited descendants within the same registrable domain. Public suffixes, including private suffixes such as `github.io`, cannot grant subdomain access. `path_prefixes` default to empty, allowing the whole host. Specify narrow absolute URL paths. `classification` defaults to `reference`. Optional `max_age_hours` must be a positive integer. |
+| `sources[].subdomain_label_pattern` | Optional regex for exactly one extra DNS label. The literal `host` also matches. Use with `include_subdomains: false` or leave that field unset. The pattern is limited to 128 characters and supports lowercase letters, digits, hyphens, character classes, `\d`, and alternation. Each alternative can contain one quantifier, such as `+` or `{1,3}`. |
+
+For versioned Angular Material docs, use a literal host and a separate label pattern.
+
+```json
+{"host":"material.angular.dev","subdomain_label_pattern":"v[0-9]+","path_prefixes":["/components"]}
+```
+
+This allows `material.angular.dev/components` and
+`v21.material.angular.dev/components`. The match stays within the host's
+registrable domain and applies the same HTTPS and path checks.
 | `generated_artifacts[]` | Required `id`; `source_of_truth`, `generator_config`, `output_paths` are repository-path arrays. Describe how outputs are produced; listing an output does not make an absent build artifact available to tools. |
 | `verdict_policy` | `blocker_requires_request_changes` and `require_evidence_for_findings` default to true and cannot be disabled. `blocking_severities` defaults to `["blocker", "major"]` and must be a nonempty subset of those values. `request_changes_severities` is a fallback alias; use the canonical field. `high_risk_tiers` defaults to `["critical", "high"]` and must be a nonempty subset of those values. |
 | `publishing` | `allowed_modes` is a nonempty array of `comment`, `review_comment`, or `review_verdict`; parser default is `["review_verdict"]`. Set it explicitly to match the workflow. `allow_approve` defaults to false; policy permission alone does not override other approval safeguards. |

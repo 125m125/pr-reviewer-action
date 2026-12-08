@@ -38,7 +38,7 @@ from .evidence import (
     EvidenceRecord,
     EvidenceStore,
 )
-from .model_gateway import ModelGateway, ModelTurnRequest, ModelTurnResult
+from .model_gateway import ModelGateway, ModelTurnRequest, ModelTurnResult, is_context_limit_error
 from .obligation_assessment import ObligationAssessment, ObligationAssessmentLedger
 from .request_attempts import RequestAttemptJournal
 from .performance import request_performance
@@ -521,33 +521,6 @@ COMPACTED_EVIDENCE_SCHEMA: dict[str, Any] = {
     },
 }
 _MAX_COMPACTED_EVIDENCE_READS = 4
-_CONTEXT_LIMIT_SIGNALS = (
-    "context_length_exceeded",
-    "context size",
-    "maximum context",
-    "prompt too long",
-    "too many tokens",
-)
-
-
-def _is_context_limit_error(exc: BaseException) -> bool:
-    """Classify only bounded provider context-pressure signals."""
-    if isinstance(exc, (TimeoutError, KeyboardInterrupt)):
-        return False
-    if type(exc).__name__ == "CancelledError":
-        return False
-    if isinstance(exc, ModelRequestError):
-        if exc.timeout or exc.status in {401, 403}:
-            return False
-        values = (
-            format_callback_error(exc, limit=2_000),
-            mask_runtime_text(exc.body, limit=2_000),
-        )
-    else:
-        values = (format_callback_error(exc, limit=2_000),)
-    text = "\n".join(values).casefold()
-    return any(signal in text for signal in _CONTEXT_LIMIT_SIGNALS)
-
 _CHECKPOINT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -3043,10 +3016,12 @@ class SpecialistSession:
                 and self.conversation.events[-2]["kind"]
                 in {"assistant_reasoning", "assistant_text"}
             )
-            if getattr(self.gateway, "assistant_prefill_unsupported", False) and assistant_ended:
+            if assistant_ended and (
+                getattr(self.gateway, "assistant_prefill_unsupported", False)
+                or getattr(self.gateway, "thinking_enabled_for_exploration", False)
+            ):
                 self.conversation.add_user(
-                    "The server cannot continue an assistant prefill. Continue "
-                    "the investigation from the retained history; tools remain enabled."
+                    "Continue the investigation from the retained history; tools remain enabled."
                     + self._current_continuation_scope()
                 )
                 request_purpose = "exploration-prefill-fallback"
@@ -3077,7 +3052,7 @@ class SpecialistSession:
                     self.mark_exploration_interrupted()
                     self.state = SessionState.CHECKPOINT
                     return self._snapshot()
-                if not _is_context_limit_error(exc):
+                if not is_context_limit_error(exc):
                     raise
                 return self._recover_from_provider_context_limit(exc)
             request_purpose = "exploration"
@@ -3275,7 +3250,7 @@ class SpecialistSession:
                 )
             except BaseException as exc:
                 rollback_tentative_checkpoint()
-                if not _is_context_limit_error(exc):
+                if not is_context_limit_error(exc):
                     raise
                 emergency_error = exc
             else:
@@ -4373,44 +4348,42 @@ class SpecialistSession:
             return payload, ""
 
         repair_tokens = max(1, self.delegated_summary_max_tokens // 2)
-        while source:
-            estimate = self._estimate_admission(
-                tools_enabled=False,
-                max_tokens=self.delegated_summary_max_tokens,
-                schema=_DELEGATED_SUMMARY_RESPONSE_SCHEMA,
-                conversation=conversation,
-            )
-            if estimate.admission_tokens + repair_tokens + 2_000 <= self.max_context_tokens:
-                break
+
+        def shrink_source(numerator: int, denominator: int) -> bool:
+            nonlocal source, prompt_truncated, conversation
             current_size = len(source.encode("utf-8"))
-            if current_size <= (len(sources) * 180 if len(sources) > 1 else 1):
-                return {
-                    "error": "delegated source cannot fit the model context",
-                    "source_evidence_id": record.id,
-                }, record, collection
-            source = pack_sources(max(1, current_size * 3 // 4))
-            clipped = any(item["prompt_truncated"] for item in source_spans)
-            prompt_truncated = prompt_truncated or clipped
+            limit = current_size * numerator // denominator
+            if limit <= (len(sources) * 180 if len(sources) > 1 else 0):
+                return False
+            smaller = pack_sources(limit)
+            if len(smaller.encode("utf-8")) >= current_size:
+                return False
+            source = smaller
+            prompt_truncated = prompt_truncated or any(item["prompt_truncated"] for item in source_spans)
             source_metadata["prompt_truncated"] = prompt_truncated
             conversation = self._delegated_summary_conversation(
                 target=target, question=question,
                 source_evidence_id=record.id, source=source,
                 source_metadata=source_metadata,
             )
-        try:
-            turn = self._request(
-                tools_enabled=False, schema=_DELEGATED_SUMMARY_RESPONSE_SCHEMA,
-                purpose="delegated-tool-summary",
-                max_output_tokens=self.delegated_summary_max_tokens,
-                allow_compaction=False, conversation=conversation,
-            )
-        except (BudgetExhausted, TimeoutError) as exc:
-            return {"error": f"delegated summary unavailable: {exc}"}, record, collection
-        payload, error = prepare_result(turn.content)
-        if (
-            payload is None or turn.tool_calls
-            or turn.finish_reason.casefold() in {"length", "max_tokens"}
-        ):
+            return True
+
+        def summarize():
+            try:
+                turn = self._request(
+                    tools_enabled=False, schema=_DELEGATED_SUMMARY_RESPONSE_SCHEMA,
+                    purpose="delegated-tool-summary",
+                    max_output_tokens=self.delegated_summary_max_tokens,
+                    allow_compaction=False, conversation=conversation,
+                )
+            except (BudgetExhausted, TimeoutError) as exc:
+                return {"error": f"delegated summary unavailable: {exc}"}
+            payload, error = prepare_result(turn.content)
+            if (
+                payload is not None and not turn.tool_calls
+                and turn.finish_reason.casefold() not in {"length", "max_tokens"}
+            ):
+                return payload
             conversation.add_assistant_turn(
                 content=turn.content,
             )
@@ -4430,14 +4403,43 @@ class SpecialistSession:
                     conversation=conversation,
                 )
             except (BudgetExhausted, TimeoutError) as exc:
-                return {"error": f"delegated summary repair unavailable: {exc}"}, record, collection
+                return {"error": f"delegated summary repair unavailable: {exc}"}
             payload, error = prepare_result(repair.content)
             if repair.tool_calls or repair.finish_reason.casefold() in {"length", "max_tokens"}:
                 payload = None
                 error = "repair was incomplete or used tools"
-        if payload is None:
-            return {"error": "delegated summary invalid: " + error}, record, collection
-        return payload, record, collection or next((item[1] for item in sources if item[1] is not None), None)
+            return payload if payload is not None else {"error": "delegated summary invalid: " + error}
+
+        provider_repacked = False
+        while source:
+            estimate = self._estimate_admission(
+                tools_enabled=False,
+                max_tokens=self.delegated_summary_max_tokens,
+                schema=_DELEGATED_SUMMARY_RESPONSE_SCHEMA,
+                conversation=conversation,
+            )
+            if estimate.admission_tokens + repair_tokens + 2_000 > self.max_context_tokens:
+                if shrink_source(3, 4):
+                    continue
+                break
+            try:
+                payload = summarize()
+            except Exception as exc:
+                if not is_context_limit_error(exc):
+                    raise
+                if provider_repacked or not shrink_source(1, 2):
+                    break
+                provider_repacked = True
+                continue
+            if payload.get("error"):
+                return payload, record, collection
+            return payload, record, collection or next((item[1] for item in sources if item[1] is not None), None)
+        return {
+            "error": "delegated source cannot fit the model context",
+            "source_evidence_id": record.id,
+            "source_truncated": source_metadata["source_truncated"] or prompt_truncated,
+            **({"source_evidence_ids": [item[0].id for item in sources]} if len(sources) > 1 else {}),
+        }, record, collection
 
     def _execute_calls(self, calls: tuple[dict[str, Any], ...]) -> bool:
         progressed = False
