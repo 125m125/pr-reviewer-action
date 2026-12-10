@@ -138,6 +138,7 @@ from .coverage import (
 from .delegation import (
     DelegationLimits,
     prepare_delegation_transfer,
+    restore_delegated_scope,
     validate_delegation,
 )
 from .evidence import EvidenceSnapshot, EvidenceStore
@@ -152,7 +153,7 @@ from .negotiation import (
     validate_compact_negotiation,
     validate_negotiation,
 )
-from .investigations import InvestigationLedger
+from .investigations import InvestigationAttempt, InvestigationLedger
 from .obligation_assessment import (
     ObligationAssessment,
     ObligationAssessmentLedger,
@@ -1830,6 +1831,8 @@ class _RunState:
     admission_lock: object = field(default_factory=RLock)
     investigations: InvestigationLedger = field(init=False)
     delegation_request_fingerprints: set[str] = field(default_factory=set)
+    delegated_investigations: dict[str, tuple[str, Assignment, str]] = field(default_factory=dict)
+    delegation_sequences: dict[str, int] = field(default_factory=dict)
     admitted_specialist_model_turns: int = 0
     admitted_specialist_tool_calls: int = 0
     retention_verification_requests: tuple[Mapping[str, object], ...] = ()
@@ -1936,10 +1939,16 @@ class _IsolatedSessionHandle:
         callback = getattr(self.session, "apply_coverage_feedback", None)
         if not callable(callback):
             raise TypeError("resumed session must support apply_coverage_feedback")
+        gaps = tuple(gaps)
         if question:
-            callback(tuple(gaps), question)
-        else:
-            callback(tuple(gaps))
+            try:
+                inspect.signature(callback).bind(gaps, question)
+            except TypeError:
+                callback(gaps)
+                return
+            callback(gaps, question)
+            return
+        callback(gaps)
 
     def apply_review_thread_feedback(self, threads, candidates, evidence) -> None:
         self.evidence.merge_completed_snapshot(evidence)
@@ -3521,8 +3530,24 @@ class ReviewController:
                 transferred_paths=frozenset(transferred_paths),
                 transferred_obligation_ids=frozenset(transferred_obligations),
             )
+            linked = None
+            proposal_input = raw
+            if isinstance(raw, Mapping) and "investigation_id" in raw:
+                target = raw["investigation_id"]
+                if not isinstance(target, str):
+                    return rejected("Use an existing investigation ID")
+                try:
+                    linked = state.investigations.get(target)
+                except ValueError as exc:
+                    return rejected(str(exc))
+                if linked.owner_assignment_id != parent_assignment_id or linked.status != "open":
+                    return rejected("Only an owned open investigation can be delegated")
+                if target in state.delegated_investigations:
+                    return rejected("The investigation already has a queued delegation")
+                proposal_input = dict(raw)
+                del proposal_input["investigation_id"]
             proposal = validate_delegation(
-                raw,
+                proposal_input,
                 parent,
                 (*parent.owned_changed_paths, *transferred_paths),
                 remaining_paths,
@@ -3530,11 +3555,12 @@ class ReviewController:
             )
             if proposal.status != "accepted":
                 return rejected(proposal.reason)
-            sequence = 1 + sum(
-                lead.kind == "delegation"
-                and lead.parent_assignment_id == parent_assignment_id
-                for lead in state.investigation_leads.values()
-            )
+            if linked is not None and (
+                not proposal.changed_paths or not set(proposal.changed_paths).issubset(linked.affected_paths)
+                or not set(proposal.obligation_ids).issubset(linked.obligation_ids)
+            ):
+                return rejected("Delegated paths and obligations must stay within the linked investigation")
+            sequence = 1 + state.delegation_sequences.get(parent_assignment_id, 0)
             request_id = f"delegation:{parent_assignment_id}:{sequence}"
             child_assignment_id = f"{parent_assignment_id}-delegation-{sequence}"
             transfer = prepare_delegation_transfer(
@@ -3544,6 +3570,19 @@ class ReviewController:
                 child_assignment_id=child_assignment_id,
                 origin_session_id=origin_session_id,
             )
+            work = linked
+            if linked is None or set(proposal.changed_paths) != set(linked.affected_paths):
+                work = state.investigations.open(
+                    parent_assignment_id, question=proposal.question, next_action=transfer.lead.next_action,
+                    affected_paths=proposal.changed_paths, supporting_paths=proposal.reference_paths,
+                    obligation_ids=proposal.obligation_ids, evidence_ids=proposal.evidence_ids,
+                    source_key=("lead", request_id),
+                    parent_investigation_id=linked.investigation_id if linked else None,
+                )
+            state.delegated_investigations[work.investigation_id] = (
+                request_id, parent, proposal.request_fingerprint,
+            )
+            state.delegation_sequences[parent_assignment_id] = sequence
             state.assignments[parent_assignment_id] = transfer.parent_assignment
             state.assignments[child_assignment_id] = transfer.child_assignment
             state.investigation_leads[request_id] = transfer.lead
@@ -3565,6 +3604,7 @@ class ReviewController:
                 "status": transfer.decision.status,
                 "request_id": request_id,
                 "child_assignment_id": child_assignment_id,
+                "investigation_id": work.investigation_id,
                 "reason": transfer.decision.reason,
                 "parent_assignment": transfer.parent_assignment,
             }
@@ -4319,6 +4359,122 @@ class ReviewController:
                        attempted_unresolved_obligation_ids=attempted,
                        never_covered_obligation_ids=tuple(key for key in uncovered if key not in attempted))
 
+    @staticmethod
+    def _project_investigation_leads(state: _RunState) -> None:
+        snapshot = state.investigations.snapshot()
+        for record in snapshot.investigations:
+            delegation = state.delegated_investigations.get(record.investigation_id)
+            if record.source_key[:1] == ("obligation",) and delegation is None:
+                continue
+            lead_id = (delegation[0] if delegation else record.source_key[1]
+                       if record.source_key[:1] == ("lead",) else record.investigation_id)
+            previous = state.investigation_leads.get(lead_id)
+            session_id = state.assignment_sessions.get(record.owner_assignment_id, "")
+            attempts = tuple(item for item in snapshot.attempts if item.investigation_id == record.investigation_id)
+            status = {
+                "answered": InvestigationLeadStatus.RESOLVED_NO_ISSUE,
+                "blocked": InvestigationLeadStatus.BLOCKED,
+                "exhausted": InvestigationLeadStatus.BLOCKED,
+                "open": InvestigationLeadStatus.OPEN,
+            }[record.status]
+            if previous is not None and previous.status is InvestigationLeadStatus.RESOLVED_CANDIDATE:
+                status = previous.status
+            if any(item.outcome == "executing" for item in attempts):
+                status = InvestigationLeadStatus.SCHEDULED
+            base = previous or InvestigationLead(
+                lead_id, record.question, record.affected_paths, record.evidence_ids,
+                record.next_action, "repository", session_id,
+            )
+            state.investigation_leads[lead_id] = replace(
+                base, affected_paths=record.affected_paths, supporting_paths=record.supporting_paths,
+                evidence_ids=record.evidence_ids, next_action=record.next_action,
+                status=status, resolution_reason=record.conclusion,
+                assigned_session_id=session_id or None, attempt_count=len(attempts),
+            )
+
+    @staticmethod
+    def _claim_investigation(
+        state: _RunState, action: NegotiationAction, assignment: Assignment,
+    ) -> InvestigationAttempt:
+        with state.admission_lock:
+            record = state.investigations.get(action.investigation_id)
+            if not set(record.affected_paths).issubset(assignment.owned_changed_paths or assignment.seed_paths):
+                raise ValueError("The scheduled assignment does not own every affected path")
+            if not state.investigations.eligible(record):
+                raise ValueError("The investigation is already executing or has no eligible action")
+            return state.investigations.claim(record.investigation_id, action.action_revision, assignment.id)
+
+    def _complete_investigation_attempts(self, state: _RunState, followup: WaveResult) -> None:
+        completed = {item.assignment_id: item.session_result for item in followup.results}
+        for attempt in state.investigations.snapshot().attempts:
+            if attempt.outcome != "executing":
+                continue
+            record = state.investigations.get(attempt.investigation_id)
+            result = completed.get(attempt.assignment_id)
+            delegation = state.delegated_investigations.get(attempt.investigation_id)
+            queued_lead = state.investigation_leads[delegation[0]] if delegation else None
+            if result is not None and record.status == "open":
+                lead_id = (delegation[0] if delegation else record.source_key[1]
+                           if record.source_key[:1] == ("lead",) else record.investigation_id)
+                lead = state.investigation_leads.get(lead_id)
+                if lead is not None and lead.status in {
+                    InvestigationLeadStatus.RESOLVED_CANDIDATE, InvestigationLeadStatus.RESOLVED_NO_ISSUE,
+                    InvestigationLeadStatus.BLOCKED,
+                }:
+                    state.investigations.update(
+                        record.owner_assignment_id, record.investigation_id, record.revision,
+                        status="blocked" if lead.status is InvestigationLeadStatus.BLOCKED else "answered",
+                        conclusion=lead.resolution_reason, evidence_ids=lead.evidence_ids,
+                    )
+                elif record.source_key[:1] == ("obligation",):
+                    assessment = next((
+                        item for item in result.checkpoint.obligation_assessments
+                        if isinstance(item, ObligationAssessment) and item.obligation_id in record.obligation_ids
+                        and item.disposition is ObligationDisposition.COVERED
+                    ), None)
+                    if assessment is not None:
+                        state.investigations.update(
+                            record.owner_assignment_id, record.investigation_id, record.revision,
+                            status="answered", conclusion=assessment.reason, evidence_ids=assessment.evidence_ids,
+                        )
+            record = state.investigations.finish(
+                attempt, completed=result is not None,
+                handoff_queued=queued_lead is not None and queued_lead.child_assignment_id != attempt.assignment_id,
+            )
+            if (result is None and queued_lead is not None
+                    and queued_lead.child_assignment_id == attempt.assignment_id):
+                self._restore_failed_delegation(state, attempt.investigation_id)
+            state.journal.emit("investigation_attempt_finished", {
+                "investigation_id": record.investigation_id, "action_revision": attempt.action_revision,
+                "assignment_id": attempt.assignment_id, "status": record.status,
+                "completed": result is not None,
+            })
+        self._project_investigation_leads(state)
+
+    def _restore_failed_delegation(self, state: _RunState, investigation_id: str) -> None:
+        lead_id, before, fingerprint = state.delegated_investigations.pop(investigation_id)
+        lead = state.investigation_leads.pop(lead_id)
+        parent = restore_delegated_scope(state.assignments[before.id], before, lead)
+        state.assignments[parent.id] = parent
+        session_id = state.assignment_sessions.get(parent.id)
+        handle = state.sessions.get(session_id)
+        if isinstance(handle, _IsolatedSessionHandle):
+            handle.assignment = parent
+            restore = getattr(handle.session, "restore_delegated_assignment", None)
+            if callable(restore):
+                restore(parent, lead_id)
+            state.ownership[session_id] = self._ownership(parent, session_id, state)
+        child_id = lead.child_assignment_id
+        state.assignments.pop(child_id, None)
+        child_session_id = state.assignment_sessions.pop(child_id, None)
+        state.sessions.pop(child_session_id, None)
+        state.ownership.pop(child_session_id, None)
+        state.delegation_request_fingerprints.discard(fingerprint)
+        state.journal.emit("delegation_scope_restored", {
+            "investigation_id": investigation_id, "parent_assignment_id": parent.id,
+            "child_assignment_id": child_id, "request_id": lead_id,
+        })
+
     def _negotiation_state(
         self,
         state: _RunState,
@@ -4326,6 +4482,8 @@ class ReviewController:
         followup_started: int,
         excluded_obligation_ids: Iterable[str] = (),
     ) -> NegotiationState:
+        self._project_investigation_leads(state)
+        investigations = state.investigations.snapshot().investigations
         resources: list[SessionResources] = []
         for session_id, ownership in sorted(state.ownership.items()):
             session = state.sessions.get(session_id)
@@ -4459,6 +4617,13 @@ class ReviewController:
             excluded_obligation_ids=tuple(sorted(set(excluded_obligation_ids))),
             changed_files=state.inputs.changed_files,
             investigation_leads=leads,
+            investigations=investigations,
+            eligible_investigation_ids=frozenset(
+                item.investigation_id for item in investigations if state.investigations.eligible(item)
+            ),
+            delegated_investigation_ids=tuple(
+                (value[0], investigation_id) for investigation_id, value in state.delegated_investigations.items()
+            ),
         )
 
     def _negotiate(
@@ -4861,6 +5026,23 @@ class ReviewController:
         result: list[Assignment] = []
         obligation_by_id = {item.id: item for item in state.obligations}
 
+        def claim(action: NegotiationAction, assignment: Assignment) -> tuple[bool, InvestigationAttempt | None]:
+            if not action.investigation_id:
+                return True, None
+            try:
+                attempt = self._claim_investigation(state, action, assignment)
+            except ValueError as exc:
+                state.journal.emit("investigation_schedule_rejected", {
+                    "investigation_id": action.investigation_id, "action_revision": action.action_revision,
+                    "assignment_id": assignment.id, "reason": _bounded_error(exc),
+                })
+                return False, None
+            state.journal.emit("investigation_attempt_started", {
+                "investigation_id": action.investigation_id, "action_revision": action.action_revision,
+                "assignment_id": assignment.id,
+            })
+            return True, attempt
+
         def fresh_assignment_id(prefix: str) -> str:
             # A scheduling invocation normally handles one action. Never reuse
             # a previous wave's assignment (and thus its durable session).
@@ -4878,8 +5060,30 @@ class ReviewController:
                 "estimated_turns": action.estimated_turns,
                 "reason": action.reason,
                 "question": action.question,
+                **({"investigation_id": action.investigation_id, "action_revision": action.action_revision}
+                   if action.investigation_id else {}),
             })
             if action.kind == "record_unknown":
+                if action.investigation_id:
+                    try:
+                        record = state.investigations.get(action.investigation_id)
+                        if not state.investigations.eligible(record):
+                            raise ValueError("The investigation is no longer eligible")
+                        state.investigations.update(
+                            record.owner_assignment_id, record.investigation_id, action.action_revision,
+                            status="blocked", conclusion=action.reason,
+                        )
+                        delegation = state.delegated_investigations.get(action.investigation_id)
+                        lead = state.investigation_leads.get(delegation[0]) if delegation else None
+                        child = state.assignments.get(lead.child_assignment_id) if lead else None
+                        if child is not None and child.model_turn_limit == 0:
+                            self._restore_failed_delegation(state, action.investigation_id)
+                    except ValueError as exc:
+                        state.journal.emit("investigation_schedule_rejected", {
+                            "investigation_id": action.investigation_id, "reason": _bounded_error(exc),
+                        })
+                    self._project_investigation_leads(state)
+                    continue
                 for obligation_id in action.obligation_ids:
                     assert state.coverage is not None
                     state.coverage.close_obligation(
@@ -4924,6 +5128,9 @@ class ReviewController:
                         "outcome": "skipped_missing_session",
                     })
                     continue
+                admitted, attempt = claim(action, assignment)
+                if not admitted:
+                    continue
                 if action.lead_ids:
                     lead_id = action.lead_ids[0]
                     lead = state.investigation_leads.get(lead_id)
@@ -4965,6 +5172,8 @@ class ReviewController:
                     outcome = "scheduled"
                 else:
                     outcome = "skipped_feedback_failed"
+                    if attempt is not None:
+                        state.investigations.finish(attempt, completed=False)
                 state.journal.emit("negotiation_action_applied", {
                     "kind": action.kind,
                     "session_id": action.session_id,
@@ -5105,6 +5314,9 @@ class ReviewController:
                             if path in state.inputs.changed_files
                         ),
                     )
+                admitted, _ = claim(action, assignment)
+                if not admitted:
+                    continue
                 state.assignments[assignment.id] = assignment
                 expected_session_id = self._session_identity(state, assignment)
                 state.assignment_sessions[assignment.id] = expected_session_id
@@ -5173,6 +5385,9 @@ class ReviewController:
                 model_turn_limit=min(plan.assignments[0].model_turn_limit, remaining_turns),
                 tool_call_limit=min(plan.assignments[0].tool_call_limit, remaining_tools),
             )
+            admitted, _ = claim(action, assignment)
+            if not admitted:
+                continue
             state.assignments[assignment.id] = assignment
             result.append(assignment)
             state.journal.emit("negotiation_action_applied", {
@@ -8026,6 +8241,8 @@ class ReviewController:
             round_index = -1
             while state.deadline.exploration_allowed(now=self.clock()):
                 round_index += 1
+                self._project_investigation_leads(state)
+                before_investigations = state.investigations.snapshot().investigations
                 open_lead_ids = {
                     item.lead_id for item in state.investigation_leads.values()
                     if item.status in {
@@ -8058,7 +8275,7 @@ class ReviewController:
                     for action in actions if followups and action.question
                     for obligation_id in action.obligation_ids
                 }
-                for action in actions if followups else ():
+                for action in (item for item in actions if not item.investigation_id) if followups else ():
                     for obligation_id in action.obligation_ids if action.question else ():
                         question = action.question.casefold()
                         state.attempted_obligation_actions.add((obligation_id, question))
@@ -8078,6 +8295,7 @@ class ReviewController:
                 next_reconciliation = self._reconcile(
                     state, followup, followup_snapshot,
                 )
+                self._complete_investigation_attempts(state, followup)
                 for item in followup.results:
                     result = item.session_result
                     for assessment in getattr(result.checkpoint, "obligation_assessments", ()):
@@ -8098,7 +8316,9 @@ class ReviewController:
                 completed_sessions = {
                     item.session_result.session_id for item in followup.results
                 }
-                attempted_lead_ids = dict.fromkeys(lead_id for action in actions for lead_id in action.lead_ids)
+                attempted_lead_ids = dict.fromkeys(
+                    lead_id for action in actions if not action.investigation_id for lead_id in action.lead_ids
+                )
                 for lead_id, lead in tuple(state.investigation_leads.items()):
                     if (lead.kind != "review_thread" or lead_id not in open_lead_ids
                             or lead.assigned_session_id not in completed_sessions):
@@ -8169,6 +8389,7 @@ class ReviewController:
                     bool(after_covered - before_covered)
                     or bool(new_records)
                     or before_lead_statuses != after_lead_statuses
+                    or before_investigations != state.investigations.snapshot().investigations
                 )
                 if not made_progress:
                     if not followups or any(

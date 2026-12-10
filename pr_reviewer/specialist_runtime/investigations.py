@@ -18,6 +18,7 @@ class Investigation:
     status: str = "open"
     conclusion: str = ""
     source_key: tuple[str, ...] = ()
+    parent_investigation_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class InvestigationAttempt:
     investigation_id: str
     action_revision: int
     assignment_id: str
+    prior_owner_assignment_id: str
     outcome: str = "executing"
 
 
@@ -72,7 +74,7 @@ class InvestigationLedger:
         self, owner: str, *, question: str, next_action: str,
         affected_paths: tuple[str, ...], supporting_paths: tuple[str, ...] = (),
         obligation_ids: tuple[str, ...] = (), evidence_ids: tuple[str, ...] = (),
-        source_key: tuple[str, ...] = (),
+        source_key: tuple[str, ...] = (), parent_investigation_id: str | None = None,
     ) -> Investigation:
         with self._lock:
             if source_key and (existing := self.by_source(source_key)) is not None:
@@ -84,6 +86,7 @@ class InvestigationLedger:
                 investigation_id, 1, owner, question, tuple(dict.fromkeys(affected_paths)), next_action,
                 tuple(dict.fromkeys(supporting_paths)), tuple(dict.fromkeys(obligation_ids)),
                 tuple(dict.fromkeys(evidence_ids)), source_key=source_key,
+                parent_investigation_id=parent_investigation_id,
             ))
 
     def update(
@@ -109,7 +112,23 @@ class InvestigationLedger:
                 return current
             if current.revision != revision:
                 raise ValueError("Stale investigation revision")
+            if (current.status in {"blocked", "exhausted"} and disposition == "open"
+                    and not set(updated.evidence_ids).difference(current.evidence_ids)):
+                raise ValueError("Reopening an exhausted or blocked question requires new evidence")
             return self._record(replace(updated, revision=current.revision + 1))
+
+    def eligible(self, investigation: Investigation) -> bool:
+        with self._lock:
+            return (
+                self._records.get(investigation.investigation_id) == investigation
+                and investigation.status == "open"
+                and bool(investigation.next_action)
+                and not any(
+                    attempt.investigation_id == investigation.investigation_id
+                    and (attempt.outcome == "executing" or attempt.action_revision == investigation.revision)
+                    for attempt in self._attempts.values()
+                )
+            )
 
     def claim(self, investigation_id: str, revision: int, assignment_id: str) -> InvestigationAttempt:
         with self._lock:
@@ -126,6 +145,38 @@ class InvestigationLedger:
             key = (investigation_id, revision)
             if key in self._attempts:
                 raise ValueError("Investigation action was already attempted")
-            attempt = InvestigationAttempt(investigation_id, revision, assignment_id)
+            attempt = InvestigationAttempt(investigation_id, revision, assignment_id, current.owner_assignment_id)
             self._attempts[key] = attempt
+            if assignment_id != current.owner_assignment_id:
+                self._record(replace(current, revision=revision + 1, owner_assignment_id=assignment_id))
             return attempt
+
+    def finish(
+        self, attempt: InvestigationAttempt, *, completed: bool, handoff_queued: bool = False,
+    ) -> Investigation:
+        with self._lock:
+            key = (attempt.investigation_id, attempt.action_revision)
+            active = self._attempts.get(key)
+            current = self.get(attempt.investigation_id)
+            if active != attempt or active.outcome != "executing":
+                return current
+            baseline = next(item for item in self._revisions
+                            if (item.investigation_id, item.revision) == key)
+            updated = current
+            if not completed:
+                updated = replace(updated, owner_assignment_id=attempt.prior_owner_assignment_id)
+                outcome = "launch_failed"
+            elif current.status != "open":
+                outcome = current.status
+            elif handoff_queued:
+                outcome = "handoff_queued"
+            elif set(current.evidence_ids).difference(baseline.evidence_ids) and current.next_action:
+                outcome = "advanced"
+            else:
+                outcome = "exhausted"
+                updated = replace(updated, status=outcome,
+                                  conclusion="The selected action ended without new cited evidence or an answer.")
+            self._attempts[key] = replace(attempt, outcome=outcome)
+            if updated != current or not completed or handoff_queued:
+                return self._record(replace(updated, revision=current.revision + 1))
+            return current

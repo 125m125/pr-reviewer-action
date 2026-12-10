@@ -59,6 +59,31 @@ class DelegationTransfer:
     lead: InvestigationLead
 
 
+def restore_delegated_scope(parent: Assignment, before: Assignment, lead: InvestigationLead) -> Assignment:
+    """Return only the failed child's scope, preserving other accepted transfers."""
+    paths = set(parent.owned_changed_paths).union(lead.delegated_paths)
+    obligations = set(parent.obligation_ids)
+    if not lead.delegated_paths:
+        obligations.update(lead.delegated_obligation_ids)
+    return replace(
+        parent,
+        owned_changed_paths=tuple(dict.fromkeys(
+            path for path in (*before.owned_changed_paths, *parent.owned_changed_paths) if path in paths
+        )),
+        obligation_ids=tuple(dict.fromkeys(
+            item for item in (*before.obligation_ids, *parent.obligation_ids) if item in obligations
+        )),
+        primary_obligation_ids=tuple(dict.fromkeys(
+            item for item in (*before.primary_obligation_ids, *parent.primary_obligation_ids) if item in obligations
+        )),
+        obligation_briefs=tuple({
+            item.obligation_id: item
+            for item in (*before.obligation_briefs, *parent.obligation_briefs)
+            if item.obligation_id in obligations
+        }.values()),
+    )
+
+
 def validate_delegation(
     raw: object,
     assignment: Assignment,

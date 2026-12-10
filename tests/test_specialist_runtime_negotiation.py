@@ -12,6 +12,7 @@ from pr_reviewer.specialist_runtime.coverage import (
     reconcile_wave,
 )
 from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+from pr_reviewer.specialist_runtime.investigations import InvestigationLedger
 from pr_reviewer.specialist_runtime.obligation_assessment import (
     ObligationAssessment,
     ObligationDisposition,
@@ -55,6 +56,27 @@ def obligation(
         unresolved_policy=unresolved_policy,
         scope=(path,),
     )
+
+
+def test_negotiator_only_offers_unattempted_durable_questions_for_an_obligation():
+    ledger = InvestigationLedger("head")
+    exhausted = ledger.open("A1", question="Can it retry?", next_action="Read caller",
+                            affected_paths=("tests/test_a.py",), obligation_ids=("OB1",),
+                            source_key=("obligation", "A1", "OB1", "read caller"))
+    sibling = ledger.open("A1", question="Did its default change?", next_action="Read default",
+                          affected_paths=("tests/test_a.py",), obligation_ids=("OB1",),
+                          source_key=("obligation", "A1", "OB1", "read default"))
+    ledger.finish(ledger.claim(exhausted.investigation_id, exhausted.revision, "A1"), completed=True)
+    state = replace(state_for(covered=("OB2",), checkpoints=(SessionCheckpoint(
+        session_id="S1", state=SessionState.CHECKPOINT, obligation_assessments=(
+            ObligationAssessment("O1", "OB1", ObligationDisposition.EXHAUSTED,
+                                 next_actions=("Read caller",)),
+        ),
+    ),)), investigations=ledger.snapshot().investigations,
+        eligible_investigation_ids=frozenset({sibling.investigation_id}))
+    action = fallback_next_action(state)
+    assert action.question == "Read default"
+    assert (action.investigation_id, action.action_revision) == (sibling.investigation_id, sibling.revision)
 
 
 @pytest.mark.parametrize("local_route", [False, True])

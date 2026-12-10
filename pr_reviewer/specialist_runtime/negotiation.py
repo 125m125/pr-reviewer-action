@@ -10,6 +10,7 @@ from typing import Any
 
 from .assignments import Assignment
 from .coverage import CoverageSnapshot, SessionOwnership
+from .investigations import Investigation
 from .obligation_assessment import ObligationAssessment, ObligationDisposition
 from .web_evidence import RepositoryAccessRequest, SourceAccessRequest
 from .types import (
@@ -165,6 +166,9 @@ class NegotiationState:
     source_access_requests: tuple[SourceAccessRequest | RepositoryAccessRequest, ...] = ()
     attempted_obligation_actions: frozenset[tuple[str, str]] = frozenset()
     pending_obligation_actions: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    investigations: tuple[Investigation, ...] = ()
+    eligible_investigation_ids: frozenset[str] = frozenset()
+    delegated_investigation_ids: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         obligation_ids = [item.id for item in self.obligations]
@@ -257,6 +261,8 @@ class NegotiationAction:
     resolution_policies: tuple[tuple[str, str], ...] = ()
     question: str = ""
     pending_actions: tuple[str, ...] | None = None
+    investigation_id: str = ""
+    action_revision: int = 0
 
     @property
     def resolution_policy(self) -> str | None:
@@ -379,7 +385,8 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
         for item in state.obligations if item.evaluator_owned and item.boundary_change_scope
     }
     reserved_delegations = _reserved_delegation_lead_ids(state)
-    for index, lead in enumerate(_negotiable_leads(state), start=1):
+    for handle, lead in _compact_target_leads(state).items():
+        tracked = _lead_investigation(state, lead.lead_id)
         allowed_actions = ["record_unknown"]
         if _requires_human_action(lead.next_action):
             pass
@@ -414,7 +421,8 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
                 insert_at = max(0, len(allowed_actions) - 1)
                 allowed_actions.insert(insert_at, "new_session")
         targets.append({
-            "handle": f"L{index}",
+            "handle": handle,
+            **({"action_revision": tracked.revision} if tracked is not None else {}),
             "risk_tier": "normal",
             "subject": lead.affected_paths[0] if lead.affected_paths else "investigation lead",
             "summary": lead.summary,
@@ -560,6 +568,10 @@ def _next_actions(
 def _proposed_actions(
     obligation_id: str, assessment: ObligationAssessment, state: NegotiationState,
 ) -> tuple[str, ...]:
+    questions = _obligation_investigations(state, obligation_id)
+    if questions:
+        return tuple(item.next_action for item in questions
+                     if item.investigation_id in state.eligible_investigation_ids)
     # A checkpoint about one question can replace the earlier checkpoint
     # without restating the other options the controller accepted.
     prior = dict(state.pending_obligation_actions).get(obligation_id, ())
@@ -627,6 +639,12 @@ def _negotiable_leads(state: NegotiationState) -> tuple[InvestigationLead, ...]:
                 InvestigationLeadStatus.OPEN,
                 InvestigationLeadStatus.SCHEDULED,
             }
+            and ((tracked := _lead_investigation(state, item.lead_id)) is None
+                 or (tracked.investigation_id in state.eligible_investigation_ids
+                     and not any(
+                         investigation_id == tracked.investigation_id and item.lead_id != lead_id
+                         for lead_id, investigation_id in state.delegated_investigation_ids
+                     )))
         ),
         # Historical leads are queued in relevance order by the controller.
         key=lambda item: (item.kind == "review_thread", "" if item.kind == "review_thread" else item.lead_id),
@@ -730,9 +748,40 @@ def _compact_target_obligations(
     return {f"U{index}": item for index, item in enumerate(obligations, start=1)}
 
 
+def _obligation_investigations(state: NegotiationState, obligation_id: str) -> tuple[Investigation, ...]:
+    return tuple(item for item in state.investigations
+                 if item.source_key[:1] == ("obligation",) and obligation_id in item.obligation_ids)
+
+
+def _lead_investigation(state: NegotiationState, lead_id: str) -> Investigation | None:
+    delegated_id = next((investigation_id for key, investigation_id in state.delegated_investigation_ids
+                         if key == lead_id), None)
+    return next((item for item in state.investigations
+                 if item.investigation_id in {lead_id, delegated_id} or item.source_key == ("lead", lead_id)), None)
+
+
+def _bind_investigation(action: NegotiationAction, state: NegotiationState) -> NegotiationAction:
+    if action.lead_ids:
+        record = _lead_investigation(state, action.lead_ids[0])
+    elif action.obligation_ids and action.question:
+        question = action.question.casefold()
+        record = next((
+            item for item in _obligation_investigations(state, action.obligation_ids[0])
+            if item.investigation_id in state.eligible_investigation_ids
+            and " ".join(item.next_action.casefold().split()) == question
+        ), None)
+    else:
+        record = None
+    return replace(
+        action, investigation_id=record.investigation_id if record else "",
+        action_revision=record.revision if record else 0,
+    )
+
+
 def _compact_target_leads(state: NegotiationState) -> dict[str, InvestigationLead]:
     return {
-        f"L{index}": item
+        (tracked.investigation_id if (tracked := _lead_investigation(state, item.lead_id)) is not None
+         else f"L{index}"): item
         for index, item in enumerate(_negotiable_leads(state), start=1)
     }
 
@@ -785,7 +834,7 @@ def _compact_raw_to_legacy(
     state: NegotiationState,
 ) -> dict[str, Any]:
     fields = set(raw)
-    unsupported = sorted(fields - {"kind", "target", "reason", "question"})
+    unsupported = sorted(fields - {"kind", "target", "reason", "question", "action_revision"})
     if unsupported:
         raise NegotiationError(
             "compact proposal has unsupported fields: " + ", ".join(unsupported)
@@ -812,6 +861,10 @@ def _compact_raw_to_legacy(
     lead = _compact_target_leads(state).get(target)
     if obligation is None and lead is None:
         errors.append(f"target {target!r} is not an unresolved controller target")
+    if "action_revision" in raw:
+        tracked = _lead_investigation(state, lead.lead_id) if lead else None
+        if tracked is None or raw["action_revision"] != tracked.revision or type(raw["action_revision"]) is not int:
+            errors.append("action_revision must match the selected investigation")
     projected_target = next((
         item for item in compact_negotiation_context(state)["targets"]
         if item["handle"] == target
@@ -945,6 +998,7 @@ def _parse_action(
         if key in obligation_ids and (
             assessment.disposition in _QUESTION_DISPOSITIONS
             or key in pending
+            or bool(_obligation_investigations(state, key))
             or (key in blocked_source_ids and kind != "record_unknown")
         )
     }
@@ -1051,7 +1105,7 @@ def _parse_action(
     )) if kind == "record_unknown" else ()
     if errors:
         return None, errors
-    return NegotiationAction(
+    return _bind_investigation(NegotiationAction(
         kind=kind,
         session_id=session_id,
         obligation_ids=obligation_ids,
@@ -1063,7 +1117,7 @@ def _parse_action(
         resolution_policies=policies,
         question=question,
         pending_actions=pending_actions,
-    ), []
+    ), state), []
 
 
 def _validate_feasibility(
@@ -1226,7 +1280,7 @@ def validate_compact_negotiation(
                       if item["handle"] == raw["target"].strip())
         question = raw.get("question")
         if isinstance(question, str) and (question := " ".join(question.split())) in target["next_actions"]:
-            return NegotiationProposal((replace(action, question=question),))
+            return NegotiationProposal((_bind_investigation(replace(action, question=question), state),))
         return proposal
     if not action.obligation_ids or action.kind not in {"resume", "consult"}:
         return proposal

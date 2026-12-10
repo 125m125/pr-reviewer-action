@@ -3168,7 +3168,7 @@ def test_one_validated_change_overview_reaches_every_review_role(tmp_path):
     assert result.artifact["accepted_candidates"] == ()
 
 
-def test_lead_followup_reports_actual_attempt_and_new_evidence(tmp_path):
+def test_lead_followup_retires_question_without_new_cited_evidence(tmp_path):
     requests = []
 
     class Gateway:
@@ -3176,10 +3176,11 @@ def test_lead_followup_reports_actual_attempt_and_new_evidence(tmp_path):
             payload = request.conversation.to_request_payload("openai", "m")
             context = json.loads(payload["messages"][1]["content"])
             target = next(item for item in context["negotiation_state"]["targets"]
-                          if item["handle"].startswith("L"))
+                          if item["handle"].startswith("I"))
             requests.append(target)
-            raw = json.dumps({"kind": "resume" if len(requests) == 1 else "record_unknown",
-                              "target": target["handle"], "reason": "Check remaining consumer behavior."})
+            raw = json.dumps({"kind": "resume", "target": target["handle"],
+                              "action_revision": target["action_revision"],
+                              "reason": "Check remaining consumer behavior."})
             return ModelTurnResult(response={}, tool_calls=(), text=raw, text_source="content",
                                    finish_reason="stop", usage={}, request_diagnostics={})
 
@@ -3212,11 +3213,11 @@ def test_lead_followup_reports_actual_attempt_and_new_evidence(tmp_path):
 
     result = _controller(tmp_path, session_factory=factory,
                          negotiator=GatewayRoleAdapter(Gateway())).run(_inputs(tmp_path))
-    assert len(requests) == 2
-    assert requests[1]["attempt_count"] == 1
-    assert requests[1]["evidence_delta"] == 1
-    assert requests[1]["last_conclusion"] == "Consumer checked; author confirmation remains."
-    assert any(event.kind == "investigation_lead_followup_completed" for event in result.events)
+    assert len(requests) == 1
+    work = result.artifact["investigations"]
+    assert work["attempts"][0]["outcome"] == "exhausted"
+    assert work["investigations"][0]["evidence_ids"] == ()
+    assert any(event.kind == "investigation_attempt_finished" for event in result.events)
 
 
 def test_gateway_negotiator_receives_compact_targets_and_skips_empty_second_wave(tmp_path):

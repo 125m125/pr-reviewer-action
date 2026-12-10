@@ -36,7 +36,7 @@ from pr_reviewer.specialist_runtime.obligation_assessment import (
 )
 from pr_reviewer.specialist_runtime.policy import parse_review_policy
 from pr_reviewer.specialist_runtime.session import SessionResult
-from pr_reviewer.specialist_runtime.scheduler import WaveSnapshot
+from pr_reviewer.specialist_runtime.scheduler import WaveResult, WaveSnapshot
 from pr_reviewer.specialist_runtime.types import (
     BudgetUsage,
     CoverageObligation,
@@ -179,6 +179,36 @@ def test_existing_lead_path_schedules_delegation_with_live_global_lease(tmp_path
     assert 0 < child.tool_call_limit <= state.inputs.config.max_total_tool_calls
     assert state.investigation_leads[receipt["request_id"]].status \
         is InvestigationLeadStatus.SCHEDULED
+
+
+def test_linked_delegation_keeps_question_id_and_recovers_scope_when_launch_fails(tmp_path):
+    controller = _controller(tmp_path)
+    state = _state(tmp_path)
+    paths = state.assignments["backend"].owned_changed_paths
+    work = state.investigations.open(
+        "backend", question="Can cast change the stored value?", next_action="Read cast mapping",
+        affected_paths=("backend/cast.py",),
+    )
+    receipt = controller._admit_delegation_request(state, "backend", "session:backend", {
+        "question": work.question, "changed_paths": list(work.affected_paths),
+        "reason": "The mapping is separable.", "investigation_id": work.investigation_id,
+    })
+    assert receipt["investigation_id"] == work.investigation_id
+    action = NegotiationAction(
+        "new_session", (), ("repository",), 1, "Run child.", 1,
+        lead_ids=(receipt["request_id"],),
+        investigation_id=work.investigation_id, action_revision=work.revision,
+    )
+    child, = controller._followup_assignments(state, (action,))
+    assert state.investigations.get(work.investigation_id).owner_assignment_id == child.id
+    controller._complete_investigation_attempts(state, WaveResult(
+        RunPhase.FOLLOWUP, (), (), (child.id,), (), (), (), (),
+    ))
+    recovered = state.investigations.get(work.investigation_id)
+    assert recovered.owner_assignment_id == "backend"
+    assert state.assignments["backend"].owned_changed_paths == paths
+    assert recovered.question == work.question
+    assert child.id not in state.assignments
 
 
 def test_reserved_delegation_validates_and_schedules_at_last_followup_slot(

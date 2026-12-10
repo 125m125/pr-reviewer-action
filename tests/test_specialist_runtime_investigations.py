@@ -44,3 +44,34 @@ def test_repeated_operation_and_attempt_are_idempotent():
     with pytest.raises(ValueError, match="executing"):
         ledger.claim(updated.investigation_id, updated.revision, "foreign")
     assert ledger.snapshot().attempts == (attempt,)
+
+
+def test_exhausted_attempt_does_not_consume_sibling_or_reopen_by_rephrasing():
+    ledger = investigations.InvestigationLedger("head")
+    first = ledger.open("owner", question="Can the caller retry?", next_action="Read caller",
+                        affected_paths=("changed.py",), obligation_ids=("O1",))
+    sibling = ledger.open("owner", question="Is the default unchanged?", next_action="Read default",
+                          affected_paths=("changed.py",), obligation_ids=("O1",))
+    attempt = ledger.claim(first.investigation_id, first.revision, "owner")
+    updated = ledger.update("owner", first.investigation_id, first.revision, next_action="Inspect caller")
+    exhausted = ledger.finish(attempt, completed=True)
+    assert exhausted.status == "exhausted"
+    assert not ledger.eligible(exhausted)
+    assert ledger.eligible(sibling)
+    with pytest.raises(ValueError, match="new evidence"):
+        ledger.update("owner", first.investigation_id, exhausted.revision, status="open",
+                      next_action=updated.next_action)
+
+
+def test_failed_handoff_releases_the_claim_and_restores_ownership():
+    ledger = investigations.InvestigationLedger("head")
+    question = ledger.open("owner", question="Can retry replay the write?", next_action="Read caller",
+                           affected_paths=("changed.py",), evidence_ids=("E1",))
+    attempt = ledger.claim(question.investigation_id, question.revision, "child")
+    assert ledger.get(question.investigation_id).owner_assignment_id == "child"
+    assert not ledger.eligible(ledger.get(question.investigation_id))
+    recovered = ledger.finish(attempt, completed=False)
+    assert recovered.owner_assignment_id == "owner"
+    assert recovered.evidence_ids == ("E1",)
+    assert ledger.eligible(recovered)
+    assert ledger.snapshot().attempts[0].outcome == "launch_failed"

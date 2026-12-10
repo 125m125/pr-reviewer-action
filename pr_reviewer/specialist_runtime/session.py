@@ -475,6 +475,7 @@ _DELEGATION_TOOL_SCHEMA = {
         "type": "object", "additionalProperties": False,
         "properties": {
             "question": {"type": "string"}, "reason": {"type": "string"},
+            "investigation_id": {"type": "string", "description": "Optional existing I# question to hand off or subdivide."},
             "changed_paths": {"type": "array", "items": {"type": "string"}},
             "targets": {"type": "array", "items": {"type": "string"}},
             "reference_paths": {"type": "array", "items": {"type": "string"}},
@@ -2075,30 +2076,34 @@ class SpecialistSession:
         receipt = dict(self._delegation_request_handler(request))
         assignment = receipt.pop("parent_assignment", None)
         if assignment is not None:
-            if getattr(assignment, "id", getattr(assignment, "assignment_id", "")) != getattr(self.assignment, "id", getattr(self.assignment, "assignment_id", "")):
-                raise ValueError("delegation receipt changed the parent assignment identity")
-            self.assignment = assignment
-            self.obligation_assessments.replace_owned_obligations(
-                self._session_obligations(), self._assigned_obligation_ids(),
-            )
-            self._current_gaps = tuple(
-                oid for oid in self._current_gaps if oid in self._assigned_obligation_ids()
-            )
-            previous = self.latest_checkpoint
-            self.latest_checkpoint = replace(previous,
-                obligation_assessments=self.obligation_assessments.assessments(),
-                obligation_statuses=tuple(
-                    pair for pair in previous.obligation_statuses
-                    if pair[0] in self._assigned_obligation_ids()
-                ),
-            )
-            if self._last_valid_checkpoint is previous:
-                self._last_valid_checkpoint = self.latest_checkpoint
+            self._apply_delegated_assignment(assignment)
         receipt["owned_changed_paths"] = list(getattr(self.assignment, "owned_changed_paths", ()))
         if receipt.get("status") == "queued":
             self._delegation_receipts.append(receipt)
         self._add_tool_result(call_id, receipt)
         return receipt.get("status") == "queued"
+
+    def restore_delegated_assignment(self, assignment, request_id: str) -> None:
+        self._apply_delegated_assignment(assignment)
+        for receipt in self._delegation_receipts:
+            if receipt.get("request_id") == request_id:
+                receipt["status"] = "returned_to_parent"
+        self.conversation.add_user("Delegated work returned to your assignment. " + self._assignment_prompt())
+
+    def _apply_delegated_assignment(self, assignment) -> None:
+        if assignment.assignment_id != self.assignment.assignment_id:
+            raise ValueError("delegation receipt changed the parent assignment identity")
+        self.assignment = assignment
+        assigned = self._assigned_obligation_ids()
+        self.obligation_assessments.replace_owned_obligations(self._session_obligations(), assigned)
+        self._current_gaps = tuple(oid for oid in self._current_gaps if oid in assigned)
+        previous = self.latest_checkpoint
+        self.latest_checkpoint = replace(
+            previous, obligation_assessments=self.obligation_assessments.assessments(),
+            obligation_statuses=tuple(pair for pair in previous.obligation_statuses if pair[0] in assigned),
+        )
+        if self._last_valid_checkpoint is previous:
+            self._last_valid_checkpoint = self.latest_checkpoint
 
     @property
     def request_events(self) -> tuple[SpecialistRequestEvent, ...]:
