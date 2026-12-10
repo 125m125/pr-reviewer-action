@@ -52,7 +52,9 @@ For all 25 cases in the predefined test set, use `--all`. The launcher orders th
 
 The batch sets the specialist and planner output ceilings to 8,192 tokens per turn and records both settings in `summary.json`. Compact roles and context limits can still require smaller responses.
 
-Runs selected with `--case` use the baseline source policy. The `--all` launcher enables the [additional documentation paths](../../scripts/reviewbench-full-sources.json) and the GitHub repositories `cli/go-gh`, `microsoft/winget-cli`, and `contributor-assistant/github-action`. The batch summary records the selected profile and repository allowlist.
+By default, `--case` uses the baseline source policy. The `--all` launcher enables the [additional documentation paths](../../scripts/reviewbench-full-sources.json) and the GitHub repositories `cli/go-gh`, `microsoft/winget-cli`, and `contributor-assistant/github-action`. The batch summary records the selected profile and repository allowlist.
+
+Use `--source-policy full` when comparing a selected excerpt with results from an `--all` run. Use `--image` to select an image built from a specific revision. The batch records the image and source policy in `summary.json`.
 
 Add `--shutdown-after-run` for an unattended run. Once the batch saves its final results, Windows shows a 60-second shutdown countdown with a Cancel button. The sleep inhibitor stays active through the countdown and shutdown handoff. Cancelling the batch skips shutdown.
 
@@ -62,3 +64,11 @@ Add `--shutdown-after-run` for an unattended run. Once the batch saves its final
   --output competition-results/reviewbench-qwen4-full `
   --all
 ```
+
+## Compare investigation tracking with the repair-only run
+
+Use cases **4, 6, and 13** from the repair-only run at revision `31d5aac`. That run used `--all` with the full source policy, Qwen 4, a 120-minute deadline per case, and 8,192-token ceilings for the specialist and planner. Start the comparison with the same model and settings, a separate output directory, and an image tagged with the investigation revision. The earlier smoke results at `abca2d5` used lower token ceilings and provide context for the repair-only change.
+
+For AA-Factory, compare which drafts survive candidate admission and repair. For Node Postgres, check whether a concrete investigation leads to the relevant supporting source. For Nebula, check whether follow-up attempts cite new evidence or answer the selected question. Use the boundary tests to check that the evaluator receives distinct, cited evidence for each declared interaction.
+
+Compare anchored findings with the official judge and assess unanchored findings and tool attempts separately. Record missed high-severity reference findings, degraded runs, investigation management calls, repeat or unproductive attempts, elapsed time, and model tokens. Keep reference findings out of reviewer inputs. Compare those measures before expanding to all 25 cases.

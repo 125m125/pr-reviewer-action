@@ -64,13 +64,16 @@ def prompt_token():
         root.destroy()
 
 
-def batch(reviewbench, output, indices, distribution, *, review_deadline_minutes, shutdown_after_run=False):
+def batch(
+    reviewbench, output, indices, distribution, *, review_deadline_minutes,
+    shutdown_after_run=False, image=IMAGE, source_policy=None,
+):
     deadline_seconds = review_deadline_minutes * 60
     manifest_bytes = (reviewbench / "corpus/test/test.json").read_bytes()
     tasks = json.loads(manifest_bytes)
     full_run = indices is None
-    source_policy = "full" if full_run else "baseline"
-    dependencies = f"{DEPENDENCIES},{FULL_RUN_DEPENDENCIES}" if full_run else DEPENDENCIES
+    source_policy = source_policy or ("full" if full_run else "baseline")
+    dependencies = f"{DEPENDENCIES},{FULL_RUN_DEPENDENCIES}" if source_policy == "full" else DEPENDENCIES
     if full_run:
         indices = sorted(range(len(tasks)), key=lambda index: (
             tasks[index]["lines_added"] + tasks[index]["lines_removed"],
@@ -91,7 +94,7 @@ def batch(reviewbench, output, indices, distribution, *, review_deadline_minutes
     }, **{
         key: tasks[index][key] for key in ("lines_added", "lines_removed", "files_changed") if key in tasks[index]
     }} for index in indices]
-    summary = {"status": "waiting_for_token", "model": MODEL, "model_url": MODEL_URL,
+    summary = {"status": "waiting_for_token", "image": image, "model": MODEL, "model_url": MODEL_URL,
                "temperature": 0.8, "context_tokens": 131072, "reasoning_effort": "high",
                "review_deadline_seconds": deadline_seconds,
                "specialist_max_tokens": REVIEWBENCH_OUTPUT_TOKENS,
@@ -124,7 +127,7 @@ def batch(reviewbench, output, indices, distribution, *, review_deadline_minutes
             attempt_id = uuid.uuid4().hex
             worker = [*wsl, "--cd", str(attempt), "--exec", "bash", case_script]
             argv = [*worker, "run", attempt_id, launcher,
-                    IMAGE, "--set", "test", "--pr", str(index), "-e", "GH_TOKEN",
+                    image, "--set", "test", "--pr", str(index), "-e", "GH_TOKEN",
                     "-e", "RB_BATCH_ATTEMPT",
                     "-e", f"TOOL_ALLOWED_GH_API_REPOS={dependencies}",
                     "-e", f"RB_SOURCE_POLICY={source_policy}",
@@ -142,7 +145,7 @@ def batch(reviewbench, output, indices, distribution, *, review_deadline_minutes
                 except KeyboardInterrupt:
                     cancelled, exit_code = True, 130
                     try:
-                        subprocess.run([*worker, "stop", attempt_id, IMAGE], stdout=log,
+                        subprocess.run([*worker, "stop", attempt_id, image], stdout=log,
                                        stderr=subprocess.STDOUT, check=True, timeout=30)
                     except (OSError, subprocess.SubprocessError):
                         row["cleanup_failed"] = True
@@ -186,6 +189,8 @@ def main():
     selection.add_argument("--case", nargs="+", type=int, help="Run the given test indices in order")
     selection.add_argument("--all", action="store_true", help="Run the full test set, smallest patches first")
     parser.add_argument("--distribution", default="Ubuntu-24.04")
+    parser.add_argument("--image", default=IMAGE, help="Local reviewer image for every selected case")
+    parser.add_argument("--source-policy", choices=("baseline", "full"), help="Override the source policy for comparison runs")
     parser.add_argument("--review-deadline-minutes", type=int, default=DEFAULT_REVIEW_DEADLINE_MINUTES,
                         help="Absolute reviewer deadline per case, including finalization (default: %(default)s)")
     parser.add_argument("--shutdown-after-run", action="store_true",
@@ -200,7 +205,8 @@ def main():
     try:
         return batch(args.reviewbench.resolve(), output, args.case, args.distribution,
                      review_deadline_minutes=args.review_deadline_minutes,
-                     shutdown_after_run=args.shutdown_after_run)
+                     shutdown_after_run=args.shutdown_after_run,
+                     image=args.image, source_policy=args.source_policy)
     except KeyboardInterrupt:
         path = output / "summary.json"
         if path.is_file():

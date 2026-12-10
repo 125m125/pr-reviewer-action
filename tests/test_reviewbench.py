@@ -149,6 +149,7 @@ def test_batch_records_and_forwards_the_per_case_review_deadline(tmp_path, monke
     monkeypatch.setattr(reviewbench_batch.subprocess, "run", run)
     assert reviewbench_batch.batch(
         tmp_path, output, [0], "Ubuntu", review_deadline_minutes=55, shutdown_after_run=shutdown_after_run,
+        image="pr-reviewer-action-reviewbench:investigations", source_policy="full",
     ) == 1
     assert shutdown_events == (["hold", "shutdown", "release"] if shutdown_after_run else ["hold", "release"])
     assert "SPECIALIST_REVIEW_DEADLINE_SEC=3300" in calls[0]
@@ -156,13 +157,15 @@ def test_batch_records_and_forwards_the_per_case_review_deadline(tmp_path, monke
     assert "SPECIALIST_PLANNER_MAX_TOKENS=8192" in calls[0]
     repo_arg = next(arg for arg in calls[0] if arg.startswith("TOOL_ALLOWED_GH_API_REPOS="))
     assert {"dotnet/dotnet-docker", "wandb/wandb"} <= set(repo_arg.split("=", 1)[1].split(","))
-    assert "RB_SOURCE_POLICY=baseline" in calls[0]
-    assert "cli/go-gh" not in repo_arg
+    assert "RB_SOURCE_POLICY=full" in calls[0]
+    assert "pr-reviewer-action-reviewbench:investigations" in calls[0]
+    assert "cli/go-gh" in repo_arg
     assert "dummy-token" not in calls[0]
     summary = json.loads((output / "summary.json").read_bytes())
     assert summary["review_deadline_seconds"] == 3300
     assert (summary["specialist_max_tokens"], summary["planner_max_tokens"]) == (8192, 8192)
-    assert summary["source_policy"] == "baseline"
+    assert summary["source_policy"] == "full"
+    assert summary["image"] == "pr-reviewer-action-reviewbench:investigations"
     assert summary["cases"][0]["status"] == "failed"
 
 
