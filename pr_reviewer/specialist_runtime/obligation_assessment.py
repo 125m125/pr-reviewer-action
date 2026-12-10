@@ -346,7 +346,7 @@ class ObligationAssessmentLedger:
         for target, oid in handles.items():
             previous = self._assessments.get(target, ObligationAssessment(target, oid))
             obligation = by_id[oid]
-            if obligation.origin == "component":
+            if obligation.follows_owner_paths:
                 owned = set(obligation.scope)
                 previous = replace(previous,
                     assessed_paths=tuple(path for path in previous.assessed_paths if path in owned),

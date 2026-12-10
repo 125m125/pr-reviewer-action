@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum
 import hashlib
 import inspect
+from itertools import count
 import json
 import fnmatch
 from math import isfinite
@@ -84,7 +85,7 @@ def _critic_anchor_excerpt(record, location: str, max_bytes: int = 1200) -> str 
                 continue
             used += size
     return ''.join(rows[left:right]).encode('utf-8')[:max_bytes].decode('utf-8', errors='ignore')
-from pr_reviewer.specialists import classify_file_roles
+from pr_reviewer.specialists import classify_file_roles, discover_component_roots
 from .adjudication import (
     merge_accepted_findings,
     merge_evidence_options,
@@ -97,6 +98,7 @@ from .adjudication import (
     ReviewOrientationTopic,
     adjudicate_candidates,
     apply_runtime_verdict_policy,
+    build_project_policy_suggestion_notes,
     build_review_handoff,
     build_review_notes,
     build_source_access_request_notes,
@@ -157,6 +159,7 @@ from .obligation_assessment import (
 )
 from .model_gateway import ModelGateway, ModelTurnRequest
 from .policy import ReviewPolicy, RuntimeConfig
+from .remainder import planner_context as remainder_planner_context, refine_remainder
 from .request_attempts import RequestAttempt, RequestAttemptJournal
 from .scheduler import SessionScheduler, WaveResult, WaveSnapshot
 from .types import (
@@ -783,19 +786,63 @@ def _critic_rows(value: object) -> tuple[Mapping[str, object], ...]:
     return tuple(item for item in rows if isinstance(item, Mapping))
 
 
+def _rewrite_critic_row_ids(row: Mapping[str, object], ids: Mapping[str, str]) -> dict[str, object]:
+    updated = dict(row)
+    for key in ("candidate_id", "target_id"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip() in ids:
+            updated[key] = ids[value.strip()]
+    return updated
+
+
+def _critic_batch_wire_context(
+    context: Mapping[str, object],
+) -> tuple[Mapping[str, object], dict[str, str]]:
+    candidates = context.get("candidates")
+    if (
+        not isinstance(candidates, (tuple, list)) or not candidates
+        or not all(isinstance(item, CandidateFinding) for item in candidates)
+        or "critic_merge_repair" in context or "critic_deduplication" in context
+    ):
+        return context, {}
+    original_ids = {item.candidate_id for item in candidates}
+    aliases = (handle for handle in (f"C{index}" for index in count(1)) if handle not in original_ids)
+    handles = {item.candidate_id: next(aliases) for item in candidates}
+    projected = {
+        **context,
+        "candidates": tuple(replace(item, candidate_id=handles[item.candidate_id]) for item in candidates),
+    }
+    for key in ("candidate_evidence", "candidate_assessments"):
+        value = context.get(key)
+        if isinstance(value, Mapping):
+            projected[key] = {handles[item]: data for item, data in value.items() if item in handles}
+    repair = context.get("critic_repair")
+    if isinstance(repair, Mapping):
+        projected["critic_repair"] = {
+            **repair,
+            "missing_candidate_ids": tuple(handles[item] for item in repair["missing_candidate_ids"]),
+            "accepted_decisions": tuple(
+                _rewrite_critic_row_ids(row, handles) for row in repair["accepted_decisions"]
+            ),
+        }
+    return projected, {handle: candidate_id for candidate_id, handle in handles.items()}
+
+
 def _partial_critic_result(
     value: object,
     candidates: Iterable[CandidateFinding],
 ) -> tuple[tuple[Mapping[str, object], ...], tuple[str, ...]]:
     """Keep valid rows and identify candidate IDs needing a bounded repair."""
     allowed = {item.candidate_id for item in candidates}
+    submitted = _critic_rows(value)
+    occurrences = Counter(str(row.get("candidate_id") or "").strip() for row in submitted)
     seen: set[str] = set()
     rows: list[Mapping[str, object]] = []
-    for row in _critic_rows(value):
+    for row in submitted:
         candidate_id = str(row.get("candidate_id") or "").strip()
         action = str(row.get("action") or "").strip().lower()
         target_id = str(row.get("target_id") or "").strip()
-        if candidate_id not in allowed or candidate_id in seen:
+        if candidate_id not in allowed or occurrences[candidate_id] != 1:
             continue
         if action not in _VALID_CRITIC_ACTIONS:
             continue
@@ -1122,8 +1169,11 @@ class GatewayRoleAdapter:
         """Continue one bounded structured role without losing private state."""
         if max_attempts <= 0:
             raise ValueError("max_attempts must be positive")
+        context, critic_ids = (
+            _critic_batch_wire_context(request.context) if request.role == "critic" else (request.context, {})
+        )
         serialized_context = json.dumps(
-            _json_value(request.context),
+            _json_value(context),
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
@@ -1255,7 +1305,16 @@ class GatewayRoleAdapter:
                 clean_retry_pending = repetition_reason
                 continue
             try:
-                return _json_object(content)
+                parsed = _json_object(content)
+                if critic_ids:
+                    for key in ("actions", "decisions"):
+                        rows = parsed.get(key)
+                        if isinstance(rows, (tuple, list)):
+                            parsed[key] = [
+                                _rewrite_critic_row_ids(row, critic_ids) if isinstance(row, Mapping) else row
+                                for row in rows
+                            ]
+                return parsed
             except (TypeError, ValueError) as exc:
                 # Provider finish reasons are not trustworthy enough to decide
                 # whether malformed structured output deserves its one bounded
@@ -1736,6 +1795,7 @@ class _RunState:
     plan_source: str = "deterministic_fallback"
     planner_repaired: bool = False
     planner_diagnostics: list[str] = field(default_factory=list)
+    project_policy_suggestions: tuple[dict[str, str], ...] = ()
     change_overview: Mapping[str, object] = field(default_factory=dict)
     assignments: dict[str, Assignment] = field(default_factory=dict)
     ownership: dict[str, SessionOwnership] = field(default_factory=dict)
@@ -1759,6 +1819,8 @@ class _RunState:
     source_requests: list[
         SourceAccessRequest | RepositoryAccessRequest
     ] = field(default_factory=list)
+    attempted_obligation_actions: set[tuple[str, str]] = field(default_factory=set)
+    pending_obligation_actions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     investigation_leads: dict[str, InvestigationLead] = field(default_factory=dict)
     review_thread_assessments: dict[str, Mapping[str, object]] = field(default_factory=dict)
     review_thread_associations: list[Mapping[str, object]] = field(default_factory=list)
@@ -2344,6 +2406,7 @@ class ReviewController:
         change_summarizer: object | None = None,
         planner: object | None = None,
         planner_gateway: object | None = None,
+        remainder_planner: object | None = None,
         session_factory: Callable[..., object] | None = None,
         negotiator: object | None = None,
         boundary_evaluator: object | None = None,
@@ -2371,6 +2434,7 @@ class ReviewController:
                 "non-empty evidence_store is unbound; provide an EvidenceSeed"
             )
         self.change_summarizer = change_summarizer
+        self.remainder_planner = remainder_planner
         self.planner = (
             planner if planner is not None
             else GatewayRoleAdapter(planner_gateway) if planner_gateway is not None
@@ -2512,6 +2576,10 @@ class ReviewController:
             + len(state.inputs.verification_requests)
             + len(state.retention_verification_requests)
             + source_note_count
+            + len(build_project_policy_suggestion_notes(
+                state.project_policy_suggestions, state.inputs.changed_files,
+                str(state.inputs.adapter_configuration.get("review_policy_file", ".github/ai-review-policy.json")),
+            ))
         )
 
     @staticmethod
@@ -2958,8 +3026,81 @@ class ReviewController:
     def _plan(self, state: _RunState) -> AssignmentPlan:
         inputs = state.inputs
         state.plan_source = "component_owned"
+        plan = component_assignment_plan(
+            state.obligations, inputs.topology, inputs.config,
+        )
+        base = next((
+            item for item in state.obligations
+            if item.origin == "component" and item.owner_component_id == "repository-remainder"
+        ), None)
+        if (
+            self.remainder_planner is None or base is None or not base.scope
+            or any(item["id"] == "repository-remainder" for item in inputs.policy.components)
+        ):
+            return plan
+        cap = min(inputs.config.max_sessions, inputs.config.max_total_model_turns,
+                  inputs.config.max_total_tool_calls)
+        can_split = (
+            any(base.id in assignment.obligation_ids for assignment in plan.assignments)
+            and len(base.scope) <= 160
+            and not base.integrated_recipe_ids and not base.evidence_requirements
+            and set(base.seed_hints).issubset(base.scope)
+        )
+        max_groups = min(3, len(base.scope), 1 + cap - len(plan.assignments)) if can_split else 1
+        facts, facts_status = _authoritative_change_facts(inputs.topology)
+        _, path_owners = _change_components(inputs)
+        known_components = {str(item["id"]) for item in inputs.policy.components}
+        owned_patterns = tuple(pattern for component in inputs.policy.components
+                               for pattern in component.get("paths", ()))
+        # A tracked manifest supports a durable ownership suggestion; a path name alone does not.
+        roots = {
+            root for root in discover_component_roots(inputs.tracked_paths)
+            if root and any(path.startswith(root + "/") for path in base.scope)
+            and not any(
+                path.startswith(root + "/")
+                and (path_owners.get(path, "repository-remainder") != "repository-remainder"
+                     or any(fnmatch.fnmatchcase(path, pattern) for pattern in owned_patterns))
+                for path in (*inputs.tracked_paths, *inputs.changed_files)
+            )
+        }
+        proposal = {}
+        if (
+            facts_status is not None and facts_status.get("status") != "degraded"
+            and any(path in facts for path in base.scope)
+            and self.clock() < state.deadline.cutoff_for(RunPhase.PLANNING)
+        ):
+            try:
+                proposal = self._model_request(
+                    state, role="remainder_planner", request_id="remainder_planner:1",
+                    phase=RunPhase.PLANNING, component=self.remainder_planner, method="plan",
+                    context=remainder_planner_context(
+                        facts, base.scope, path_owners, inputs.policy.components,
+                        inputs.policy.boundaries, roots, max_groups=max_groups,
+                    ),
+                    max_attempts=2,
+                )
+            except Exception as exc:
+                state.journal.emit("recovery", {
+                    "component": "remainder_planner", "action": "deterministic-fallback",
+                    "reason": _bounded_error(exc),
+                })
+        refined = refine_remainder(
+            base, proposal, change_facts=facts, known_components=known_components,
+            component_roots=roots, max_groups=max_groups,
+        )
+        state.obligations = tuple(
+            replacement for item in state.obligations
+            for replacement in (refined.obligations if item.id == base.id else (item,))
+        )
+        state.project_policy_suggestions = refined.policy_suggestions
+        state.journal.emit("remainder_plan", {
+            "checks": sum(item.origin == "remainder-check" for item in refined.obligations),
+            "groups": len(set(refined.assignment_groups.values())) or 1,
+            "policy_suggestions": len(refined.policy_suggestions),
+        })
         return component_assignment_plan(
             state.obligations, inputs.topology, inputs.config,
+            remainder_groups=refined.assignment_groups,
         )
 
     def _summarize_changes(self, state: _RunState) -> Mapping[str, object]:
@@ -3591,6 +3732,7 @@ class ReviewController:
                 "origin_session_id": lead.origin_session_id,
                 "required_capability": lead.required_capability,
                 "affected_paths": lead.affected_paths,
+                **({"supporting_paths": lead.supporting_paths} if lead.supporting_paths else {}),
                 "evidence_ids": lead.evidence_ids,
             })
         for resolution in tuple(getattr(
@@ -3743,7 +3885,7 @@ class ReviewController:
                 assignment = state.assignments.get(assignment_id)
                 if (
                     assignment is not None
-                    and obligation.origin == "component"
+                    and obligation.follows_owner_paths
                     and (
                         assignment.parent_assignment_id
                         or assignment.id in split_parents
@@ -4114,6 +4256,8 @@ class ReviewController:
         )
         return NegotiationState(
             source_access_requests=tuple(state.source_requests),
+            attempted_obligation_actions=frozenset(state.attempted_obligation_actions),
+            pending_obligation_actions=tuple(state.pending_obligation_actions.items()),
             obligations=state.obligations,
             coverage=reconciliation.snapshot,
             assignments=tuple(state.assignments[key] for key in sorted(state.assignments)),
@@ -4155,6 +4299,29 @@ class ReviewController:
         self, state: _RunState, reconciliation: CoverageReconciliation,
         *, attempt: int = 1, excluded_obligation_ids: Iterable[str] = (),
     ) -> tuple[NegotiationAction, ...]:
+        excluded = frozenset(excluded_obligation_ids)
+        open_leads = sum(
+            item.status in {InvestigationLeadStatus.OPEN, InvestigationLeadStatus.SCHEDULED}
+            for item in state.investigation_leads.values()
+        )
+        initial_ids = {item.id for item in state.plan.assignments}
+        followup_started = len(set(state.assignments) - initial_ids)
+        negotiation_state = self._negotiation_state(
+            state, reconciliation, followup_started, excluded,
+        )
+        compact_context = compact_negotiation_context(negotiation_state)
+        if not (set(reconciliation.uncovered_obligation_ids) - excluded or open_leads or compact_context["targets"]):
+            if reconciliation.uncovered_obligation_ids:
+                state.journal.emit("negotiation_adjustment", {
+                    "component": "negotiator", "action": "stop",
+                    "reason": "no eligible follow-up targets remain",
+                })
+            return ()
+        state.journal.emit("negotiation_round", {
+            "round": attempt,
+            "uncovered_count": len(reconciliation.uncovered_obligation_ids),
+            "open_lead_count": open_leads,
+        })
         remaining_turns, remaining_tools = self._remaining_global_budget(state)
         if remaining_turns <= 0 or remaining_tools <= 0:
             state.journal.emit("negotiation_adjustment", {
@@ -4162,23 +4329,6 @@ class ReviewController:
                 "reason": "global review model-turn or tool-call budget exhausted",
             })
             return ()
-        if (
-            not reconciliation.uncovered_obligation_ids
-            and not any(
-                item.status in {
-                    InvestigationLeadStatus.OPEN,
-                    InvestigationLeadStatus.SCHEDULED,
-                }
-                for item in state.investigation_leads.values()
-            )
-        ):
-            return ()
-        initial_ids = {item.id for item in state.plan.assignments}
-        followup_started = len(set(state.assignments) - initial_ids)
-        negotiation_state = self._negotiation_state(
-            state, reconciliation, followup_started, excluded_obligation_ids,
-        )
-        compact_context = compact_negotiation_context(negotiation_state)
         if not compact_context["targets"]:
             state.journal.emit("negotiation_adjustment", {
                 "component": "negotiator", "action": "stop",
@@ -4852,6 +5002,7 @@ class ReviewController:
                 plan.assignments[0],
                 id=fresh_assignment_id(f"{plan.assignments[0].id}-followup"),
                 title=f"{plan.assignments[0].title} follow-up",
+                objective=action.question or plan.assignments[0].objective,
                 estimated_turns=min(action.estimated_turns, plan.assignments[0].estimated_turns),
                 model_turn_limit=min(plan.assignments[0].model_turn_limit, remaining_turns),
                 tool_call_limit=min(plan.assignments[0].tool_call_limit, remaining_tools),
@@ -5020,15 +5171,10 @@ class ReviewController:
             diagnostics = _critic_response_diagnostics(result)
             if diagnostics["ignored_fields"]:
                 state.journal.emit("critic_response_normalized", diagnostics)
-            try:
-                result = _validated_critic_result(result, candidates)
-                return self._disclosed_thread_rows(state, result["actions"], context), set()
-            except ValueError as exc:
-                if "omitted candidate decisions" not in str(exc):
-                    raise
             partial_rows, missing_ids = _partial_critic_result(result, candidates)
             partial_rows = self._disclosed_thread_rows(state, partial_rows, context)
-            missing_candidates = tuple(c for c in candidates if c.candidate_id in missing_ids)
+            if not missing_ids:
+                return partial_rows, set()
             state.journal.emit("critic_repair_requested", {
                 "request_id": request_id, "missing_candidate_ids": missing_ids,
                 "accepted_decision_count": len(partial_rows),
@@ -5048,15 +5194,20 @@ class ReviewController:
                 # still merge into a candidate whose decision was retained.
                 repaired_rows, _ = _partial_critic_result(repaired, candidates)
                 repaired_rows = tuple(row for row in repaired_rows if row["candidate_id"] in missing_ids)
-                if {row["candidate_id"] for row in repaired_rows} != set(missing_ids):
-                    raise ValueError("critic repair omitted candidate decisions")
-                validated = _validated_critic_result({"actions": (*partial_rows, *repaired_rows)}, candidates)
+                repaired_rows = self._disclosed_thread_rows(state, repaired_rows, context)
+                repaired_ids = {row["candidate_id"] for row in repaired_rows}
+                partial_rows = (*partial_rows, *repaired_rows)
+                missing_ids = tuple(item for item in missing_ids if item not in repaired_ids)
                 state.journal.emit("critic_repair_completed", {
-                    "request_id": request_id, "repaired_candidate_ids": missing_ids,
+                    "request_id": request_id, "repaired_candidate_ids": tuple(sorted(repaired_ids)),
+                    "missing_candidate_ids": missing_ids,
                 })
-                return self._disclosed_thread_rows(state, validated["actions"], context), set()
+                if not missing_ids:
+                    return partial_rows, set()
+                raise ValueError("critic repair omitted candidate decisions")
             except Exception as exc:
                 self._degrade(state, "critic", request_id + ": " + _bounded_error(exc))
+                missing_candidates = tuple(c for c in candidates if c.candidate_id in missing_ids)
                 fallback = self._conservative_critic(missing_candidates)
                 return (*partial_rows, *fallback["decisions"]), set(missing_ids)
         except Exception as exc:
@@ -5784,7 +5935,7 @@ class ReviewController:
         )))[:3]
         detail_notes = tuple(
             note for note in state.notes
-            if note.kind is not ReviewNoteKind.SOURCE_ACCESS_REQUEST
+            if note.kind not in {ReviewNoteKind.SOURCE_ACCESS_REQUEST, ReviewNoteKind.PROJECT_POLICY_SUGGESTION}
         )
         prepared_finding_severities = tuple(
             note.severity for note in detail_notes
@@ -6438,6 +6589,7 @@ class ReviewController:
                     *state.retention_verification_requests,
                 ),
                 source_access_requests=state.source_requests,
+                project_policy_suggestions=state.project_policy_suggestions,
                 remediations=state.remediations,
                 allowed_github_repositories=state.inputs.adapter_configuration.get(
                     "allowed_github_repositories", ()),
@@ -6506,7 +6658,7 @@ class ReviewController:
                         "themes": tuple(sorted({
                             note.severity or note.kind.value
                             for note in state.notes
-                            if note.kind is not ReviewNoteKind.SOURCE_ACCESS_REQUEST
+                            if note.kind not in {ReviewNoteKind.SOURCE_ACCESS_REQUEST, ReviewNoteKind.PROJECT_POLICY_SUGGESTION}
                         })),
                     },
                     "human_focus_facts": context.human_focus,
@@ -6703,6 +6855,7 @@ class ReviewController:
                         *state.retention_verification_requests,
                     ),
                     source_access_requests=state.source_requests,
+                    project_policy_suggestions=state.project_policy_suggestions,
                     remediations=state.remediations,
                     allowed_github_repositories=state.inputs.adapter_configuration.get(
                         "allowed_github_repositories", ()),
@@ -7637,14 +7790,9 @@ class ReviewController:
                 inputs.topology, inputs.classification, inputs.policy,
             )
             terminal_capture["obligations"] = tuple(
-                (
-                    str(item.id),
-                    "unresolved" if item.mandatory else "not_applicable",
-                    bool(item.mandatory),
-                )
+                (item.id, "unresolved" if item.mandatory else "not_applicable", item.mandatory)
                 for item in state.obligations
             )
-            state.coverage = CoverageLedger(state.obligations)
             state.change_overview = self._summarize_changes(state)
             state.plan = self._plan(state)
             from .test_triage import assign_test_failure_triage
@@ -7653,11 +7801,6 @@ class ReviewController:
             )
             if test_obligations:
                 state.obligations = (*state.obligations, *test_obligations)
-                state.coverage = CoverageLedger(state.obligations)
-                terminal_capture["obligations"] = tuple(
-                    (item.id, "unresolved" if item.mandatory else "not_applicable", item.mandatory)
-                    for item in state.obligations
-                )
                 journal.emit("test_failure_triage_assigned", {
                     "groups": len(test_obligations),
                     "failed_or_errored_cases": sum(
@@ -7665,6 +7808,11 @@ class ReviewController:
                     ),
                     "unassigned_obligation_ids": state.plan.unassigned_obligation_ids,
                 })
+            state.coverage = CoverageLedger(state.obligations)
+            terminal_capture["obligations"] = tuple(
+                (item.id, "unresolved" if item.mandatory else "not_applicable", item.mandatory)
+                for item in state.obligations
+            )
             state.assignments = {
                 item.id: item for item in state.plan.assignments
             }
@@ -7718,16 +7866,6 @@ class ReviewController:
                         InvestigationLeadStatus.SCHEDULED,
                     }
                 }
-                if not reconciliation.uncovered_obligation_ids and not open_lead_ids:
-                    break
-                if (
-                    not (
-                        set(reconciliation.uncovered_obligation_ids)
-                        - unproductive_obligation_ids
-                    )
-                    and not open_lead_ids
-                ):
-                    break
                 before_uncovered = set(reconciliation.uncovered_obligation_ids)
                 before_covered = {
                     obligation_id
@@ -7739,11 +7877,6 @@ class ReviewController:
                     key: value.status
                     for key, value in state.investigation_leads.items()
                 }
-                journal.emit("negotiation_round", {
-                    "round": round_index + 1,
-                    "uncovered_count": len(before_uncovered),
-                    "open_lead_count": len(open_lead_ids),
-                })
                 actions = self._negotiate(
                     state,
                     reconciliation,
@@ -7752,18 +7885,26 @@ class ReviewController:
                 )
                 if not actions:
                     break
+                followups = self._followup_assignments(state, actions)
                 question_targets = {
-                    (action.session_id, obligation_id): action.question
-                    for action in actions if action.question
+                    (action.session_id or self._session_identity(state, followups[0]), obligation_id): action.question
+                    for action in actions if followups and action.question
                     for obligation_id in action.obligation_ids
                 }
+                for action in actions if followups else ():
+                    for obligation_id in action.obligation_ids if action.question else ():
+                        question = action.question.casefold()
+                        state.attempted_obligation_actions.add((obligation_id, question))
+                        if action.pending_actions is not None:
+                            state.pending_obligation_actions[obligation_id] = tuple(
+                                item for item in action.pending_actions if item.casefold() != question
+                            )
                 previous_versions = {
                     (session_id, assessment.obligation_id): assessment.assessment_version
                     for (_, session_id), result in state.session_results.items()
                     for assessment in getattr(result.checkpoint, "obligation_assessments", ())
                     if (session_id, assessment.obligation_id) in question_targets
                 }
-                followups = self._followup_assignments(state, actions)
                 followup, followup_snapshot = self._run_wave(
                     state, followups, RunPhase.FOLLOWUP,
                 )
@@ -7872,6 +8013,8 @@ class ReviewController:
                         for action in actions
                         for obligation_id in action.obligation_ids
                         if obligation_id in before_uncovered
+                        and obligation_id in next_reconciliation.uncovered_obligation_ids
+                        and obligation_id not in state.pending_obligation_actions
                     }
                     unproductive_obligation_ids.update(retired)
                     retired_leads = {

@@ -881,14 +881,15 @@ def test_prior_general_finding_not_answered_by_absence_or_new_anchor(tmp_path, c
     assert bool(current) == any(c[0] == "add" for c in client.calls)
 
 
-def test_unanchored_requests_use_explicitly_non_resolvable_general_comment(tmp_path):
+@pytest.mark.parametrize("kind", [ReviewNoteKind.SOURCE_ACCESS_REQUEST, ReviewNoteKind.PROJECT_POLICY_SUGGESTION])
+def test_unanchored_notes_use_explicitly_non_resolvable_general_comment(tmp_path, kind):
     client = _FakeClient()
     request = _note(
         "fp-general",
-        kind=ReviewNoteKind.SOURCE_ACCESS_REQUEST,
+        kind=kind,
         file=None,
         line=None,
-        markdown="Please grant access",
+        markdown="Optional maintainer action",
     )
     result, state = _publish(tmp_path, client, notes=(request,))
 
@@ -897,6 +898,7 @@ def test_unanchored_requests_use_explicitly_non_resolvable_general_comment(tmp_p
     ]
     assert any(item["operation"] == "upsert_general_comment" for item in result["journal"])
     assert "cannot be resolved" in next(call[-1] for call in client.calls if call[0] == "general").lower()
+    assert "Optional maintainer action" not in next(call[-1] for call in client.calls if call[0] == "submit")
     assert state["notes"][0]["non_resolvable"] is True
     assert state["notes"][0]["anchor_type"] == "GENERAL"
 

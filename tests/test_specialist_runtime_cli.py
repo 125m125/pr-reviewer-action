@@ -1200,12 +1200,13 @@ def test_build_controller_uses_openai_gateway_role_models_and_bounded_session(mo
 
     gateway = controller.change_summarizer.gateway
     assert gateway.role_models == {
-        "change_summarizer": "planner", "planner": "planner",
+        "change_summarizer": "planner", "planner": "planner", "remainder_planner": "planner",
         "specialist": "worker", "negotiator": "critic",
         "boundary_evaluator": "critic", "critic": "critic", "thread_matcher": "critic",
         "remediator": "critic", "finalizer": "finalizer",
     }
     assert controller.change_summarizer.gateway is gateway
+    assert controller.remainder_planner.gateway is gateway
     assert controller.remediator.gateway is gateway
     assert controller.thread_matcher.gateway is gateway
     assert controller.thread_matcher.max_tokens == 768
@@ -2228,7 +2229,7 @@ def test_dependency_tool_advertises_installed_backends_unless_disabled(
     controller = cli.build_controller(cli.CliConfig.from_env(workspace=workspace))
     assignment = Assignment(
         id="dependencies", title="Dependencies", objective="Review the dependency changes",
-        obligation_ids=(), recipe_ids=(), lenses=(), seed_paths=(), boundary_paths=(),
+        obligation_ids=(), recipe_ids=(), lenses=(), seed_paths=("ui/package.json",), boundary_paths=(),
         expected_evidence=(), estimated_turns=1, priority="normal",
     )
     session = controller._cli_session_factory(
@@ -2240,6 +2241,71 @@ def test_dependency_tool_advertises_installed_backends_unless_disabled(
     assert (tool is not None) == advertised
     if tool:
         assert tool["parameters"]["properties"]["ecosystem"]["enum"] == ["npm"]
+        grep = {"ecosystem": "npm", "package": "example", "version": "1.0.0", "operation": "grep"}
+        for overrides, hint in (
+            ({"package": "github.com/cli/go-gh/v2"}, "'package'"),
+            ({"version": "v1.0.0"}, "'version'"),
+            ({"operation": "metadata"}, "'fields'"),
+            ({"path": "index.js", "query": "example"}, "'pattern'"),
+            ({"pattern": "**/*.js"}, "'query'"),
+        ):
+            result = session.execute_tool("inspect_dependency", {**grep, **overrides})
+            assert result["status"] == "error"
+            assert hint in result["error"]
+    users = [event["content"] for event in session.conversation.events if event["kind"] == "user"]
+    assert len(users) == 1
+    assignment_payload = json.loads(users[0].split("\n", 1)[1])
+    assert ("dependency_evidence_hint" in assignment_payload) == advertised
+
+
+@pytest.mark.parametrize("assigned_path, changed_paths, tracked_manifests, expect_hint", [
+    ("ui/package.json", ("ui/package.json",), (), True),
+    ("ui/src/runtime.ts", ("ui/pnpm-lock.yaml", "ui/src/runtime.ts"), ("ui/package.json",), True),
+    ("ui/src/runtime.ts", ("ui/src/runtime.ts",), ("ui/package.json",), False),
+    ("ui/src/runtime.ts", ("other/pnpm-lock.yaml", "ui/src/runtime.ts"), ("ui/package.json",), False),
+    ("ui/src/runtime.ts", ("pnpm-lock.yaml", "ui/src/runtime.ts"), ("ui/package.json",), False),
+    ("java/src/runtime.js", ("pnpm-lock.yaml", "java/src/runtime.js"), ("java/pom.xml",), False),
+    ("pom.xml", ("pom.xml", "ui/pnpm-lock.yaml"), ("ui/package.json",), False),
+    ("ui/docs/README.md", ("ui/pnpm-lock.yaml", "ui/docs/README.md"), ("ui/package.json",), False),
+])
+def test_dependency_hint_is_scoped_to_the_assignment_and_keeps_ci_context(
+    monkeypatch, tmp_path, assigned_path, changed_paths, tracked_manifests, expect_hint,
+):
+    from pr_reviewer.specialist_runtime.assignments import Assignment
+    from pr_reviewer.specialist_runtime.coverage import CoverageLedger
+    from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+
+    monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
+    monkeypatch.setenv("AI_MODEL", "local-model")
+    monkeypatch.setenv("IS_FORK_PR", "false")
+    monkeypatch.setenv("SPECIALIST_DEPENDENCY_LOOKUP", "true")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(tmp_path / "npm"))
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    controller = cli.build_controller(cli.CliConfig.from_env(workspace=workspace))
+    factory = controller._cli_session_factory
+    factory.pr_changed_files = changed_paths
+    factory.tracked_manifests = tracked_manifests
+    factory.ci_check_context = "Same-head CI context"
+    assignment = Assignment(
+        id="one-component", title="Review one component", objective="Assess the changed behavior",
+        obligation_ids=(), recipe_ids=(), lenses=(), seed_paths=(assigned_path,), boundary_paths=(),
+        expected_evidence=(), estimated_turns=1, priority="normal",
+    )
+    session = factory(
+        assignment, SessionLease(RunPhase.INITIAL, 10**20), None,
+        EvidenceStore(), CoverageLedger(()), (), "session:test:g0",
+    )
+
+    users = [event["content"] for event in session.conversation.events if event["kind"] == "user"]
+    assert users[1:] == ["Same-head CI context"]
+    payload = json.loads(users[0].split("\n", 1)[1])
+    hint = payload.get("dependency_evidence_hint", "")
+    assert bool(hint) == expect_hint
+    if expect_hint:
+        assert "may use inspect_dependency" in hint
+        assert "exact resolved version" in hint
+        assert "npm" not in hint
 
 
 def test_specialist_prompt_requires_exact_honest_changed_locations(
@@ -2871,6 +2937,56 @@ def test_deleting_v3_policy_cannot_switch_automatic_run_to_legacy_authority(
     assert workspace.inputs.policy.publishing["allowed_modes"] == ("comment",)
     assert workspace.inputs.pr_metadata["policy_authorization"]["changed"] is True
     assert "non-widening" in " ".join(workspace.inputs.configuration_warnings)
+
+
+@pytest.mark.parametrize("support,accepted", [
+    ("docs/DeveloperGuide.md", True),
+    ("docs/Untracked.md", False),
+    ("docs/.env", False),
+    ("docs/Missing.md", False),
+])
+def test_cli_accepts_only_readable_tracked_lead_support(monkeypatch, tmp_path, support, accepted):
+    from pr_reviewer.specialist_runtime.assignments import Assignment
+    from pr_reviewer.specialist_runtime.coverage import CoverageLedger
+    from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+
+    monkeypatch.setenv("AI_BASE_URL", "http://model.invalid/v1")
+    monkeypatch.setenv("AI_MODEL", "model")
+    monkeypatch.setenv("IS_FORK_PR", "false")
+    (tmp_path / "docs").mkdir()
+    for path in ("review.py", "docs/DeveloperGuide.md", "docs/Untracked.md", "docs/.env"):
+        (tmp_path / path).write_text("fallback contract", encoding="utf-8")
+    factory = cli.build_controller(cli.CliConfig.from_env(workspace=tmp_path))._cli_session_factory
+    factory.pr_changed_files = ("review.py",)
+    factory.tracked_paths = frozenset({"review.py", "docs/DeveloperGuide.md", "docs/.env", "docs/Missing.md"})
+    session = factory(
+        Assignment(
+            id="lead", title="Lead", objective="Review the fallback", obligation_ids=(),
+            recipe_ids=(), lenses=(), seed_paths=("review.py",), boundary_paths=(),
+            expected_evidence=(), estimated_turns=1, priority="normal",
+        ),
+        SessionLease(RunPhase.INITIAL, 10**20), None,
+        EvidenceStore(), CoverageLedger(()), (), "session:test:g0",
+    )
+    session._execute_calls(({
+        "id": "read-anchor", "name": "read_file",
+        "arguments": json.dumps({"path": "review.py"}),
+    },))
+    evidence_id = json.loads(session.conversation.events[-1]["content"])["evidence_id"]
+    session._execute_calls(({
+        "id": "report", "name": "report_investigation_lead",
+        "arguments": json.dumps({
+            "summary": "The fallback may contradict its documented contract.",
+            "affected_paths": ["review.py"],
+            "supporting_paths": [support],
+            "evidence_ids": [evidence_id],
+            "next_action": "Read the documented fallback.",
+            "required_capability": "repository",
+        }),
+    },))
+
+    assert json.loads(session.conversation.events[-1]["content"])["accepted"] is accepted
+    assert session.changed_files == ("review.py",)
 
 
 @pytest.mark.parametrize("fork_state", ["true", "false"])

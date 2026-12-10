@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes
+import getpass
 import hashlib
 import json
 import os
@@ -12,9 +13,11 @@ import subprocess
 import sys
 import time
 import uuid
+import warnings
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -23,22 +26,36 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "ghcr.io/125m125/moviehrdb-ai-review@sha256:03c863c7fc7a81416da98dbfb9778ad632476a483baaf9371ff8485ce2d29ef0"
-WORKFLOW = ".github/workflows/ai-review.yml"
 OPERATOR_POLICY_PATH = ".pr-reviewer-competition-policy.json"
 PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9][0-9]*)/?")
 ACTION_INPUT = re.compile(r"\$\{\{ inputs\.(\w+) \}\}")
 WORKFLOW_VAR = re.compile(r"\$\{\{\s*vars\.(\w+)\s*\}\}")
 LOCAL_INPUTS = {"github_token", "platform", "repo", "pr_number", "forgejo_token", "forgejo_api_url"}
 
+FETCH_SCRIPT = """set -euo pipefail
+export GIT_TERMINAL_PROMPT=0
+git init --quiet --bare
+git config --global --add safe.directory /target
+url="https://github.com/$REPO.git"
+git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --quiet --no-tags "$url" "refs/pull/$PR_NUMBER/head:refs/competition/head"
+if [ "$(git rev-parse refs/competition/head)" != "$PR_HEAD_SHA" ]; then
+    echo "PR head changed between reading metadata and fetching refs/pull/$PR_NUMBER/head" >&2
+    exit 1
+fi
+if ! git cat-file -e "$PR_BASE_SHA^{commit}" 2>/dev/null; then
+    git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --quiet --no-tags "$url" "$PR_BASE_SHA:refs/competition/base"
+fi
+if [ "$READ_PR_WORKFLOW" = 1 ]; then
+    git show "$PR_HEAD_SHA:.github/workflows/ai-review.yml"
+fi
+"""
+
+
 # Keep the writable workspace mounted so a timeout preserves partial artifacts.
-# Read the existing Git objects without modifying or contacting the target repository.
 CONTAINER_SCRIPT = """set -euo pipefail
 git config --global --add safe.directory /results/workspace
 git init --quiet --separate-git-dir /tmp/competition-git .
 printf '%s\n' /target-objects > /tmp/competition-git/objects/info/alternates
-if [ -f /results/shallow ]; then
-    cp /results/shallow /tmp/competition-git/shallow
-fi
 git -c advice.detachedHead=false checkout --quiet --detach "$PR_HEAD_SHA"
 if [ -f /results/operator-policy.json ]; then
     if [ -e "$REVIEW_POLICY_FILE" ] || [ -L "$REVIEW_POLICY_FILE" ]; then
@@ -156,6 +173,35 @@ def docker_command(*args, **kwargs):
     return subprocess.run(["docker", *args], **kwargs)
 
 
+def fetch_pull_request(repository, target, *, read_workflow):
+    name = f"pr-competition-fetch-{uuid.uuid4().hex}"
+    env = {
+        "GH_TOKEN": target["token"],
+        "REPO": target["repo"],
+        "PR_NUMBER": target["number"],
+        "PR_HEAD_SHA": target["head"],
+        "PR_BASE_SHA": target["pr"]["base"]["sha"],
+        "READ_PR_WORKFLOW": "1" if read_workflow else "0",
+    }
+    args = [
+        "run", "--rm", "--name", name, "--init", "--cap-drop=ALL",
+        "--security-opt=no-new-privileges", "--pids-limit=256",
+        "--mount", f"type=bind,source={repository},target=/target",
+        "--workdir", "/target", "--entrypoint", "bash",
+    ]
+    for key in env:
+        args.extend(("--env", key))
+    try:
+        return docker_command(
+            *args, target["image"], "-c", FETCH_SCRIPT,
+            env={**os.environ, **env}, capture_output=True, encoding="utf-8",
+            check=True, timeout=600,
+        ).stdout
+    except (KeyboardInterrupt, subprocess.TimeoutExpired):
+        docker_command("rm", "--force", name, capture_output=True, timeout=30)
+        raise
+
+
 def run_attempt(*, attempt_dir, settings, target, timeout):
     name = f"pr-competition-{uuid.uuid4().hex}"
     args = [
@@ -271,8 +317,6 @@ def run_models(models, base_dir, output, target):
                     (attempt_dir / "workspace").mkdir(parents=True)
                     if "pr" in target:
                         write_json(attempt_dir / "pr-object.json", target["pr"])
-                        if target["shallow"].is_file():
-                            (attempt_dir / "shallow").write_bytes(target["shallow"].read_bytes())
                     print(f"  Attempt {number}", flush=True)
                     record = {"id": uuid.uuid4().hex, "model": model["name"], "attempt": number}
                     start = time.monotonic()
@@ -428,33 +472,32 @@ def competition(config_path):
         operator_policy = (base / config["policy_file"]).read_bytes()
         if not isinstance(json.loads(operator_policy.decode("utf-8")), dict):
             raise ValueError("policy_file must contain a JSON object")
-    checkout = (base / config["checkout"]).resolve(strict=True)
     match = PR_URL.fullmatch(config["pull_request"])
     if not match:
         raise ValueError("pull_request must be a github.com pull request URL")
     repo, number = match.groups()
     token = os.environ.get("GH_TOKEN")
+    if not token and sys.stdin.isatty():
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                token = getpass.getpass("Read-only GitHub token: ").strip()
+            except (EOFError, getpass.GetPassWarning):
+                raise ValueError("Set GH_TOKEN to a read-only GitHub token") from None
     if not token:
         raise ValueError("Set GH_TOKEN to a read-only GitHub token")
 
     pr = json.loads(subprocess.check_output(
         ["gh", "api", f"repos/{repo}/pulls/{number}"], encoding="utf-8", timeout=60,
+        env={**os.environ, "GH_TOKEN": token},
     ))
     head = pr["head"]["sha"]
-    if git_output(checkout, "rev-parse", "HEAD") != head:
-        raise ValueError(f"The local checkout must be at PR head {head}")
-    if "workflow_file" in config:
-        source = (base / config["workflow_file"]).read_text(encoding="utf-8")
-    else:
-        source = git_output(checkout, "show", f"{head}:{WORKFLOW}")
-    models = validate_models(config, workflow_inputs(source))
     image = config.get("image", IMAGE)
     target = {
         "repo": repo, "number": number, "head": head, "pr": pr, "token": token, "image": image,
-        "objects": Path(git_output(checkout, "rev-parse", "--path-format=absolute", "--git-path", "objects")),
-        "shallow": Path(git_output(checkout, "rev-parse", "--path-format=absolute", "--git-path", "shallow")),
         "operator_policy": operator_policy,
     }
+
     runtime = docker_command("info", "--format", "{{.OSType}}", check=True, capture_output=True, text=True, timeout=30)
     if runtime.stdout.strip() != "linux":
         raise ValueError("The competition runner requires a Linux Docker engine")
@@ -464,23 +507,31 @@ def competition(config_path):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = output / f"{stamp}-{uuid.uuid4().hex[:8]}"
     output.mkdir(parents=True)
-    write_json(output / "run.json", {
-        "pr": config["pull_request"], "head": head, "base": pr["base"]["sha"], "image": image,
-        "policy_selection": "operator_file" if operator_policy is not None else "head",
-        **({
-            "policy_file": config["policy_file"],
-            "policy_sha256": hashlib.sha256(operator_policy).hexdigest(),
-        } if operator_policy is not None else {}),
-        "reviewer_head": git_output(ROOT, "rev-parse", "HEAD"),
-        "models": [
-            {"name": model["name"], "attempts": model.get("attempts", 1),
-             "review_settings": {key: value for key, value in env.items()
-                                 if not key.endswith(("_KEY", "_TOKEN", "_SECRET"))}}
-            for model, env in models
-        ],
-    })
     print(f"Local results: {output}", flush=True)
-    status = run_models(models, base, output, target)
+    with TemporaryDirectory(prefix="pr-objects-", dir=output) as temp:
+        repository = Path(temp)
+        print(f"Fetching PR #{number} in Docker", flush=True)
+        source = fetch_pull_request(repository, target, read_workflow="workflow_file" not in config)
+        if "workflow_file" in config:
+            source = (base / config["workflow_file"]).read_text(encoding="utf-8")
+        models = validate_models(config, workflow_inputs(source))
+        target["objects"] = repository / "objects"
+        write_json(output / "run.json", {
+            "pr": config["pull_request"], "head": head, "base": pr["base"]["sha"], "image": image,
+            "policy_selection": "operator_file" if operator_policy is not None else "head",
+            **({
+                "policy_file": config["policy_file"],
+                "policy_sha256": hashlib.sha256(operator_policy).hexdigest(),
+            } if operator_policy is not None else {}),
+            "reviewer_head": git_output(ROOT, "rev-parse", "HEAD"),
+            "models": [
+                {"name": model["name"], "attempts": model.get("attempts", 1),
+                 "review_settings": {key: value for key, value in env.items()
+                                     if not key.endswith(("_KEY", "_TOKEN", "_SECRET"))}}
+                for model, env in models
+            ],
+        })
+        status = run_models(models, base, output, target)
     finish(config)
     return status
 

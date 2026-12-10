@@ -1,0 +1,27 @@
+[
+  {
+    "host": "docs.github.com",
+    "path_prefixes": [
+      "/en/rest/commits/commits",
+      "/en/rest/pulls/pulls",
+      "/en/rest/using-the-rest-api/using-pagination-in-the-rest-api"
+    ]
+  },
+  {
+    "host": "livewire.laravel.com",
+    "path_prefixes": [
+      "/docs/3.x/navigate",
+      "/docs/4.x/directive-persist",
+      "/docs/4.x/navigate",
+      "/docs/4.x/upgrading"
+    ]
+  },
+  {
+    "host": "learn.microsoft.com",
+    "path_prefixes": ["/en-us/windows/package-manager/package/manifest"]
+  },
+  {
+    "host": "pkg.go.dev",
+    "path_prefixes": ["/github.com/cli/go-gh/v2@v2.13.0/pkg/api"]
+  }
+]

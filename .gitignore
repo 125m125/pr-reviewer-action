@@ -26,6 +26,10 @@ Thumbs.db
 # Mock server artifacts
 test_uploads/
 
+# Local review evaluation reports
+/docs/evaluations/runs/
+/docs/evaluations/archive/
+
 # Local subagent-driven development progress
 .superpowers/
 

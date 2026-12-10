@@ -84,7 +84,10 @@ def test_denied_source_is_not_a_route_but_unrelated_local_work_remains(local_rou
     target = compact_negotiation_context(state)["targets"][0]
     assert ("resume" in target["allowed_actions"]) is local_route
     assert not any(action.startswith("Establish Playwright") for action in target["next_actions"])
-    assert fallback_next_action(state).kind == ("resume" if local_route else "record_unknown")
+    chosen = fallback_next_action(state)
+    assert chosen.kind == ("resume" if local_route else "record_unknown")
+    if local_route:
+        assert chosen.question == "Inspect local node_modules/playwright/package.json for the timeout contract."
     if not local_route:
         with pytest.raises(NegotiationError, match="executable"):
             validate_negotiation(resume_raw(), state)
@@ -415,6 +418,32 @@ def test_lead_scope_distinguishes_unchanged_supporting_sources(changed_files, ex
     assert action.kind == expected_kind
     if expected_kind == "resume":
         assert action.session_id == "S1"
+
+
+@pytest.mark.parametrize("tools,expected_kind", [
+    (("read_pr_diff",), "record_unknown"),
+    (("read_file", "read_pr_diff"), "resume"),
+])
+def test_lead_with_new_supporting_paths_requires_read_file_but_not_diff_scope_for_them(
+    tools, expected_kind,
+):
+    lead = InvestigationLead(
+        lead_id="lead:docs", summary="Compare the fallback with its documented contract.",
+        affected_paths=("src/a.py",), evidence_ids=("evidence:1",),
+        next_action="Read the documented fallback.", required_capability="repository",
+        origin_session_id="S1", supporting_paths=("docs/DeveloperGuide.md",),
+    )
+    state = state_for(
+        covered=("OB1", "OB2"), max_sessions=2,
+        resources=(SessionResources(
+            "S1", remaining_model_turns=4, remaining_tool_calls=3,
+            lease_remaining_sec=100.0, advertised_tools=tools,
+            allowed_diff_paths=("src/a.py",),
+        ),),
+        investigation_leads=(lead,),
+    )
+
+    assert fallback_next_action(state).kind == expected_kind
 
 
 def test_historical_owner_with_anchor_evidence_is_preferred_when_feasible():
@@ -865,6 +894,46 @@ def test_partial_component_paths_remain_followup_targets():
     target = next(item for item in context["targets"] if item["subject"] == "tests/test_a.py")
     assert "resume" in target["allowed_actions"]
     assert "src/b.py" in " ".join(target["next_actions"])
+
+
+def test_blocked_question_allows_only_unattempted_checks_in_changed_scope():
+    state = state_for(covered=("OB2",), checkpoints=(SessionCheckpoint(
+        "S1", SessionState.CHECKPOINT,
+        obligation_assessments=(ObligationAssessment(
+            "O1", "OB1", ObligationDisposition.BLOCKED,
+            "Playwright's upstream timeout contract is unavailable.",
+            next_actions=("Fetch playwright.dev and check its timeout contract.", "Inspect local retry tests."),
+            omitted_paths=("tests/test_a.py", "unrelated.py"),
+        ),),
+    ),))
+    state = replace(state, coverage=replace(state.coverage, obligation_statuses=(
+        ("OB1", ObligationStatus.BLOCKED), ("OB2", ObligationStatus.COVERED),
+    )), changed_files=("tests/test_a.py", "unrelated.py"), source_access_requests=(SourceAccessRequest(
+        host="playwright.dev", candidate_url="https://playwright.dev/docs/test-fixtures",
+        obligation_id="OB1", purpose="Establish timeout semantics",
+        authority_reason="Source is not allowlisted",
+    ),))
+
+    target, = compact_negotiation_context(state)["targets"]
+    assert target["next_actions"] == ("Inspect local retry tests.", "Inspect unassessed changed path: tests/test_a.py")
+    action, = validate_compact_negotiation({
+        "kind": "resume", "target": target["handle"], "reason": "Check the timeout paths.",
+        "question": "Fetch playwright.dev and check its timeout contract.",
+    }, state).actions
+    assert action.question == "Inspect local retry tests."
+
+    attempted = replace(state, attempted_obligation_actions=frozenset({("OB1", "inspect local retry tests.")}))
+    assert fallback_next_action(attempted).question == "Inspect unassessed changed path: tests/test_a.py"
+
+    fresh_owner = replace(attempted, session_resources=())
+    action = fallback_next_action(fresh_owner)
+    assert action.kind == "new_session"
+    assert action.question == "Inspect unassessed changed path: tests/test_a.py"
+
+    suppressed = replace(state, coverage=replace(state.coverage, obligation_statuses=(
+        ("OB1", ObligationStatus.SUPPRESSED_BY_POLICY), ("OB2", ObligationStatus.COVERED),
+    )))
+    assert compact_negotiation_context(suppressed)["targets"] == ()
 
 
 def test_reconcile_wave_accepts_covered_assessment_with_eligible_evidence():

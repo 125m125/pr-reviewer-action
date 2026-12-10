@@ -34,10 +34,11 @@ PACKAGE_SCHEMA = {
             "package": {"type": "string", "description": "Registry package name, e.g. @angular/core."},
             "version": {"type": "string", "description": "Exact version, not a range or tag."},
             "operation": {"type": "string", "enum": ["metadata", "find", "grep", "read"]},
-            "fields": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
-            "pattern": {"type": "string", "description": "Basename or package-relative glob."},
-            "query": {"type": "string", "description": "Literal, case-sensitive text to find."},
-            "path": {"type": "string", "description": "Exact package-relative file (including package.json)."},
+            "fields": {"type": "array", "items": {"type": "string"}, "maxItems": 12,
+                       "description": "Required for metadata, e.g. [\"repository\", \"types\"]."},
+            "pattern": {"type": "string", "description": "Required for find and grep. File basename or glob, e.g. **/*.d.ts."},
+            "query": {"type": "string", "description": "Required for grep. Literal, case-sensitive text to find."},
+            "path": {"type": "string", "description": "Required for read. Exact package-relative file, e.g. package.json."},
             "start_line": {"type": "integer", "minimum": 1},
             "limit": {"type": "integer", "minimum": 1, "maximum": 50},
         },
@@ -52,6 +53,10 @@ _ARCHIVE_MAX = 8 * 1024 * 1024
 _EXPANDED_MAX = 24 * 1024 * 1024
 _METADATA_MAX = 512 * 1024
 _FILE_MAX = 512 * 1024
+
+
+class PackageInspectionError(ValueError):
+    """A controlled diagnostic that is safe to show to the specialist."""
 
 
 def _remaining(timeout, deadline):
@@ -72,12 +77,21 @@ def _safe_path(value):
 class NpmPackageAdapter:
     """Use the operator's npm config and cache, never the reviewed repository's."""
 
+    manifest_names = frozenset({"package.json"})
+    lockfile_names = frozenset({
+        "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock",
+    })
+    source_suffixes = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"})
+
     def __init__(self, executable="npm"):
         self.executable = executable
 
     @staticmethod
-    def valid_coordinate(package, version):
-        return bool(_NAME.fullmatch(package) and _VERSION.fullmatch(version))
+    def validate_coordinate(package, version):
+        if not isinstance(package, str) or len(package) > 214 or not _NAME.fullmatch(package):
+            raise PackageInspectionError("'package' must be an npm registry name like lodash or @angular/core")
+        if not isinstance(version, str) or len(version) > 100 or not _VERSION.fullmatch(version):
+            raise PackageInspectionError("'version' must be an exact npm version like 1.2.3 without a v prefix")
 
     @staticmethod
     def provenance(manifest):
@@ -91,14 +105,14 @@ class NpmPackageAdapter:
     def verify_archive(contents, provenance):
         algorithm, _, digest = provenance.get("integrity", "").partition("-")
         if not algorithm or len(contents) > _ARCHIVE_MAX or base64.b64encode(hashlib.new(algorithm, contents).digest()).decode() != digest:
-            raise ValueError("package archive failed integrity or size verification")
+            raise PackageInspectionError("package archive failed integrity or size verification")
 
     @staticmethod
     def files(contents):
         with gzip.GzipFile(fileobj=io.BytesIO(contents)) as stream:
             expanded = stream.read(_EXPANDED_MAX + 1)
         if len(expanded) > _EXPANDED_MAX:
-            raise ValueError("expanded package exceeds the inspection size limit")
+            raise PackageInspectionError("expanded package exceeds the inspection size limit")
         with tarfile.open(fileobj=io.BytesIO(expanded), mode="r:") as archive:
             for member in archive:
                 if member.isfile() and member.name.startswith("package/"):
@@ -114,10 +128,15 @@ class NpmPackageAdapter:
                 stdout=output, stderr=subprocess.DEVNULL, timeout=timeout, check=False,
                 env={**os.environ, "npm_config_ignore_scripts": "true"},
             )
-            if result.returncode or output.tell() > _METADATA_MAX:
-                raise ValueError("npm did not return a bounded result for this exact version")
+            if result.returncode:
+                raise PackageInspectionError(f"npm {args[0]} failed for this exact version; check the package and version")
+            if output.tell() > _METADATA_MAX:
+                raise PackageInspectionError(f"npm {args[0]} output exceeds the inspection size limit")
             output.seek(0)
-            return json.load(output)
+            try:
+                return json.load(output)
+            except (UnicodeError, json.JSONDecodeError):
+                raise PackageInspectionError(f"npm {args[0]} did not return valid JSON") from None
 
     def metadata(self, package, version, timeout):
         with tempfile.TemporaryDirectory(prefix="review-npm-") as directory:
@@ -131,10 +150,10 @@ class NpmPackageAdapter:
             )
             name = rows[0].get("filename") if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else None
             if not _safe_path(name) or "/" in name or not name.endswith(".tgz"):
-                raise ValueError("npm did not return a package archive")
+                raise PackageInspectionError("npm did not return a package archive")
             path = Path(directory, name)
             if path.is_symlink() or not path.is_file() or path.stat().st_size > _ARCHIVE_MAX:
-                raise ValueError("package archive is unavailable or exceeds the size limit")
+                raise PackageInspectionError("package archive is unavailable or exceeds the size limit")
             return path.read_bytes()
 
 
@@ -149,6 +168,27 @@ class PackageEvidence:
         properties = dict(PACKAGE_SCHEMA["parameters"]["properties"])
         properties["ecosystem"] = {"type": "string", "enum": sorted(self.adapters)}
         return {**PACKAGE_SCHEMA, "parameters": {**PACKAGE_SCHEMA["parameters"], "properties": properties}}
+
+    def applies_to_assignment(self, assigned_paths, changed_paths, tracked_manifests) -> bool:
+        """Match package changes in scope, including a lockfile omitted from its source assignment."""
+        assigned = tuple(PurePosixPath(path) for path in assigned_paths)
+        changed = tuple(PurePosixPath(path) for path in changed_paths)
+        for adapter in self.adapters.values():
+            dependency_files = adapter.manifest_names | adapter.lockfile_names
+            if any(path.name.casefold() in dependency_files for path in assigned):
+                return True
+            changed_roots = {
+                path.parent for path in changed if path.name.casefold() in dependency_files
+            }
+            if not changed_roots:
+                continue
+            project_roots = changed_roots | {PurePosixPath(path).parent for path in tracked_manifests}
+            if any(
+                next((parent for parent in path.parents if parent in project_roots), None) in changed_roots
+                for path in assigned if path.suffix.casefold() in adapter.source_suffixes
+            ):
+                return True
+        return False
 
     def _cached(self, cache, key, get, maximum):
         with self._lock:
@@ -165,39 +205,35 @@ class PackageEvidence:
 
     def lookup(self, args, max_bytes, timeout, deadline):
         ecosystem, package, version = (args.get(key) for key in ("ecosystem", "package", "version"))
-        if not (
-            isinstance(ecosystem, str) and ecosystem in self.adapters
-            and isinstance(package, str) and len(package) <= 214
-            and isinstance(version, str) and len(version) <= 100
-            and self.adapters[ecosystem].valid_coordinate(package, version)
-        ):
-            raise ValueError("provide a supported ecosystem, registry package name and exact version")
+        if not isinstance(ecosystem, str) or ecosystem not in self.adapters:
+            raise PackageInspectionError("'ecosystem' must be one of: " + ", ".join(sorted(self.adapters)))
+        adapter = self.adapters[ecosystem]
+        adapter.validate_coordinate(package, version)
         operation = args.get("operation")
         if operation not in ("metadata", "find", "grep", "read"):
-            raise ValueError("choose metadata, find, grep, or read")
+            raise PackageInspectionError("'operation' must be metadata, find, grep, or read")
         fields, pattern, query, path = (args.get(key) for key in ("fields", "pattern", "query", "path"))
         if operation == "metadata" and not (
             isinstance(fields, list) and 0 < len(fields) <= 12
             and all(isinstance(field, str) and 0 < len(field) <= 80 for field in fields)
         ):
-            raise ValueError("request 1–12 metadata fields explicitly")
+            raise PackageInspectionError("metadata requires 'fields', an array of 1–12 field names such as ['repository', 'types']")
         if operation in ("find", "grep") and not _safe_path(pattern):
-            raise ValueError("provide a basename or package-relative glob")
+            raise PackageInspectionError(f"{operation} requires 'pattern', a file basename or package-relative glob like **/*.d.ts")
         if operation == "grep" and not (isinstance(query, str) and 0 < len(query) <= 200 and "\n" not in query):
-            raise ValueError("provide a short literal text query")
+            raise PackageInspectionError("grep requires 'query', the literal text to find (1–200 characters on one line)")
         if operation == "read" and not _safe_path(path):
-            raise ValueError("provide an exact package-relative file path")
+            raise PackageInspectionError("read requires 'path', an exact package-relative file like package.json")
         limit, start = args.get("limit", 20), args.get("start_line", 1)
         if type(limit) is not int or not 1 <= limit <= 50 or type(start) is not int or start < 1:
-            raise ValueError("provide positive line/limit values (limit at most 50)")
+            raise PackageInspectionError("'start_line' must be a positive integer and 'limit' must be an integer from 1 to 50")
         key = (ecosystem, package, version)
-        adapter = self.adapters[ecosystem]
         deadline = min(deadline, time.monotonic() + timeout) if deadline is not None else time.monotonic() + timeout
         manifest = self._cached(
             self._metadata, key, lambda: adapter.metadata(package, version, _remaining(timeout, deadline)), 12,
         )
         if not isinstance(manifest, dict) or (manifest.get("name"), manifest.get("version")) != (package, version):
-            raise ValueError("registry metadata did not confirm the requested package and exact version")
+            raise PackageInspectionError("registry metadata did not confirm the requested package and exact version")
         provenance = adapter.provenance(manifest)
         result = {"ecosystem": ecosystem, "package": package, "version": version,
                   "operation": operation, "truncated": False, **provenance}
@@ -219,7 +255,7 @@ class PackageEvidence:
                         result["truncated"] = True
             return result
         if not provenance:
-            raise ValueError("registry did not provide supported package provenance")
+            raise PackageInspectionError("registry did not provide supported package provenance")
         def acquire():
             contents = adapter.archive(package, version, _remaining(timeout, deadline))
             adapter.verify_archive(contents, provenance)
@@ -249,13 +285,13 @@ class PackageEvidence:
                 continue
             if size > _FILE_MAX:
                 if operation == "read":
-                    raise ValueError("file exceeds the text inspection size limit")
+                    raise PackageInspectionError("file exceeds the text inspection size limit")
                 result["truncated"] = True
                 continue
             text = read_file().decode("utf-8", errors="replace")
             if "\x00" in text or "\ufffd" in text:
                 if operation == "read":
-                    raise ValueError("file is not UTF-8 text")
+                    raise PackageInspectionError("file is not UTF-8 text")
                 continue
             for number, line in enumerate(text.splitlines(), 1):
                 if operation == "read" and number < start or operation == "grep" and query not in line:
@@ -273,5 +309,5 @@ class PackageEvidence:
             if operation == "read" or len(rows) >= limit:
                 break
         if operation == "read" and not found_path:
-            raise ValueError("file not found in this published package")
+            raise PackageInspectionError("file not found in this published package; use find to check the published paths")
         return result

@@ -549,6 +549,33 @@ def test_controller_admits_and_explicitly_resolves_session_investigation_lead(tm
     assert admitted.evidence_ids == ("evidence:1", "evidence:2")
 
 
+def test_new_lead_assignment_keeps_supporting_paths_out_of_owned_diff_scope(tmp_path):
+    from pr_reviewer.specialist_runtime.negotiation import NegotiationAction
+
+    controller = _controller(tmp_path)
+    state = _RunState(
+        inputs=_inputs(tmp_path), journal=EventJournal(),
+        deadline=RunDeadline(0.0, 90.0, PhaseShares()), evidence=EvidenceStore(),
+    )
+    lead = InvestigationLead(
+        lead_id="lead:docs", summary="Compare the fallback with its documented contract.",
+        affected_paths=("src/worker.py",), evidence_ids=("evidence:1",),
+        next_action="Read the documented fallback.", required_capability="repository",
+        origin_session_id="S1", supporting_paths=("docs/DeveloperGuide.md",),
+    )
+    state.investigation_leads[lead.lead_id] = lead
+    assignments = controller._followup_assignments(state, (NegotiationAction(
+        kind="new_session", session_id=None, obligation_ids=(), lead_ids=(lead.lead_id,),
+        expected_evidence=("repository",), estimated_turns=1,
+        reason="Compare the changed fallback with the developer guide.", expected_coverage_gain=1,
+    ),))
+
+    followup, = assignments
+    assert followup.investigation_leads[0].supporting_paths == ("docs/DeveloperGuide.md",)
+    assert followup.owned_changed_paths == ("src/worker.py",)
+    assert followup.seed_paths == followup.boundary_paths == ("src/worker.py",)
+
+
 def test_handoff_focus_includes_only_blocked_investigation_leads(tmp_path):
     inputs = _inputs(tmp_path)
     obligations = derive_obligations(
@@ -2686,6 +2713,85 @@ def _controller(tmp_path, **overrides):
     return ReviewController(**values)
 
 
+@pytest.mark.parametrize("planner_available,max_sessions,expected_group_count", [
+    (True, 4, 2), (True, 2, 1), (False, 4, 1),
+])
+def test_remainder_planning_preserves_owned_diff_and_publishes_advice_separately(
+    tmp_path, planner_available, max_sessions, expected_group_count,
+):
+    base = _inputs(tmp_path)
+    worker, package, tooling = "src/worker.py", "pkg/new.py", "tools/build.py"
+    paths = (worker, package, tooling)
+    component = {"id": "worker", "paths": ("src/**",), "contracts": ("Worker API",)}
+    images = {
+        worker: {"change_excerpts": ["+ owned implementation only"]},
+        package: {"change_excerpts": ["+ new payload"]},
+        tooling: {"change_excerpts": ["+ build helper"]},
+    }
+    inputs = replace(
+        base, changed_files=paths, tracked_paths=(*paths, "pkg/package.json"),
+        policy=ReviewPolicy(components=(component,)),
+        config=replace(base.config, max_sessions=max_sessions),
+        topology={
+            "changed_files": paths,
+            "components": ({"id": "worker", "changed_files": [worker]},),
+            "path_components": {worker: "worker", package: "repository-remainder", tooling: "repository-remainder"},
+            "change_facts": _change_facts_payload(images),
+        },
+    )
+    contexts = []
+
+    def planner(request):
+        contexts.append(request.context)
+        if not planner_available:
+            raise ValueError("malformed planner response")
+        return {
+            "groups": [[package], [tooling]],
+            "checks": [{
+                "paths": [package], "question": "Can the worker consume the changed payload?",
+                "evidence_needed": "Compare the emitted payload to a worker call site.",
+                "boundary_component": "worker",
+            }],
+            "policy_suggestions": [{"path_prefix": "pkg", "reason": "This package has its own manifest."}],
+        }
+
+    result = _controller(tmp_path, remainder_planner=planner).run(inputs)
+    context, = contexts
+    assert set(context["remainder_changes"]) == {package, tooling}
+    assert "owned implementation only" not in repr(context)
+    assert context["components"][0]["changed_paths"] == (worker,)
+    assignments = result.artifact["assignments"]
+    worker_assignment, = [item for item in assignments if item["owner_component_id"] == "worker"]
+    assert tuple(worker_assignment["owned_changed_paths"]) == (worker,)
+    remainder = [item for item in assignments if item["owner_component_id"] == "repository-remainder"]
+    assert len(remainder) == expected_group_count
+    assert {path for item in remainder for path in item["owned_changed_paths"]} == {package, tooling}
+    assert any("regression" in str(item["obligation_briefs"]) for item in remainder)
+    assert any("changed payload" in str(item["obligation_briefs"]) for item in remainder) is planner_available
+    advice = [note for note in result.notes if note.kind == ReviewNoteKind.PROJECT_POLICY_SUGGESTION]
+    assert bool(advice) is planner_available
+    assert "Review policy suggestion" not in result.handoff.markdown
+    assert result.artifact["publishing"]["ready"]
+
+
+def test_configured_component_named_remainder_keeps_its_owned_diff(tmp_path):
+    base = _inputs(tmp_path)
+    owner = "repository-remainder"
+    path, = base.changed_files
+    inputs = replace(
+        base,
+        policy=ReviewPolicy(components=({"id": owner, "paths": ("src/**",)},)),
+        topology={
+            "changed_files": (path,), "path_components": {path: owner},
+            "change_facts": _change_facts_payload({path: {"change_excerpts": ["+ owned"]}}),
+        },
+    )
+    calls = []
+    result = _controller(tmp_path, remainder_planner=calls.append).run(inputs)
+    assert not calls
+    assert not any(event["kind"] == "remainder_plan" for event in result.artifact["events"])
+
+
 def test_candidate_attempt_counts_reach_artifact_and_handoff_without_becoming_findings(tmp_path):
     counts = {"proposal_attempts": 3, "admission_rejected_attempts": 2, "admission_passed_attempts": 1}
     def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
@@ -3152,6 +3258,57 @@ def test_unproductive_followup_retires_target_and_tries_a_different_one(tmp_path
         for event in result.events
         if event.kind == "negotiation_round"
     ] == list(range(1, request_count + 1))
+
+
+@pytest.mark.parametrize("later_disposition", [ObligationDisposition.BLOCKED, ObligationDisposition.UNRESOLVED])
+def test_exhausted_question_does_not_skip_other_checks_on_the_same_obligation(tmp_path, later_disposition):
+    questions = []
+    checks = ("Inspect worker dispatch for empty jobs.", "Inspect worker retry scheduling.")
+
+    class TerminalQuestionSession(_ResumeSession):
+        def apply_coverage_feedback(self, gaps, question=""):
+            super().apply_coverage_feedback(gaps)
+            questions.append(question)
+
+        def explore(self):
+            self.calls += 1
+            terminal = ObligationDisposition.EXHAUSTED if self.calls == 1 else later_disposition
+            checkpoint = SessionCheckpoint(
+                session_id=self.session_id,
+                state=SessionState.CHECKPOINT,
+                obligation_assessments=tuple(
+                    ObligationAssessment(
+                        f"O{index}", item.id, terminal,
+                        "The selected question could not be answered with retained evidence.",
+                        next_actions=(checks if self.calls == 1 else checks[:1])
+                        if item.origin == "component" else (),
+                        assessment_version=self.calls,
+                    )
+                    for index, item in enumerate(self.obligations, start=1)
+                    if item.id in self.assignment.obligation_ids
+                ),
+            )
+            self.last_result = SessionResult(
+                session_id=self.session_id,
+                state=SessionState.CHECKPOINT,
+                checkpoint=checkpoint,
+                budget=BudgetUsage(model_turns=self.calls),
+            )
+            return self.last_result
+
+        def finalize(self):
+            return replace(self.last_result, state=SessionState.COMPLETE, report={"summary": "done"})
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        return TerminalQuestionSession(assignment, evidence_store, obligations, expected_session_id)
+
+    inputs = _inputs(tmp_path)
+    _controller(tmp_path, session_factory=factory, negotiator=None).run(replace(
+        inputs, config=replace(inputs.config, max_followup_sessions=0),
+    ))
+
+    assert questions[:2] == list(checks)
+    assert all(questions.count(check) == 1 for check in checks)
 
 
 @pytest.mark.parametrize("continuation_blocked", [False, True])
@@ -3706,14 +3863,20 @@ def test_batched_adjudication_runs_compact_dedup_without_reversing_decisions(tmp
     assert [r.candidate.candidate_id for r in state.review.verification_requests] == ["C2"]
 
 
-def test_critic_batch_repairs_missing_decisions_without_losing_merge_targets(tmp_path):
-    candidates = tuple(CandidateFinding(f"C{i}", "root", "claim") for i in range(2))
+@pytest.mark.parametrize("invalid", [False, True])
+def test_critic_batch_repairs_missing_decisions_without_losing_merge_targets(tmp_path, invalid):
+    candidates = tuple(CandidateFinding(f"candidate:batch:C{i}", "root", "claim") for i in range(2))
+    kept, missing = (item.candidate_id for item in candidates)
     calls = []
     def critic(request):
         calls.append(request)
         if "critic_repair" in request.context:
-            return {"actions": [{"candidate_id": "C1", "action": "merge", "target_id": "C0"}]}
-        return {"actions": [{"candidate_id": "C0", "action": "keep"}]}
+            assert request.context["critic_repair"]["missing_candidate_ids"] == (missing,)
+            return {"actions": [{"candidate_id": missing, "action": "merge", "target_id": kept}]}
+        actions = [{"candidate_id": kept, "action": "keep"}]
+        if invalid:
+            actions.append({"candidate_id": missing.removeprefix("candidate:"), "action": "keep"})
+        return {"actions": actions}
     state = _RunState(inputs=_inputs(tmp_path), journal=EventJournal(),
                       deadline=RunDeadline(0.0, 90.0, PhaseShares()), evidence=EvidenceStore())
     rows, fallback, _count = _controller(tmp_path, critic=critic)._run_critic_batches(state, {
@@ -3722,6 +3885,64 @@ def test_critic_batch_repairs_missing_decisions_without_losing_merge_targets(tmp
     assert len(calls) == 2
     assert not fallback
     assert [r["action"] for r in rows["actions"]] == ["keep", "merge"]
+
+
+def test_critic_provider_uses_short_batch_ids_and_decodes_merge_targets():
+    candidates = tuple(CandidateFinding(f"candidate:batch:C{i}", "root", "claim") for i in range(2))
+    source, target = (item.candidate_id for item in candidates)
+
+    class Gateway:
+        def complete(self, request):
+            context = json.loads(request.conversation.events[-1]["content"])
+            assert [item["candidate_id"] for item in context["candidates"]] == ["C1", "C2"]
+            assert set(context["candidate_evidence"]) == {"C1", "C2"}
+            assert set(context["candidate_assessments"]) == {"C2"}
+            assert context["critic_repair"]["missing_candidate_ids"] == ["C1"]
+            assert context["critic_repair"]["accepted_decisions"][0]["candidate_id"] == "C2"
+            body = '{"actions":[{"candidate_id":"C1","action":"merge","target_id":"C2"}]}'
+            return ModelTurnResult(
+                response={}, tool_calls=(), text=body, content=body, text_source="content",
+                finish_reason="stop", usage={}, request_diagnostics={},
+            )
+
+    result = GatewayRoleAdapter(Gateway()).complete(RoleRequest(
+        role="critic", request_id="critic:repair", phase=RunPhase.FINALIZATION,
+        lease=controller_module.SessionLease(RunPhase.FINALIZATION, 10**20),
+        timeout_sec=30, max_tokens=512,
+        context={
+            "candidates": candidates, "candidate_evidence": {source: (), target: ()},
+            "candidate_assessments": {target: ()},
+            "critic_repair": {"missing_candidate_ids": (source,),
+                              "accepted_decisions": ({"candidate_id": target, "action": "keep"},)},
+        },
+    ))
+    assert result == {"actions": [{"candidate_id": source, "action": "merge", "target_id": target}]}
+
+
+def test_critic_keeps_valid_rows_when_duplicates_and_incomplete_repair_leave_one_unresolved(tmp_path):
+    candidates = tuple(CandidateFinding(candidate_id, "root", "claim")
+                       for candidate_id in ("first", "duplicate", "absent"))
+
+    def critic(request):
+        if "critic_repair" in request.context:
+            repair = request.context["critic_repair"]
+            assert repair["missing_candidate_ids"] == ("absent", "duplicate")
+            return {"actions": [{"candidate_id": "duplicate", "action": "keep"}]}
+        return {"actions": [
+            {"candidate_id": "first", "action": "keep"},
+            {"candidate_id": "duplicate", "action": "keep"},
+            {"candidate_id": "duplicate", "action": "reject"},
+        ]}
+
+    state = _RunState(inputs=_inputs(tmp_path), journal=EventJournal(),
+                      deadline=RunDeadline(0.0, 90.0, PhaseShares()), evidence=EvidenceStore())
+    rows, fallback, _count = _controller(tmp_path, critic=critic)._run_critic_batches(state, {
+        "candidates": candidates, "candidate_evidence": {}, "candidate_assessments": {}, "obligations": {},
+    })
+    assert fallback == {"absent"}
+    assert {row["candidate_id"]: row["action"] for row in rows["actions"]} == {
+        "first": "keep", "duplicate": "keep", "absent": "reject",
+    }
 
 
 @pytest.mark.parametrize("fails", [False, True])

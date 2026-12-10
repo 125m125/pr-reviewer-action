@@ -399,6 +399,15 @@ _OBLIGATION_LOCAL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "affected_paths": {
                 "type": "array", "maxItems": 8,
                 "items": {"type": "string", "maxLength": 500},
+                "description": "Affected changed paths or paths from cited evidence. Readable unchanged context is moved to supporting_paths.",
+            },
+            "supporting_paths": {
+                "type": "array", "maxItems": 8,
+                "items": {"type": "string", "maxLength": 500},
+                "description": (
+                    "Unchanged, tracked repository-relative files to inspect with read_file. "
+                    "Include a changed PR path in affected_paths. These paths are context only."
+                ),
             },
             "evidence_ids": {
                 "type": "array", "minItems": 1, "maxItems": 8,
@@ -1209,6 +1218,7 @@ def specialist_assignment_prompt(
     change_overview: Mapping[str, object] | None = None,
     obligations: tuple[CoverageObligation, ...] = (),
     target_by_id: Mapping[str, str] | None = None,
+    dependency_evidence_hint: str = "",
 ) -> str:
     """Serialize the immutable semantic assignment for initial and recovery turns."""
     lenses = getattr(assignment, "analytical_lens", "")
@@ -1272,6 +1282,7 @@ def specialist_assignment_prompt(
                 "lead_id": lead.lead_id,
                 "summary": lead.summary,
                 "affected_paths": list(lead.affected_paths),
+                **({"supporting_paths": list(lead.supporting_paths)} if lead.supporting_paths else {}),
                 "evidence_ids": list(lead.evidence_ids),
                 "next_action": lead.next_action,
                 "required_capability": lead.required_capability,
@@ -1309,6 +1320,8 @@ def specialist_assignment_prompt(
             change_overview_orientation(change_overview),
         ),
     }
+    if dependency_evidence_hint:
+        payload["dependency_evidence_hint"] = dependency_evidence_hint
     if (
         getattr(assignment, "owner_component_id", "")
         or getattr(assignment, "owned_changed_paths", ())
@@ -1496,11 +1509,13 @@ class SpecialistSession:
         delegated_summary_max_source_bytes: int | None = None,
         changed_files: tuple[str, ...] = (),
         pr_changed_files: tuple[str, ...] | None = None,
+        is_supporting_path: Callable[[str], bool] | None = None,
         change_overview: Mapping[str, object] | None = None,
         test_results: tuple[Mapping[str, object], ...] = (),
         test_results_repository: str = "",
         test_results_head_sha: str = "",
         repository_head_sha: str = "",
+        tool_audit: Callable[..., None] | None = None,
     ) -> None:
         if not session_id.strip():
             raise ValueError("session_id must not be empty")
@@ -1511,6 +1526,7 @@ class SpecialistSession:
         ):
             raise ValueError("request timeout and max tokens must be positive")
         self.session_id = session_id
+        self._tool_audit = tool_audit
         self.assignment = assignment
         self._delegation_request_handler: Callable[[Mapping[str, object]], Mapping[str, object]] | None = None
         self._global_budget_admission_handler: Callable[[str, int], None] | None = None
@@ -1572,6 +1588,7 @@ class SpecialistSession:
         self.repository_head_sha = str(repository_head_sha).strip()
         self._pr_changed_files = (frozenset(_normalized_path(path) for path in pr_changed_files)
                                   if pr_changed_files is not None else None)
+        self._is_supporting_path = is_supporting_path
         self.changed_files = tuple(dict.fromkeys(
             str(path).replace("\\", "/").strip("/")
             for path in (
@@ -1848,7 +1865,7 @@ class SpecialistSession:
         for item in self.coverage.obligations():
             if item.id not in self._assigned_obligation_ids():
                 continue
-            if item.origin == "component" and component:
+            if item.follows_owner_paths and component:
                 scope = tuple(path for path in item.scope if path in owned)
                 item = replace(item, scope=scope, evidence_requirements=(
                     item.evidence_requirements if scope == item.scope else ()
@@ -3552,8 +3569,16 @@ class SpecialistSession:
             }
             self._add_tool_result(call_id, payload)
             return False
+        reported_affected = tuple(dict.fromkeys(
+            value.replace("\\", "/")
+            for value in _tool_string_list(arguments.get("affected_paths"))
+        ))
+        reported_supporting = tuple(dict.fromkeys(
+            value.replace("\\", "/")
+            for value in _tool_string_list(arguments.get("supporting_paths"))
+        ))
         affected_paths = tuple(dict.fromkeys(
-            path for value in _tool_string_list(arguments.get("affected_paths"))[:8]
+            path for value in reported_affected[:8]
             if (path := _normalized_path(value))
         ))
         evidence_paths = {
@@ -3561,20 +3586,71 @@ class SpecialistSession:
             for evidence_id in evidence_ids
         }
         permitted_paths = set(self.changed_files) | evidence_paths
+        pr_changed_files = self._pr_changed_files or frozenset()
+        moved_to_affected = tuple(
+            path for path in reported_supporting
+            if path in pr_changed_files and path in permitted_paths
+        )
+        affected_paths = tuple(dict.fromkeys((*affected_paths, *moved_to_affected)))
+
+        def is_readable_support(path: str) -> bool:
+            return (
+                len(path) <= 500 and path == _normalized_path(path)
+                and path != "." and ".." not in PurePosixPath(path).parts
+                and ":" not in path and "\x00" not in path and path not in pr_changed_files
+                and self._is_supporting_path is not None and self._is_supporting_path(path)
+            )
+
+        has_changed_anchor = not pr_changed_files.isdisjoint(affected_paths)
+        moved_to_supporting = tuple(
+            path for path in reported_affected[:8]
+            if path in affected_paths and is_readable_support(path)
+        )
+        affected_paths = tuple(path for path in affected_paths if path not in moved_to_supporting)
+        supporting_paths = tuple(dict.fromkeys(
+            path for path in (*reported_supporting, *moved_to_supporting)
+            if path not in moved_to_affected
+        ))
+        if len(affected_paths) > 8:
+            self._add_tool_result(call_id, {
+                "accepted": False, "reason": "provide up to eight affected_paths after sorting the paths",
+            })
+            return False
         invalid_paths = tuple(
             path for path in affected_paths if path not in permitted_paths
         )
         if invalid_paths:
             payload = {
                 "accepted": False,
-                "reason": "affected_paths must be changed paths or cited evidence source paths",
+                "reason": (
+                    "affected_paths must be changed paths or cited evidence source paths. "
+                    "Use supporting_paths for unchanged tracked context that has not been cited."
+                ),
                 "invalid_paths": list(invalid_paths),
             }
             self._add_tool_result(call_id, payload)
             return False
+        if supporting_paths:
+            if not has_changed_anchor:
+                self._add_tool_result(call_id, {
+                    "accepted": False,
+                    "reason": "supporting_paths requires at least one changed PR path in affected_paths",
+                })
+                return False
+            if len(supporting_paths) > 8 or any(
+                path in affected_paths or not is_readable_support(path)
+                for path in supporting_paths
+            ):
+                self._add_tool_result(call_id, {
+                    "accepted": False,
+                    "reason": "supporting_paths must be up to eight unchanged, readable tracked files "
+                              "using distinct repository-relative paths",
+                })
+                return False
         identity = hashlib.sha256(json.dumps({
             "summary": summary.casefold(),
             "paths": sorted(affected_paths),
+            **({"supporting_paths": sorted(supporting_paths)} if supporting_paths else {}),
             "next_action": next_action.casefold(),
         }, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         lead_id = f"lead:{identity}"
@@ -3591,6 +3667,7 @@ class SpecialistSession:
                 lead_id=lead_id, summary=summary, affected_paths=affected_paths,
                 evidence_ids=evidence_ids, next_action=next_action,
                 required_capability=capability, origin_session_id=self.session_id,
+                supporting_paths=supporting_paths,
             )
             target = f"L{len(self._investigation_lead_targets) + 1}"
             self._investigation_lead_targets[target] = lead_id
@@ -3601,6 +3678,10 @@ class SpecialistSession:
             )
         self._add_tool_result(call_id, {
             "accepted": True, "target": target, "duplicate": duplicate,
+            **({
+                "warnings": ["Sorted listed paths into changed affected paths and unchanged supporting paths."],
+                "affected_paths": list(affected_paths), "supporting_paths": list(supporting_paths),
+            } if moved_to_affected or moved_to_supporting else {}),
         })
         return not duplicate
 
@@ -4094,6 +4175,9 @@ class SpecialistSession:
             result = {"tool": tool_name, "status": "error", "error": str(exc)}
         if not isinstance(result, dict):
             result = {"tool": tool_name, "status": "error", "error": "invalid executor result"}
+        if self._tool_audit is not None:
+            self._tool_audit(self.session_id, tool_name, source_arguments, result.get("status", "error"),
+                             stage="delegated_source", returned_content=False)
         self._record_source_access_requests(
             tool_name, source_arguments, result, requested_obligation_ids,
             model_purpose=model_purpose,
@@ -4378,6 +4462,11 @@ class SpecialistSession:
                 )
             except (BudgetExhausted, TimeoutError) as exc:
                 return {"error": f"delegated summary unavailable: {exc}"}
+            if self._tool_audit is not None:
+                for (item, _, _), span in zip(sources, source_spans):
+                    if span["supplied_bytes"]:
+                        self._tool_audit(self.session_id, item.tool, json.loads(item.arguments), "successful",
+                                         stage="delegated_model", returned_content=True)
             payload, error = prepare_result(turn.content)
             if (
                 payload is not None and not turn.tool_calls
@@ -7065,6 +7154,10 @@ class SpecialistSession:
         self._continuation_scope = (
             " Continue only the controller-selected lead " + normalized_target
             + ": " + lead.summary + ". Next action: " + lead.next_action
+            + (
+                ". Supporting paths for read_file: " + json.dumps(lead.supporting_paths)
+                if lead.supporting_paths else ""
+            )
             + ". " + completion + " Do not reopen other gaps, repeat completed checks, "
             "or resubmit active candidates. Resuming after compaction does not expand this task."
             + source_reminder
@@ -7077,6 +7170,7 @@ class SpecialistSession:
                 "target": normalized_target,
                 "summary": lead.summary,
                 "affected_paths": list(lead.affected_paths),
+                **({"supporting_paths": list(lead.supporting_paths)} if lead.supporting_paths else {}),
                 "evidence_ids": list(lead.evidence_ids),
                 "next_action": lead.next_action,
                 "required_capability": lead.required_capability,
@@ -8023,6 +8117,13 @@ class SpecialistSession:
             else:
                 outcome = "successful"
             self._tool_activity_outcomes[call_id] = outcome
+            if self._tool_audit is not None:
+                _, _, encoded_args = key.partition(":")
+                delivered = outcome == "successful" and isinstance(result, Mapping) and any(
+                    result.get(field) for field in ("content", "summary", "relevant_excerpts", "evidence_slices")
+                )
+                self._tool_audit(self.session_id, name, json.loads(encoded_args) if encoded_args else {},
+                                 outcome, stage="tool_conversation", returned_content=delivered)
             if isinstance(result, Mapping):
                 evidence_id = str(result.get("evidence_id") or "").strip()
                 if evidence_id:

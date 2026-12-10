@@ -1612,7 +1612,7 @@ def make_session(
     recovery_max_tokens=None, clock=time.monotonic, test_results=(),
     tool_schemas=None, delegated_summary_max_tokens=None,
     delegated_summary_max_source_bytes=None, max_tool_result_bytes=12_000,
-    repository_head_sha="", pr_changed_files=None,
+    repository_head_sha="", pr_changed_files=None, is_supporting_path=None,
 ):
     obligations = obligations or (
         CoverageObligation(
@@ -1661,6 +1661,7 @@ def make_session(
         test_results_head_sha="b" * 40,
         repository_head_sha=repository_head_sha,
         pr_changed_files=pr_changed_files,
+        is_supporting_path=is_supporting_path,
         clock=clock,
     )
 
@@ -2123,6 +2124,8 @@ def test_partial_delegation_identifies_failed_url_without_exposing_credentials()
             return {"status": "error", "error": "source denied"}
         return {"status": "ok", "content": "available reference\n"}
     session = make_session(gateway, execute_tool=execute)
+    audit = []
+    session._tool_audit = lambda _session, tool, _args, outcome, **delivery: audit.append((tool, outcome, delivery))
     payload, _, _ = session._execute_delegated_summary({
         "target": "contract", "question": "Compare sources",
         "tool_requests": [
@@ -2135,6 +2138,11 @@ def test_partial_delegation_identifies_failed_url_without_exposing_credentials()
     assert "https://docs.example.com/manual" in gateway.requests[0].messages
     assert "private-token-value" not in gateway.requests[0].messages
     assert "private-token-value" not in json.dumps(payload)
+    assert audit == [
+        ("web_fetch", "error", {"stage": "delegated_source", "returned_content": False}),
+        ("read_file", "ok", {"stage": "delegated_source", "returned_content": False}),
+        ("read_file", "successful", {"stage": "delegated_model", "returned_content": True}),
+    ]
 
 
 @pytest.mark.parametrize("budget,expected_matches", [(12_000, 2), (6_000, 1), (4_000, 0)])
@@ -2871,6 +2879,70 @@ def test_report_investigation_lead_rejects_unretained_evidence_and_unscoped_path
     assert result["accepted"] is False
     assert "retained evidence" in result["reason"]
     assert session._snapshot().investigation_leads == ()
+
+
+@pytest.mark.parametrize("affected_paths,supporting_paths,accepted,normalized", [
+    (["a.py"], ["docs/DeveloperGuide.md"], True, False),
+    (["a.py", "docs/DeveloperGuide.md"], [], True, True),
+    (["docs/DeveloperGuide.md"], ["a.py"], True, True),
+    (["a.py"], ["a.py", "docs/DeveloperGuide.md"], True, True),
+    ([], ["docs/DeveloperGuide.md"], False, False),
+    (["a.py"], ["docs/Unknown.md"], False, False),
+    (["a.py", "docs/Unknown.md"], [], False, False),
+    (["a.py"], ["../docs/DeveloperGuide.md"], False, False),
+    (["a.py"], ["/docs/DeveloperGuide.md"], False, False),
+    (["a.py"], ["outside.py"], False, False),
+])
+def test_investigation_lead_supporting_paths_require_a_changed_anchor_and_readable_context(
+    affected_paths, supporting_paths, accepted, normalized,
+):
+    session = make_session(
+        ScriptedGateway([]), pr_changed_files=("a.py", "tests/test_a.py", "outside.py"),
+        is_supporting_path=lambda path: path in {"docs/DeveloperGuide.md", "outside.py"},
+    )
+    session._execute_calls(({
+        "id": "read-anchor", "name": "read_file",
+        "arguments": json.dumps({"path": "a.py", "targets": ["O1"]}),
+    },))
+    evidence_id = json.loads(session.conversation.events[-1]["content"])["evidence_id"]
+    session._execute_calls(({
+        "id": "lead", "name": "report_investigation_lead",
+        "arguments": json.dumps({
+            "summary": "The changed fallback may contradict the documented contract.",
+            "affected_paths": affected_paths,
+            "supporting_paths": supporting_paths,
+            "evidence_ids": [evidence_id],
+            "next_action": "Read the documented fallback contract.",
+            "required_capability": "repository",
+        }),
+    },))
+
+    receipt = json.loads(session.conversation.events[-1]["content"])
+    assert receipt["accepted"] is accepted
+    leads = session._snapshot().investigation_leads
+    if not accepted:
+        assert leads == ()
+        return
+    assert leads[0].affected_paths == ("a.py",)
+    assert leads[0].supporting_paths == ("docs/DeveloperGuide.md",)
+    if normalized:
+        assert receipt["warnings"]
+        assert receipt["affected_paths"] == ["a.py"]
+        assert receipt["supporting_paths"] == ["docs/DeveloperGuide.md"]
+    assigned = make_session(ScriptedGateway([]), assignment=SpecialistAssignment(
+        assignment_id="followup", objective="Check documented fallback",
+        investigation_leads=leads, owned_changed_paths=("a.py",),
+    ))
+    prompt = json.loads(assigned._assignment_prompt().split("\n", 1)[1])
+    assert prompt["investigation_lead_targets"][0]["supporting_paths"] == [
+        "docs/DeveloperGuide.md",
+    ]
+    assert assigned.changed_files == ("a.py", "tests/test_a.py")
+    session.apply_investigation_lead_feedback("L1", leads[0])
+    feedback = session.conversation.events[-1]["content"].split("Lead: ", 1)[1]
+    assert json.JSONDecoder().raw_decode(feedback)[0]["supporting_paths"] == [
+        "docs/DeveloperGuide.md",
+    ]
 
 
 def test_assigned_investigation_lead_can_be_explicitly_resolved():
@@ -3687,6 +3759,22 @@ def test_component_assignment_prompt_exposes_group_context_without_per_file_jobs
         "recipe_objectives": ["Preserve request identity across handlers."],
     }
     assert len(payload["obligation_targets"]) == 1
+
+
+def test_delegated_remainder_check_scope_matches_the_child_owned_paths():
+    obligation = CoverageObligation(
+        "check", "remainder-check", "Where is the new behavior tested?",
+        owner_component_id="repository-remainder", scope=("a.py", "b.py"),
+        required_evidence_categories=("implementation",),
+    )
+    child = SpecialistAssignment(
+        assignment_id="child", objective="Review the delegated behavior",
+        primary_obligation_ids=(obligation.id,), owner_component_id="repository-remainder",
+        owned_changed_paths=("b.py",), parent_assignment_id="parent",
+    )
+    session = make_session(ScriptedGateway([]), assignment=child, obligations=(obligation,))
+    (scoped,) = session._session_obligations()
+    assert scoped.scope == ("b.py",)
 
 
 def test_boundary_followup_prompt_does_not_claim_other_obligations_paths():

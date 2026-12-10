@@ -97,7 +97,8 @@ def test_inert_legacy_limits_are_explicitly_deprecated_while_live_limits_remain_
         assert table[name]["status"] == "deprecated"
 
     text = MIGRATION.read_text(encoding="utf-8").lower()
-    assert "initial planner model call is removed" in text
+    assert "configured ownership determines initial assignments" in text
+    assert "configure both the change summarizer and the remainder planner" in text
     assert "durable sessions do not issue truncation-continuation turns" in text
 
 

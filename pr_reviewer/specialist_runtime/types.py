@@ -75,6 +75,7 @@ class ReviewNoteKind(str, Enum):
     FINDING = "finding"
     VERIFICATION_REQUEST = "verification_request"
     SOURCE_ACCESS_REQUEST = "source_access_request"
+    PROJECT_POLICY_SUGGESTION = "project_policy_suggestion"
 
 
 class InvestigationLeadStatus(str, Enum):
@@ -107,6 +108,7 @@ class InvestigationLead:
     attempt_count: int = 0
     last_evidence_delta: int = 0
     last_outcome: str = ""
+    supporting_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -159,6 +161,11 @@ class CoverageObligation:
     def required_evidence(self) -> tuple[str, ...]:
         """Compatibility alias for the required evidence categories."""
         return self.required_evidence_categories
+
+    @property
+    def follows_owner_paths(self) -> bool:
+        """These checks follow the changed paths if an owner delegates part of its scope."""
+        return self.origin in {"component", "remainder-check"}
 
 
 @dataclass(frozen=True)

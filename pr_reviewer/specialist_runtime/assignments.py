@@ -1067,12 +1067,15 @@ def _fallback_assignment(
 
 def component_assignment_plan(
     obligations: Iterable[CoverageObligation], topology: Mapping[str, Any], config: RuntimeConfig,
+    *, remainder_groups: Mapping[str, str] | None = None,
 ) -> AssignmentPlan:
     """One owner investigation, plus explicit independent checks; overflow is visible."""
     groups: dict[tuple[str, str], list[CoverageObligation]] = defaultdict(list)
     for obligation in _validated_assignable_obligations(obligations):
         if obligation.requires_independent_verification:
             key = ("independent", obligation.recipe_id or obligation.subject)
+        elif remainder_groups and obligation.id in remainder_groups:
+            key = ("remainder", remainder_groups[obligation.id])
         else:
             key = ("component", obligation.owner_component_id or "repository-remainder")
         groups[key].append(obligation)
@@ -1085,6 +1088,7 @@ def component_assignment_plan(
         scope = tuple(sorted({path for item in items for path in item.scope}))
         seed_paths = tuple(sorted({path for item in items for path in item.seed_hints}))
         independent = kind == "independent"
+        component_owner = "repository-remainder" if kind == "remainder" else owner
         assignment = Assignment(
             id=f"{kind}-{owner}",
             title=f"Independent {owner} review" if independent else f"Review {owner} changed behavior",
@@ -1103,7 +1107,7 @@ def component_assignment_plan(
             expected_evidence=tuple(sorted({category for item in items for category in item.required_evidence_categories})),
             estimated_turns=len(items), priority=_priority(items),
             overlap_justification="Explicit policy independent verification" if independent else "",
-            owner_component_id="" if independent else owner,
+            owner_component_id="" if independent else component_owner,
             owned_changed_paths=tuple(sorted({
                 path for item in items if independent or item.origin == "component"
                 for path in item.scope if path in changed

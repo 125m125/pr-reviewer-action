@@ -2806,6 +2806,45 @@ def _finding_note(
     )
 
 
+def build_project_policy_suggestion_notes(
+    suggestions: Iterable[object], changed_files: tuple[str, ...], policy_file: str,
+) -> tuple[ReviewNote, ...]:
+    notes: dict[str, ReviewNote] = {}
+    kind = ReviewNoteKind.PROJECT_POLICY_SUGGESTION
+    for suggestion in suggestions:
+        if not isinstance(suggestion, Mapping):
+            continue
+        prefix = suggestion.get("path_prefix")
+        reason = suggestion.get("reason")
+        if not isinstance(prefix, str) or not isinstance(reason, str):
+            continue
+        prefix = prefix.strip().rstrip("/")
+        if (
+            prefix in notes
+            or len(prefix) > 200
+            or not re.fullmatch(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*", prefix)
+            or any(part in {".", ".."} for part in prefix.split("/"))
+            or mask_runtime_text(prefix) != prefix
+            or not any(path.startswith(prefix + "/") for path in changed_files)
+            or not reason.strip()
+        ):
+            continue
+        notes[prefix] = ReviewNote(
+            kind=kind,
+            fingerprint=_request_fingerprint(kind, prefix, (), None),
+            markdown=(
+                "### Review policy suggestion\n\n"
+                "Consider adding a component with " + _quoted(prefix + "/**")
+                + " in its `paths` list in " + _quoted(policy_file)
+                + ". Assign it an ID and responsibilities that match the project's ownership.\n\n"
+                "**Reason:** " + _quoted(mask_runtime_text(reason, limit=400), limit=400)
+            ),
+        )
+        if len(notes) == 3:
+            break
+    return tuple(notes.values())
+
+
 def build_review_notes(
     review: AdjudicatedReview,
     evidence: EvidenceStore | EvidenceSnapshot,
@@ -2818,6 +2857,7 @@ def build_review_notes(
     remediations: Mapping[str, FindingRemediation] | None = None,
     policy_file: str = ".github/ai-review-policy.json",
     allowed_github_repositories: Iterable[str] = (),
+    project_policy_suggestions: Iterable[object] = (),
 ) -> tuple[ReviewNote, ...]:
     """Build typed notes only after defensive controller-state revalidation."""
     if publishing_mode == "comment":
@@ -2862,5 +2902,6 @@ def build_review_notes(
         policy_file=policy_file,
         allowed_github_repositories=allowed_github_repositories,
     ))
+    notes.extend(build_project_policy_suggestion_notes(project_policy_suggestions, changed, policy_file))
     unique = {(note.kind.value, note.fingerprint): note for note in notes}
     return tuple(unique[key] for key in sorted(unique))

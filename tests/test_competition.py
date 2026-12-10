@@ -1,5 +1,7 @@
+import getpass
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -192,8 +194,9 @@ def test_specialist_stats_are_in_attempt_summary(tmp_path):
     }
 
 
+@pytest.mark.parametrize("token_in_env", [True, False], ids=["env-token", "prompted-token"])
 @pytest.mark.parametrize("use_operator_policy", [False, True])
-def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch, use_operator_policy):
+def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch, token_in_env, use_operator_policy):
     examples = tmp_path / "examples"
     examples.mkdir()
     (examples / "workflow.yml").write_text(
@@ -205,9 +208,8 @@ def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch, use
     if use_operator_policy:
         (tmp_path / "historical-policy.json").write_bytes(policy)
     config.write_text(json.dumps({
-        "checkout": "..",
         "pull_request": "https://github.com/example/project/pull/16",
-        "workflow_file": "workflow.yml",
+        **({"workflow_file": "workflow.yml"} if use_operator_policy else {}),
         "output_dir": "../competition-results",
         **({"policy_file": "../historical-policy.json"} if use_operator_policy else {}),
         "models": [{
@@ -217,14 +219,36 @@ def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch, use
             "inputs": {"ai_model": "local", "ai_base_url": "http://host.docker.internal:8080/v1"},
         }],
     }), encoding="utf-8")
-    monkeypatch.setenv("GH_TOKEN", "test-token")
-    monkeypatch.setattr(competition.subprocess, "check_output", lambda *args, **kwargs: json.dumps({
-        "number": 16, "head": {"sha": "abc"}, "base": {"sha": "def"},
-    }))
+    if token_in_env:
+        monkeypatch.setenv("GH_TOKEN", "test-token")
+    else:
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr(competition.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+
+    def prompt(_message):
+        assert not token_in_env
+        return "test-token"
+
+    def read_pr(*args, env=None, **kwargs):
+        gh_env = os.environ if env is None else env
+        assert gh_env["GH_TOKEN"] == "test-token"
+        return json.dumps({"number": 16, "head": {"sha": "abc"}, "base": {"sha": "def"}})
+
+    monkeypatch.setattr(getpass, "getpass", prompt)
+    monkeypatch.setattr(competition.subprocess, "check_output", read_pr)
     monkeypatch.setattr(competition, "git_output", lambda *args: "abc")
-    monkeypatch.setattr(competition, "docker_command", lambda *args, **kwargs: SimpleNamespace(
-        stdout="linux\n", returncode=0,
-    ))
+    def docker(*args, **kwargs):
+        if args[0] == "run":
+            env = kwargs["env"]
+            assert env["GH_TOKEN"] == "test-token"
+            assert env["PR_HEAD_SHA"] == "abc"
+            assert env["PR_BASE_SHA"] == "def"
+            assert env["READ_PR_WORKFLOW"] == ("0" if use_operator_policy else "1")
+            assert "test-token" not in args
+            return SimpleNamespace(stdout=(examples / "workflow.yml").read_text(encoding="utf-8"))
+        return SimpleNamespace(stdout="linux\n", returncode=0)
+
+    monkeypatch.setattr(competition, "docker_command", docker)
 
     def collect_fixture_review(models, base, output, target):
         assert target["token"] == "test-token"
@@ -255,6 +279,7 @@ def test_relative_output_dir_exports_review_artifacts(tmp_path, monkeypatch, use
     assert record["verdict"] == "request_changes"
     assert record["findings_count"] == 1
     assert record["usage"]["specialist"] == {"model_turns": 2}
+    assert not list(run.glob("pr-objects-*"))
     metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
     assert metadata["head"] == "abc" and metadata["base"] == "def"
     assert metadata["policy_selection"] == ("operator_file" if use_operator_policy else "head")

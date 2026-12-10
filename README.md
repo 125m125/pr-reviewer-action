@@ -328,13 +328,13 @@ Only three inputs are required: `github_token`, `ai_base_url`, and `ai_model`. E
 | `specialist_remediator_max_evidence_chars` | Maximum cited-evidence characters supplied to each accepted-finding remediation request | No | `32000` |
 | `specialist_max_recoveries_per_session` | Lifetime reconstruction limit for one logical specialist session | No | `1` |
 | `specialist_config_file` | Obsolete legacy path; migrate explicitly to version-3 `review_policy_file` | No | `.github/ai-review-specialists.json` |
-| `specialist_planner_max_tool_calls` | Deprecated no-op; no initial assignment-planner call runs. Use `specialist_max_tool_calls_per_session` | No | `2` |
-| `specialist_planner_max_tokens` | Completion-token ceiling for the change summarizer; no initial assignment-planner call | No | `2048` |
+| `specialist_planner_max_tool_calls` | Deprecated no-op. Planning roles have no tools. Use `specialist_max_tool_calls_per_session` for specialists | No | `2` |
+| `specialist_planner_max_tokens` | Completion-token ceiling for the change summarizer and remainder planner | No | `2048` |
 | `specialist_max_initial_passes` | Deprecated one-release alias for `specialist_max_sessions` | No | `6` |
 | `specialist_max_followup_passes` | Deprecated one-release alias for `specialist_max_followup_sessions` | No | `2` |
 | `specialist_max_tool_calls_per_pass` | Deprecated one-release alias for `specialist_max_tool_calls_per_session` | No | `128` |
 | `specialist_tool_mode` | `native_loop` uses durable read-only specialist sessions; `packet` is deprecated | No | `native_loop` |
-| `specialist_planner_model` | Change-summarizer model; empty inherits `ai_model`; no assignment-planner call | No | `""` |
+| `specialist_planner_model` | Model for the change summarizer and remainder planner. Empty inherits `ai_model` | No | `""` |
 | `specialist_model` | Specialist model; empty inherits `ai_model` | No | `""` |
 | `specialist_critic_model` | Critic model; empty inherits `specialist_model`, then `ai_model` | No | `""` |
 | `specialist_aggregator_model` | Candidate-ranking model; empty inherits `ai_model` | No | `""` |
@@ -1230,6 +1230,8 @@ You can force specific behavior:
 
 ## Local model competition
 
+For pinned PRs with published ground truth, use the [ReviewBench adapter](docs/evaluations/reviewbench.md).
+
 Use [the example config](examples/competition.json) to benchmark local models on one GitHub pull request, including a closed or merged PR. Install PyYAML in your Python environment and have Git, GitHub CLI, and a Linux Docker engine available. Set `GH_TOKEN` to a read-only token with access to the target PR and any repository data the reviewer needs.
 
 ```powershell
@@ -1237,7 +1239,7 @@ python -m pip install PyYAML
 python scripts/competition.py examples/competition.local.json
 ```
 
-Copy the example to `examples/competition.local.json` and update its PR URL, checkout, and model commands. The checkout must already be at the PR head commit. The runner reads the commit's `.github/workflows/ai-review.yml` by default. Set `workflow_file` to use another workflow with a single `pr-reviewer-action` step. Its review inputs provide the defaults, then the config's shared `inputs` and each model's `inputs` override them. The runner uses the reviewer code from this checkout and the digest-pinned movieHRdb runtime by default. Set `image` to choose another compatible image.
+Copy the example to `examples/competition.local.json` and update its PR URL and model commands. The runner fetches the PR head and base commits from GitHub inside Docker and creates a fresh checkout for each attempt. The token needs read access to repository contents and pull requests. The runner reads the head commit's `.github/workflows/ai-review.yml` by default. Set `workflow_file` to use another workflow with a single `pr-reviewer-action` step. Its review inputs provide the defaults, then the config's shared `inputs` and each model's `inputs` override them. The runner uses the reviewer code from this checkout and the digest-pinned movieHRdb runtime by default. Set `image` to choose another compatible image.
 
 - Set `inputs.search_url` to the search endpoint reachable inside Docker, or provide the workflow variable through `variables`. The example leaves search unset. For values such as `ai_api_key`, use `{"env": "MY_MODEL_API_KEY"}` to read a credential from the host environment.
 - Specialist reviews in competition mode use the policy at the PR head. To select a different policy file within that checkout, set `inputs.review_policy_file` in the shared config or per model. The run records the configured file, and the attempt summary records the effective policy digest and authorization when the specialist artifact is available.

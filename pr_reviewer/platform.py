@@ -15,6 +15,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
+from urllib.parse import parse_qsl, urlencode
 
 
 class PlatformUnsupported(RuntimeError):
@@ -55,8 +56,10 @@ class PlatformUnsupported(RuntimeError):
 # include ``?`` / ``&`` / ``=`` in the *path* set even though they are common
 # in queries, because the model passes the endpoint as a single string and a
 # query-confusion is exactly the kind of thing a red-team PR would probe.
-# A search endpoint like ``search/code?q=foo`` is whitelisted verbatim.
 GH_SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._~/%?&=:+,-]+$")
+_CODE_SEARCH_REPO = re.compile(r"repo:([a-z0-9][a-z0-9-]*/[a-z0-9_.-]+)", re.IGNORECASE | re.ASCII)
+_CODE_SEARCH_WORD = r'(?:[A-Za-z0-9_./@#+*-]+|"[A-Za-z0-9_./@#+* -]+")'
+_CODE_SEARCH_FILTER = re.compile(r"(?:extension|filename|in|language|path|size):[A-Za-z0-9_./@#+*<>=-]+")
 GH_DENY_SUBSTRINGS = (
     "/actions/secrets",
     "/dependabot/secrets",
@@ -66,7 +69,6 @@ GH_DENY_SUBSTRINGS = (
 GH_API_ALLOWED_PREFIXES = (
     "/repos/",
     "/issues/",
-    "/search/",
     "/releases/",
     "/git/",
 )
@@ -124,12 +126,18 @@ def gh_argv(args: list) -> list:
 def _validate_endpoint(endpoint, allowed_repos, current_repo):
     """Run the cross-backend security checks against a tool-supplied endpoint.
 
-    Returns ``(full_path, repo_key)`` on success, or ``{"error": ...}``. The
+    Returns ``{"full_path": ..., "repo_key": ...}`` on success, or ``{"error": ...}``. The
     caller is responsible for picking the host and issuing the request —
     this function makes the security decisions for **both** backends.
     """
     if not GH_SAFE_PATH_RE.match(endpoint or ""):
         return {"error": "Endpoint contains disallowed characters"}
+
+    path = endpoint.partition("?")[0].removeprefix("/")
+    if path == "search/code":
+        return _validate_code_search(endpoint, allowed_repos, current_repo)
+    if path.startswith("search/"):
+        return {"error": "Only repository-scoped search/code is supported"}
 
     parts = (endpoint or "").strip("/").split("/")
     if len(parts) < 2:
@@ -170,6 +178,45 @@ def _validate_endpoint(endpoint, allowed_repos, current_repo):
     return {"full_path": full_path, "repo_key": repo_key}
 
 
+def _validate_code_search(endpoint, allowed_repos, current_repo):
+    """Authorize a single positive repository scope for legacy GitHub code search."""
+    invalid = {"error": "Code search not allowed without one unquoted repo:owner/name and search terms"}
+    if not GH_SAFE_PATH_RE.fullmatch(endpoint):
+        return invalid
+    try:
+        pairs = parse_qsl(endpoint.partition("?")[2], strict_parsing=True, errors="strict", max_num_fields=3)
+    except ValueError:
+        return invalid
+    params = dict(pairs)
+    if len(params) != len(pairs) or set(params) - {"q", "page", "per_page"}:
+        return invalid
+    for key in params.keys() - {"q"}:
+        if not re.fullmatch(r"[1-9][0-9]{0,2}", params[key]):
+            return {"error": "Code search pagination requires positive page and per_page integers"}
+    query = params.get("q", "").strip(" ")
+    if not re.fullmatch(r'(?:[^\s"\\]+|"[^"\\]+")(?: +(?:[^\s"\\]+|"[^"\\]+"))*', query):
+        return invalid
+    repos, terms = [], []
+    for token in re.findall(r'"[^"]+"|[^ ]+', query):
+        repo_match = _CODE_SEARCH_REPO.fullmatch(token)
+        if repo_match:
+            repos.append(repo_match[1].lower())
+        elif token.upper() in {"AND", "OR", "NOT"}:
+            return invalid
+        elif _CODE_SEARCH_FILTER.fullmatch(token) or re.fullmatch(_CODE_SEARCH_WORD, token):
+            terms.append(token)
+        else:
+            return invalid
+    if len(repos) != 1 or not terms or repos[0].split("/")[1] in {".", ".."}:
+        return invalid
+    repo = repos[0]
+    allowed = {value.lower() for value in (allowed_repos or ())}
+    if repo != (current_repo or "").lower() and "*" not in allowed and repo not in allowed:
+        return {"error": f"Repo not allowed: {repo}"}
+    params["q"] = " ".join((f"repo:{repo}", *terms))
+    return {"full_path": "/search/code?" + urlencode(params), "repo_key": repo}
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -180,6 +227,8 @@ def gh_raw_file(endpoint, allowed_repos, request_timeout, max_bytes):
     validated = _validate_endpoint(endpoint, allowed_repos, "")
     if validated.get("error"):
         return validated
+    if validated["full_path"].startswith("/search/"):
+        return {"error": "Raw remote-file retrieval requires a repository file endpoint"}
     if resolve_platform() != "github":
         return {"error": "Raw remote-file retrieval is only supported on GitHub"}
     token = os.getenv("GH_TOKEN") or os.getenv("GITHUB_TOKEN", "")
@@ -252,10 +301,8 @@ def _forgejo_translate(full_path, repo_key):
     """
     repos = f"/repos/{repo_key}"
     if not full_path.startswith(repos):
-        # The allowed-prefix list also includes /search/ and /git/ at the
+        # The allowed-prefix list also includes /git/ at the
         # root (no repo segment). Those are handled below.
-        if full_path.startswith("/search/"):
-            return f"/api/v1{full_path}"
         if full_path.startswith("/releases/"):
             # /releases/owner/repo/tags  →  /api/v1/repos/owner/repo/releases/tags
             tail = full_path[len("/releases/"):]
@@ -381,5 +428,7 @@ def gh_api(endpoint, allowed_repos, current_repo, request_timeout=25):
 
     platform = resolve_platform()
     if platform == "forgejo":
+        if full_path.startswith("/search/code?"):
+            return {"error": "GitHub code search is not supported on PLATFORM=forgejo"}
         return _gh_api_forgejo(full_path, repo_key, request_timeout)
     return _gh_api_github(full_path, request_timeout)

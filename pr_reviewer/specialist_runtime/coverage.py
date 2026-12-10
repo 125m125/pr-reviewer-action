@@ -916,7 +916,7 @@ def reconcile_wave(
                 continue
             if _group_scoped(obligation):
                 assignment = assignment_by_id[ownership.assignment_id]
-                split_group = obligation.origin == "component" and (
+                split_group = obligation.follows_owner_paths and (
                     ownership.assignment_id in split_assignment_ids or getattr(assignment, "parent_assignment_id", None)
                 )
                 if split_group:

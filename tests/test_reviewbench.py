@@ -1,0 +1,213 @@
+import json
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import reviewbench, reviewbench_batch
+
+
+def test_export_retains_unanchored_findings_and_accepts_empty_review(tmp_path):
+    pr = {"repo": "https://github.com/acme/example", "pr_number": 1,
+          "base": "a" * 40, "head": "b" * 40}
+    output = tmp_path / "findings.json"
+    notes = [
+        {"file": "src/main.py", "start_line": 1, "line": 2, "message": "The count is off by one."},
+        {"file": "src/main.py", "line": None, "message": "The migration is incomplete."},
+        {"file": "src/deleted.py", "line": 1, "message": "The old API was removed."},
+    ]
+    reviewbench.export_findings(output, pr, "reviewer", notes, {"src/main.py": 3})
+    assert json.loads(output.read_text())["findings"] == [{
+        "file": "src/main.py", "start_line": 1, "end_line": 2,
+        "message": "The count is off by one.", "producer": "reviewer",
+    }]
+    assert json.loads((tmp_path / "unscored-findings.json").read_text()) == notes[1:]
+
+    reviewbench.export_findings(output, pr, "reviewer", [], {})
+    assert json.loads(output.read_text())["findings"] == []
+
+
+def test_snapshot_rejects_mismatched_metadata_before_review(tmp_path):
+    metadata = tmp_path / "pr.json"
+    metadata.write_text(json.dumps({"nwo": "acme/example", "pr_number": 1,
+                                    "base": "a" * 40, "head": "b" * 40}))
+    with pytest.raises(ValueError, match="metadata disagrees"):
+        reviewbench.load_case({"RB_PR_JSON": str(metadata), "RB_NWO": "acme/example",
+                               "RB_PR_NUMBER": "1", "RB_BASE": "a" * 40, "RB_HEAD": "c" * 40})
+
+
+def test_tool_audit_keeps_denied_targets_without_credentials(tmp_path):
+    audit = tmp_path / "tool-audit.jsonl"
+    record = reviewbench.make_tool_audit(audit)
+    record("review-1", "web_fetch", {"url": "https://user:password@example.org/docs?token=private"}, "errors",
+           stage="tool_conversation", returned_content=False)
+    record("review-1", "web_fetch", {"url": "https://go.dev/doc/"}, "successful",
+           stage="tool_conversation", returned_content=True)
+    record("review-1", "web_fetch", {"url": "https://["}, "rejected",
+           stage="tool_conversation", returned_content=False)
+    denied, allowed, malformed = [json.loads(row) for row in audit.read_text().splitlines()]
+    assert denied["target"]["url"].startswith("https://example.org/docs")
+    assert "private" not in denied["target"]["url"]
+    assert not denied["returned_content"]
+    assert allowed["returned_content"]
+    assert malformed["target"] == {"url": "[invalid target]"}
+
+
+def test_search_can_be_enabled_by_the_reviewbench_operator(tmp_path):
+    from pr_reviewer.conversation import web_tool_schemas
+    from pr_reviewer.specialist_runtime.policy import load_review_policy
+    from pr_reviewer.specialist_runtime.web_evidence import SourcePolicy
+
+    env = {"RB_NWO": "acme/example", "RB_MODEL_BASE_URL": "http://model/v1", "RB_CONFIG_MODEL": "test"}
+    policy = SourcePolicy.from_review_policy(load_review_policy(reviewbench.POLICY))
+    for settings, expected in (
+        ({}, False),
+        ({"SEARCH_URL": "http://host.docker.internal:8888/search", "ALLOW_PRIVATE_SEARCH_URL": "true"}, True),
+    ):
+        config = reviewbench.review_config({**env, **settings}, tmp_path, tmp_path, "a" * 40)
+        catalog = web_tool_schemas(config.search_url, policy, config.allow_private_search_url)
+        assert any(tool["name"] == "web_search" for tool in catalog) is expected
+
+
+def test_search_sources_are_allowlisted_narrowly():
+    from pr_reviewer.specialist_runtime.policy import load_review_policy
+    from pr_reviewer.specialist_runtime.web_evidence import SourcePolicy
+
+    policy = SourcePolicy.from_review_policy(load_review_policy(reviewbench.POLICY))
+    for host in ("sqlite.org", "www.sqlite.org"):
+        assert policy.classify(f"https://{host}/wal.html").approved
+        assert policy.classify(f"https://{host}/walformat.html").approved
+        assert not policy.classify(f"https://{host}/download.html").approved
+    base = "https://nodejs.org/download/release/v20.1.0"
+    assert policy.classify(f"{base}/docs/api/diagnostics_channel.html").approved
+    assert not policy.classify(f"{base}/SHASUMS256.txt").approved
+
+
+def test_full_source_policy_adds_only_the_curated_doc_paths(tmp_path):
+    from pr_reviewer.specialist_runtime.policy import load_review_policy
+    from pr_reviewer.specialist_runtime.web_evidence import SourcePolicy
+
+    baseline = SourcePolicy.from_review_policy(load_review_policy(reviewbench.source_policy_file({}, tmp_path)))
+    full_file = reviewbench.source_policy_file({"RB_SOURCE_POLICY": "full"}, tmp_path)
+    full = SourcePolicy.from_review_policy(load_review_policy(full_file))
+    for url in (
+        "https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api",
+        "https://docs.github.com/en/rest/pulls/pulls",
+        "https://livewire.laravel.com/docs/3.x/navigate",
+        "https://livewire.laravel.com/docs/4.x/upgrading",
+        "https://learn.microsoft.com/en-us/windows/package-manager/package/manifest",
+        "https://pkg.go.dev/github.com/cli/go-gh/v2@v2.13.0/pkg/api",
+    ):
+        assert not baseline.classify(url).approved
+        assert full.classify(url).approved
+    assert full.classify("https://sqlite.org/wal.html").approved
+    assert not full.classify("https://docs.github.com/en/get-started").approved
+    assert not full.classify("https://livewire.laravel.com/").approved
+    assert not full.classify("https://aka.ms/winget-manifest.installer.1.12.0.schema.json").approved
+    with pytest.raises(ValueError, match="source policy"):
+        reviewbench.source_policy_file({"RB_SOURCE_POLICY": "other"}, tmp_path)
+
+
+@pytest.mark.parametrize("shutdown_after_run", [False, True])
+def test_batch_records_and_forwards_the_per_case_review_deadline(tmp_path, monkeypatch, shutdown_after_run):
+    manifest = tmp_path / "corpus/test/test.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps([{
+        "nwo": "acme/example", "pr_number": 1, "base": "a" * 40, "head": "b" * 40, "title": "Test",
+    }]), encoding="utf-8")
+    output = tmp_path / "run"
+    output.mkdir()
+    shutdown_events = []
+
+    @contextmanager
+    def stay_awake():
+        shutdown_events.append("hold")
+        try:
+            yield
+        finally:
+            shutdown_events.append("release")
+
+    def finish(config):
+        assert config["shutdown_after_run"] is True
+        summary = json.loads((output / "summary.json").read_bytes())
+        assert summary["status"] == "finished_with_failures"
+        shutdown_events.append("shutdown")
+
+    monkeypatch.setattr(reviewbench_batch, "stay_awake", stay_awake)
+    monkeypatch.setattr(reviewbench_batch, "finish", finish)
+    monkeypatch.setattr(reviewbench_batch, "prompt_token", lambda: "dummy-token")
+    monkeypatch.setattr(reviewbench_batch.subprocess, "check_output", lambda *a, **k: "/test/try-agent.sh")
+    calls = []
+
+    def run(argv, *, env, **kwargs):
+        calls.append(argv)
+        assert env["GH_TOKEN"] == "dummy-token"
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(reviewbench_batch.subprocess, "run", run)
+    assert reviewbench_batch.batch(
+        tmp_path, output, [0], "Ubuntu", review_deadline_minutes=55, shutdown_after_run=shutdown_after_run,
+    ) == 1
+    assert shutdown_events == (["hold", "shutdown", "release"] if shutdown_after_run else ["hold", "release"])
+    assert "SPECIALIST_REVIEW_DEADLINE_SEC=3300" in calls[0]
+    repo_arg = next(arg for arg in calls[0] if arg.startswith("TOOL_ALLOWED_GH_API_REPOS="))
+    assert {"dotnet/dotnet-docker", "wandb/wandb"} <= set(repo_arg.split("=", 1)[1].split(","))
+    assert "RB_SOURCE_POLICY=baseline" in calls[0]
+    assert "cli/go-gh" not in repo_arg
+    assert "dummy-token" not in calls[0]
+    summary = json.loads((output / "summary.json").read_bytes())
+    assert summary["review_deadline_seconds"] == 3300
+    assert summary["source_policy"] == "baseline"
+    assert summary["cases"][0]["status"] == "failed"
+
+
+def test_full_batch_keeps_completed_findings_when_cancelled(tmp_path, monkeypatch):
+    manifest = tmp_path / "corpus/test/test.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps([
+        {"nwo": "acme/example", "pr_number": index + 1, "base": "a" * 40, "head": "b" * 40,
+         "title": "Test", "lines_added": size, "lines_removed": 0, "files_changed": 1}
+        for index, size in enumerate((300, 10, 100))
+    ]), encoding="utf-8")
+    output = tmp_path / "run"
+    output.mkdir()
+    monkeypatch.setattr(reviewbench_batch, "stay_awake", nullcontext)
+    monkeypatch.setattr(reviewbench_batch, "finish", lambda config: pytest.fail("shutdown after cancellation"))
+    monkeypatch.setattr(reviewbench_batch, "prompt_token", lambda: "dummy-token")
+    monkeypatch.setattr(reviewbench_batch.subprocess, "check_output", lambda *a, **k: "/test/try-agent.sh")
+    cases = []
+    stopped = []
+
+    def run(argv, **kwargs):
+        if "--pr" not in argv:
+            stopped.append(argv)
+            return SimpleNamespace(returncode=0)
+        index = int(argv[argv.index("--pr") + 1])
+        cases.append(index)
+        assert "RB_SOURCE_POLICY=full" in argv
+        repo_arg = next(arg for arg in argv if arg.startswith("TOOL_ALLOWED_GH_API_REPOS="))
+        assert {"cli/go-gh", "microsoft/winget-cli", "contributor-assistant/github-action"} <= set(
+            repo_arg.split("=", 1)[1].split(",")
+        )
+        if index == 2:
+            raise KeyboardInterrupt
+        attempt = Path(argv[argv.index("--cd") + 1])
+        candidate = attempt / "findings" / "acme_example_2-bbbbbbbb.json"
+        candidate.parent.mkdir()
+        candidate.write_text(json.dumps({"findings": []}), encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(reviewbench_batch.subprocess, "run", run)
+    assert reviewbench_batch.batch(
+        tmp_path, output, None, "Ubuntu", review_deadline_minutes=120, shutdown_after_run=True,
+    ) == 130
+    assert cases == [1, 2]
+    assert len(stopped) == 1
+    assert (output / "findings/acme_example_2-bbbbbbbb.json").is_file()
+    summary = json.loads((output / "summary.json").read_bytes())
+    assert summary["status"] == "cancelled"
+    assert summary["source_policy"] == "full"
+    assert [(row["index"], row["status"]) for row in summary["cases"]] == [
+        (1, "complete"), (2, "cancelled"), (0, "pending"),
+    ]

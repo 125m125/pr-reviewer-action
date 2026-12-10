@@ -28,6 +28,40 @@ from pr_reviewer.specialist_runtime.types import (
 CHANGED_FILES = ("src/store.py",)
 
 
+def test_project_policy_suggestions_are_bounded_unanchored_advice():
+    from pr_reviewer.github_review_notes import normalize_note
+
+    notes = build_review_notes(
+        AdjudicatedReview(), EvidenceStore(), obligations={}, changed_files=(
+            "packages/store/src/store.py", "packages/store-old/src/app.py",
+            "components/web/main.py", "components/api/main.py", "components/worker/main.py",
+        ),
+        policy_file=".github/custom-policy.json",
+        project_policy_suggestions=(
+            {"path_prefix": "../packages", "reason": "Not repository relative"},
+            {"path_prefix": "packages/*", "reason": "Only literal directory paths are accepted"},
+            {"path_prefix": "components/we", "reason": "Only descendant paths match"},
+            {"path_prefix": "packages/store", "reason": "Own manifest <script> and token=private"},
+            {"path_prefix": "packages/store", "reason": "Duplicate should be ignored"},
+            {"path_prefix": "components/web", "reason": "Web component"},
+            {"path_prefix": "components/api", "reason": "API component"},
+            {"path_prefix": "components/worker", "reason": "Fourth valid suggestion"},
+        ),
+    )
+    assert len(notes) == 3
+    assert all(note.kind is ReviewNoteKind.PROJECT_POLICY_SUGGESTION for note in notes)
+    assert all(not note.file and not note.severity for note in notes)
+    store = next(note for note in notes if "packages/store/**" in note.markdown)
+    assert ".github/custom-policy.json" in store.markdown
+    assert "Own manifest &lt;script&gt;" in store.markdown
+    assert "token=private" not in store.markdown
+    assert "Duplicate should be ignored" not in store.markdown
+    assert all("components/worker/**" not in note.markdown for note in notes)
+    published = normalize_note(store)
+    assert published.kind is store.kind and published.fingerprint == store.fingerprint
+    assert published.anchor is None and not published.actionable
+
+
 @pytest.mark.parametrize("contradiction", [False, True])
 def test_search_discovery_cannot_support_finding_even_when_critic_keeps_it(contradiction):
     store, source_id = _store()

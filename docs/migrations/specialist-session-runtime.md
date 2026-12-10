@@ -80,10 +80,11 @@ validation paths.
   Accepted requests join the lead queue; the parent retains substantive work.
   Queued or failed work remains incomplete, and children cannot delegate further.
   Evidence, candidate validation, deadline, and lifetime budgets stay shared.
-- The initial planner model call is removed. The change summarizer and follow-up
-  negotiator remain. The existing `specialist_planner_model`,
+- Configured ownership determines initial assignments. When changed paths fall
+  into the repository remainder, a bounded planner can propose path groups and
+  evidence questions for that scope. The existing `specialist_planner_model`,
   `specialist_planner_max_tokens`, and `specialist_planner_max_context_bytes`
-  still configure the change summarizer, not assignment transformations.
+  configure both the change summarizer and the remainder planner.
 - Web access is controlled by the validated policy's `sources` rules. A changed
   policy or allowlist is not trusted until validation succeeds; an invalid
   policy produces a constrained/degraded result rather than broader access.
@@ -241,7 +242,7 @@ Recipe `execution` now distinguishes integrated guidance from independent verifi
 | `coverage_rules` | Retain narrow mandatory triggers and risk tiers. | Important questions stay mandatory, but within owner work. |
 | `exclude` | Keep deliberate path/component/lens/recipe exclusions. | Exclusions suppress review work, not security or publishing guards. |
 | `generated_artifacts` | Keep `source_of_truth`, `generator_config`, `output_paths`. | These describe available generation evidence, not mandatory absent outputs. |
-| Initial planner configuration | No assignment-planner call; planner model/token/context inputs still bound the change summarizer. Remove obsolete planner tool-call tuning. | No redundant planning LLM; no misleading claim that these shared inputs are all inert. |
+| Initial planner configuration | Planner model, token, and context inputs bound the change summarizer and remainder planner. The planner gets bounded excerpts from unowned changes and metadata for known components. | Configured ownership stays deterministic. The remainder planner can propose path groups, evidence questions, and advisory component suggestions. |
 | Session/turn/tool/deadline configuration | Keep existing measured settings initially; evaluator and delegation use these limits too. | No new budget knobs or free child/evaluator allowance. |
 | `sources`, API repository allowlists, verdict and publishing policy | Preserve unchanged unless a separate access/publishing change is intended. | Ownership and hints never grant read or publication authority. |
 
@@ -570,6 +571,13 @@ not need to be repeated in checkpoints.
 | `specialists_evaluate` | Writes the same artifacts but intentionally does not publish a review. |
 
 ## Troubleshooting
+
+The remainder planner's groups must cover every remainder path and fit the
+existing session budget. Relevant fallback checks still cover tests, build and
+configuration changes, caller compatibility, or data migrations when the
+planner cannot propose a plan. Project policy suggestions in detailed review
+notes propose component ownership for a tracked package subtree. Maintainers
+can apply the suggestion in the configured policy file.
 
 Source-access notes include optional, copyable authorization additions for human
 review. Website requests suggest one narrowly scoped `sources` entry in the

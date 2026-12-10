@@ -1,6 +1,5 @@
 {
   "pull_request": "https://github.com/125m125/movieHRdb/pull/1234",
-  "checkout": "../../movieHRdb",
   "output_dir": "../competition-results",
   "shutdown_after_run": false,
   "inputs": {
