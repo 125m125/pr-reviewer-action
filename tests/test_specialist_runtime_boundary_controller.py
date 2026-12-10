@@ -7,10 +7,83 @@ from pr_reviewer.specialist_runtime.controller import ReviewController, _RunStat
 from pr_reviewer.specialist_runtime.coverage import CoverageLedger, derive_obligations
 from pr_reviewer.specialist_runtime.events import EventJournal
 from pr_reviewer.specialist_runtime.evidence import EvidenceStore, EvidenceProvenance
+from pr_reviewer.specialist_runtime.investigations import BoundaryCrossing
 from pr_reviewer.specialist_runtime.obligation_assessment import ObligationAssessment, ObligationDisposition
 from pr_reviewer.specialist_runtime.policy import parse_review_policy
 from pr_reviewer.specialist_runtime.types import ObligationStatus, SessionCheckpoint, SessionState
 from types import SimpleNamespace
+
+
+def test_missing_crossing_side_queues_one_question_for_its_component(tmp_path):
+    policy = parse_review_policy({
+        "version": 3,
+        "components": [{"id": "a", "paths": ["a/**"]}, {"id": "b", "paths": ["b/**"]}],
+        "boundaries": [{"id": "api", "participants": ["a", "b"], "contract_paths": ["contract.json"],
+                        "contract_change_owner": "a", "objective": "Request IDs agree",
+                        "endpoint_paths": {"a": ["a/**"], "b": ["b/**"]}}],
+    })
+    paths = ("a/send.py", "b/read.py")
+    inputs = replace(_inputs(tmp_path), policy=policy, changed_files=paths, topology={
+        "changed_files": list(paths),
+        "components": [{"id": owner, "changed_files": [path]} for owner, path in zip(("a", "b"), paths)],
+    })
+    obligations = derive_obligations(inputs.topology, {}, policy)
+    state = _RunState(
+        inputs, EventJournal(), RunDeadline(0, 100, inputs.config.phase_shares), EvidenceStore(),
+        obligations=obligations, coverage=CoverageLedger(obligations),
+    )
+    controller = ReviewController(clock=lambda: 0, artifact_output_root=tmp_path)
+    state.assignments = {item.id: item for item in controller._plan(state).assignments}
+    owners = {item.owner_component_id: item.id for item in state.assignments.values()}
+    witness = state.evidence.add_tool_result(
+        session_id="a", tool="read_file", arguments={"path": paths[0]},
+        result={"status": "ok", "content": "encode(request.id)"},
+        provenance=EvidenceProvenance(head_sha=inputs.head_sha),
+    )
+    state.investigations.open(
+        owners["a"], question="Does request identity cross the API?", next_action="Read encoder",
+        affected_paths=(paths[0],), evidence_ids=(witness.id,),
+        boundary_crossings=(BoundaryCrossing("api", "request.id", "a"),),
+    )
+
+    controller._evaluate_boundaries(state)
+    controller._evaluate_boundaries(state)
+    original, gap = state.investigations.snapshot().investigations
+    assert original.status == "open"
+    assert gap.owner_assignment_id == owners["b"]
+    assert gap.affected_paths == (paths[1],)
+    assert "request.id" in gap.question
+    assert gap.boundary_crossings == (BoundaryCrossing("api", "request.id", "b"),)
+    assert "boundary:api" not in state.investigation_leads
+
+    def retain(path, content):
+        return state.evidence.add_tool_result(
+            session_id="source", tool="read_file", arguments={"path": path, "start_line": 5},
+            result={"status": "ok", "content": content},
+            provenance=EvidenceProvenance(head_sha=inputs.head_sha),
+        )
+
+    retain("contract.json", '{"other_id":"string"}')
+    for participant, path in zip(("a", "b"), paths):
+        witness = retain(path, "preserve(other_id)")
+        state.investigations.open(
+            owners[participant], question="What is the other ID?", next_action="Read its definition",
+            affected_paths=(path,), evidence_ids=(witness.id,),
+            boundary_crossings=(BoundaryCrossing("api", "other.id", participant),),
+        )
+    evaluated = []
+
+    def evaluate(request):
+        packet = request.context
+        evaluated.append(packet["interactions"][0]["interaction"])
+        return {"question": packet["question"], "outcome": "supported", "reason": "Both sides preserve the other ID.",
+                "evidence_ids": list(packet["source_evidence_ids"])}
+
+    controller.boundary_evaluator = evaluate
+    controller._evaluate_boundaries(state)
+    controller._evaluate_boundaries(state)
+    assert evaluated == ["other.id"]
+    assert state.boundary_evaluations["api"].outcome == "insufficient_evidence"
 
 
 def test_boundary_followup_includes_lead_causal_path_outside_participant_scope(tmp_path):

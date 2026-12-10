@@ -61,6 +61,12 @@ def test_exhausted_attempt_does_not_consume_sibling_or_reopen_by_rephrasing():
     with pytest.raises(ValueError, match="new evidence"):
         ledger.update("owner", first.investigation_id, exhausted.revision, status="open",
                       next_action=updated.next_action)
+    resumed = ledger.update(
+        "owner", first.investigation_id, exhausted.revision, status="open",
+        next_action="Inspect docs/retry.md for the documented caller.", supporting_paths=("docs/retry.md",),
+    )
+    assert ledger.eligible(resumed)
+
 
 
 def test_failed_handoff_releases_the_claim_and_restores_ownership():

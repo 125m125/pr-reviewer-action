@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -8,6 +9,7 @@ from pr_reviewer.specialist_runtime.boundary_evaluation import (
     validate_boundary_evaluation,
 )
 from pr_reviewer.specialist_runtime.evidence import EvidenceProvenance, EvidenceStore
+from pr_reviewer.specialist_runtime.investigations import BoundaryCrossing, InvestigationLedger
 from pr_reviewer.specialist_runtime.obligation_assessment import (
     ObligationAssessment,
     ObligationDisposition,
@@ -274,6 +276,61 @@ def _assessment(obligation_id, evidence_id, *, disposition=ObligationDisposition
         evidence_ids=(evidence_id,),
         assessment_version=version,
     )
+
+
+def test_boundary_packets_keep_distinct_interactions_and_both_sides_of_a_conflict():
+    store = EvidenceStore()
+    schema = _record(store, path="contracts/message.proto", content="string showId = 1;")
+    producer = _record(store, path="backend/send.py", content="showId = show.database_id")
+    consumer = _record(store, path="worker/read.py", content="load_external(showId)", contradicts=(producer.id,))
+    other = _record(store, path="backend/delete.py", content="deleteId = request.id")
+    ledger = InvestigationLedger(HEAD_SHA)
+    for interaction, owner, evidence in (
+        ("show request ID", "backend", producer),
+        ("show request ID", "worker", consumer),
+        ("delete request ID", "backend", other),
+    ):
+        ledger.open(
+            owner, question=f"Does {interaction} retain identity?", next_action="Inspect caller",
+            affected_paths=(evidence.source_path,), evidence_ids=(evidence.id,),
+            boundary_crossings=(BoundaryCrossing(_boundary().id, interaction, owner),),
+        )
+    args = (
+        _boundary(), (_assessment("backend", producer.id), _assessment("worker", consumer.id)), store.snapshot(),
+    )
+    packet = build_boundary_context(*args, max_bytes=20_000, expected_head_sha=HEAD_SHA,
+                                    investigations=ledger.snapshot().investigations)
+    groups = {item["interaction"]: item for item in packet["interactions"]}
+    assert groups["show request ID"]["participant_evidence_ids"] == {
+        "backend": [producer.id], "worker": [consumer.id],
+    }
+    assert groups["delete request ID"]["missing_participants"] == ["worker"]
+    assert {item["id"] for item in packet["evidence"]} == {schema.id, producer.id, consumer.id, other.id}
+    assert packet["incomplete"]
+    first = ledger.get("I1")
+    ledger.update("backend", "I1", first.revision, status="answered", conclusion="Local path verified.")
+    after = build_boundary_context(*args, max_bytes=20_000, expected_head_sha=HEAD_SHA,
+                                    investigations=ledger.snapshot().investigations)
+    assert after["input_fingerprint"] == packet["input_fingerprint"]
+
+
+def test_shared_contract_read_alone_cannot_prove_both_sides_of_an_interaction():
+    policy = replace(_boundary(), endpoint_paths={"backend": ("contracts/**",), "worker": ("contracts/**",)})
+    store = EvidenceStore()
+    schema = _record(store, path="contracts/message.proto", content="string showId = 1;")
+    ledger = InvestigationLedger(HEAD_SHA)
+    ledger.open(
+        "", question="Do both endpoints use the contract?", next_action="Inspect endpoints",
+        affected_paths=("contracts/message.proto",), evidence_ids=(schema.id,),
+        boundary_crossings=tuple(BoundaryCrossing(policy.id, "show.id", owner) for owner in policy.participants),
+    )
+    context = build_boundary_context(
+        policy, (), store.snapshot(), investigations=ledger.snapshot().investigations,
+        max_bytes=20_000, expected_head_sha=HEAD_SHA,
+    )
+    assert context["incomplete"]
+    assert context["interactions"][0]["missing_participants"] == list(policy.participants)
+    assert context["contract_evidence_ids"] == [schema.id]
 
 
 def test_partial_boundary_assessment_does_not_request_source_already_retained():

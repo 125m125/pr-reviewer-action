@@ -111,6 +111,8 @@ _ROLE_SYSTEM = {
         "followup_kind (none, repository_evidence, or maintainer_decision), missing_fact, and "
         "suggested_investigation. For supported or incompatible, copy at least one short evidence "
         "handle from each participant_evidence_ids group and from contract_evidence_ids when non-empty. "
+        "When interactions are listed, compare each independently and cite the source for every "
+        "participant in each interaction. Preserve contradictory source on both sides. "
         "A handle can satisfy more than one group only when it appears in each group. "
         "Use incompatible when the complete packet proves an observable mismatch with the contract, "
         "even if author intent is unknown. Use potential_contradiction only for a suspected "

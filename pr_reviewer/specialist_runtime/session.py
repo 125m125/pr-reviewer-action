@@ -204,8 +204,9 @@ _CANDIDATE_DRAFT_PROPERTIES: dict[str, Any] = {
     "consequence_support": _CONSEQUENCE_SUPPORT_SCHEMA,
     "user_visible_consequence": {"type": "string"},
     "manual_validation": {"type": "string"},
+    "investigation_id": {"type": "string", "description": "Optional owned investigation I#."},
 }
-_CANDIDATE_DRAFT_REQUIRED = tuple(_CANDIDATE_DRAFT_PROPERTIES)
+_CANDIDATE_DRAFT_REQUIRED = tuple(key for key in _CANDIDATE_DRAFT_PROPERTIES if key != "investigation_id")
 _CANDIDATE_DRAFT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": _CANDIDATE_DRAFT_PROPERTIES,
@@ -492,7 +493,8 @@ _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
         "Keep a concrete review question across checkpoints or hand it to the scheduler. "
         "Open with question, affected_paths and next_action. Use targets to link any assigned obligations. "
         "Update using the I# and revision from the last receipt. To answer or block a "
-        "question, supply status, conclusion, and any retained evidence_ids."
+        "question, supply status, conclusion, and any retained evidence_ids. "
+        "To list your questions, call with just list_after (empty for the first page)."
     ),
     "parameters": {
         "type": "object",
@@ -500,11 +502,20 @@ _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
         "properties": {
             "investigation_id": {"type": "string"},
             "revision": {"type": "integer"},
+            "list_after": {"type": "string"},
             "question": {"type": "string"},
             "affected_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
             "supporting_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
             "targets": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
             "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+            "boundary_crossings": {
+                "type": "array", "maxItems": 8, "items": {
+                    "type": "object", "additionalProperties": False,
+                    "properties": {"boundary_id": {"type": "string"}, "interaction": {"type": "string"}},
+                    "required": ["boundary_id", "interaction"],
+                },
+                "description": "Use a declared boundary ID and identify the concrete shared endpoint, field, or call.",
+            },
             "next_action": {"type": "string"},
             "status": {"type": "string", "enum": ["open", "answered", "blocked", "exhausted"]},
             "conclusion": {"type": "string"},
@@ -623,6 +634,7 @@ _CHECKPOINT_SCHEMA: dict[str, Any] = {
                     "consequence_support": _CONSEQUENCE_SUPPORT_SCHEMA,
                     "user_visible_consequence": {"type": "string", "maxLength": 300},
                     "manual_validation": {"type": "string", "maxLength": 300},
+                    "investigation_id": {"type": "string"},
                 },
                 "required": [
                     "claim", "affected_location",
@@ -2008,11 +2020,19 @@ class SpecialistSession:
                     and not getattr(self.assignment, "investigation_leads", ()),
                 )
 
-    def _investigation_memory(self) -> list[dict[str, object]]:
+    def _investigation_memory(self, *, after: str | None = None) -> list[dict[str, object]]:
         if self._investigation_view is None:
             return []
-        latest = tuple(reversed(self._investigation_view()))
-        ordered = sorted(latest, key=lambda item: item.status != "open")
+        records = self._investigation_view()
+        if after is None:
+            ordered = sorted(reversed(records), key=lambda item: item.status != "open")
+        elif not after:
+            ordered = records
+        else:
+            cursor = next((index for index, item in enumerate(records) if item.investigation_id == after), None)
+            if cursor is None:
+                raise ValueError("list_after must be an investigation ID from your previous page")
+            ordered = records[cursor + 1:]
         return [
             {
                 "investigation_id": record.investigation_id, "revision": record.revision,
@@ -2020,6 +2040,8 @@ class SpecialistSession:
                 "next_action": record.next_action[:240], "conclusion": record.conclusion[:240],
                 "evidence_ids": record.evidence_ids[-4:],
                 "affected_paths": tuple(path[:240] for path in record.affected_paths[:4]),
+                **({"boundary_crossings": [asdict(item) for item in record.boundary_crossings[:4]]}
+                   if record.boundary_crossings else {}),
             }
             for record in ordered[:8]
         ]
@@ -2029,11 +2051,18 @@ class SpecialistSession:
             self._add_tool_result(call_id, {"accepted": False, "reason": "Investigations are unavailable for this assignment."})
             return False
         self._reserve_tool_calls(1)
+        if "list_after" in arguments:
+            if set(arguments) != {"list_after"} or not isinstance(arguments["list_after"], str):
+                raise ValueError("To list investigations, supply only list_after")
+            self._add_tool_result(call_id, {
+                "accepted": True, "investigations": self._investigation_memory(after=arguments["list_after"]),
+            })
+            return False
         request = dict(arguments)
         if isinstance(request.get("targets"), list):
             request["targets"] = [
-                self.obligation_assessments.obligation_id(target) or target
-                for target in request["targets"] if isinstance(target, str)
+                (self.obligation_assessments.obligation_id(target) or target) if isinstance(target, str) else target
+                for target in request["targets"]
             ]
         if isinstance(request.get("evidence_ids"), list):
             retained = {record.id: record for record in self.evidence_store.snapshot().records}
@@ -2042,6 +2071,18 @@ class SpecialistSession:
             ]
         result = self._investigation_handler(request)
         self._add_tool_result(call_id, result)
+        if result.get("accepted") and result.get("status") in {"answered", "blocked", "exhausted"}:
+            investigation_id = result.get("investigation_id")
+            for lead_id in self._assigned_investigation_lead_ids:
+                lead = self._investigation_leads[lead_id]
+                if lead.investigation_id == investigation_id:
+                    self._investigation_lead_resolutions[lead_id] = LeadResolution(
+                        lead_id,
+                        InvestigationLeadStatus.RESOLVED_NO_ISSUE if result["status"] == "answered"
+                        else InvestigationLeadStatus.BLOCKED,
+                        _bounded_text(request.get("conclusion"), max_length=500),
+                        _tool_string_list(request.get("evidence_ids")),
+                    )
         return result.get("accepted") is True and not result.get("duplicate", False)
 
     def bind_delegation_request_handler(
@@ -2573,6 +2614,8 @@ class SpecialistSession:
             if (target := self.obligation_assessments.canonical_target(value))
         ]
         payload["candidate_id"] = self._candidate_target(candidate.candidate_id)
+        if candidate.investigation_id:
+            payload["investigation_id"] = candidate.investigation_id
         return payload
 
     def _checkpoint_prompt(
@@ -3502,7 +3545,7 @@ class SpecialistSession:
         if name == "update_investigation":
             try:
                 return self._execute_investigation_update(call_id, arguments)
-            except BudgetExhausted as exc:
+            except (BudgetExhausted, ValueError) as exc:
                 self._add_tool_result(call_id, {"accepted": False, "reason": str(exc)})
                 return False
         target = str(arguments.get("target") or "").strip()
@@ -6032,6 +6075,9 @@ class SpecialistSession:
                 not self.obligation_assessments.open_targets()
                 and not any(self._assessment_needs_followup_outcome(item)
                             for item in self.obligation_assessments.assessments())
+                and not (self._investigation_view and any(
+                    item.status == "open" and item.next_action for item in self._investigation_view()
+                ))
             )
             unfinished_corrections = any(
                 (item.kind, item.target) not in accepted_corrections
@@ -6072,6 +6118,10 @@ class SpecialistSession:
                 str(item) for item in self.obligation_assessments.assessments()
             ],
             "evidence_ids": sorted(checkpoint.evidence_ids),
+            "investigations": [
+                (item.investigation_id, item.status, item.evidence_ids, item.boundary_crossings)
+                for item in (self._investigation_view() if self._investigation_view else ())
+            ],
             "historical_assessments": [
                 (row["target"], row["assessment"]) for row in self._review_threads.assessments
             ],
@@ -6718,11 +6768,17 @@ class SpecialistSession:
             "affected_location", "causal_chain", "severity", "category",
             "supporting_evidence_ids", "contradicting_evidence_ids",
             "related_targets", "related_obligation_ids", "consequence_support",
-            "user_visible_consequence", "manual_validation",
+            "user_visible_consequence", "manual_validation", "investigation_id",
         }
         unsupported = sorted(set(value) - allowed)
         if unsupported:
             return None, "unsupported candidate fields: " + ", ".join(unsupported)
+        investigation_id = str(value.get("investigation_id") or "").strip()
+        if investigation_id and (
+            self._investigation_view is None
+            or not any(item.investigation_id == investigation_id for item in self._investigation_view())
+        ):
+            return None, "investigation_id must name an investigation owned by this assignment"
         candidate_id = _candidate_retention_id(value)
         claim = str(value.get("claim") or "").strip()
         affected_location = str(value.get("affected_location") or "").strip()
@@ -6830,6 +6886,7 @@ class SpecialistSession:
             contradicting_evidence_ids=contradicting,
             related_obligation_ids=resolved_obligations,
             investigation_lead_id=lead_id,
+            investigation_id=investigation_id,
             collector_session_id=self.session_id,
             model_identity=(
                 next(iter(model_identities)) if len(model_identities) == 1 else ""
@@ -7194,7 +7251,9 @@ class SpecialistSession:
             else checkpoint
         )
 
-    def apply_coverage_feedback(self, gaps: list[str] | tuple[str, ...], question: str = "") -> None:
+    def apply_coverage_feedback(
+        self, gaps: list[str] | tuple[str, ...], question: str = "", investigation_id: str = "",
+    ) -> None:
         """Append targeted controller gaps without replacing lifetime state."""
         if self._final_result is not None:
             return
@@ -7229,6 +7288,14 @@ class SpecialistSession:
                     " State the selected question's answer or blocker in the disposition reason. "
                     "Keep the obligation partial or unresolved if this answer does not establish full coverage."
                 )
+            if investigation_id and self._investigation_view is not None:
+                record = next((item for item in self._investigation_view()
+                               if item.investigation_id == investigation_id), None)
+                if record is not None:
+                    question_rule += (
+                        f" Update selected investigation {record.investigation_id}, revision {record.revision}, "
+                        "with the concrete answer, blocker, or new evidence. Record obligation coverage separately."
+                    )
             self._continuation_scope = (
                 " Continue only the latest controller-selected gaps: "
                 + json.dumps([target for value in normalized
@@ -7317,6 +7384,12 @@ class SpecialistSession:
             "resolve_investigation_lead. Once resolved, stop without tool calls so "
             "the controller can checkpoint."
         )
+        if lead.investigation_id:
+            completion = (
+                f"Use update_investigation on {lead.investigation_id} to record evidence, a new next action, or a conclusion. "
+                "Report any proven defect with report_candidate and link it to this investigation. "
+                "Once the question is answered or blocked, return control to the scheduler."
+            )
         self._continuation_scope = (
             " Continue only the controller-selected lead " + normalized_target
             + ": " + lead.summary + ". Next action: " + lead.next_action
@@ -7334,6 +7407,7 @@ class SpecialistSession:
             "other obligations or resubmit active candidates. Lead: "
             + json.dumps({
                 "target": normalized_target,
+                **({"investigation_id": lead.investigation_id} if lead.investigation_id else {}),
                 "summary": lead.summary,
                 "affected_paths": list(lead.affected_paths),
                 **({"supporting_paths": list(lead.supporting_paths)} if lead.supporting_paths else {}),
@@ -7925,6 +7999,11 @@ class SpecialistSession:
             evidence_id = str(arguments.get("evidence_id") or "").strip()
             return ("" if evidence_id in self._historical_evidence_ids
                     else "evidence was not shared for the current historical discussion")
+        if self._investigation_view is not None:
+            question = next((item for item in self._investigation_view() if item.investigation_id == target), None)
+            if question is not None:
+                return ("" if arguments.get("evidence_id") in question.evidence_ids
+                        else "evidence is not retained by this investigation")
         authorized_targets = set(self._assigned_obligation_ids())
         authorized_targets.update(self.obligation_assessments.handles())
         authorized_targets.update(self._candidate_statuses)

@@ -636,6 +636,7 @@ def test_controller_admits_and_explicitly_resolves_session_investigation_lead(tm
 
 
 def test_new_lead_assignment_keeps_supporting_paths_out_of_owned_diff_scope(tmp_path):
+    from pr_reviewer.specialist_runtime.evidence import EvidenceProvenance
     from pr_reviewer.specialist_runtime.negotiation import NegotiationAction
 
     controller = _controller(tmp_path)
@@ -643,9 +644,14 @@ def test_new_lead_assignment_keeps_supporting_paths_out_of_owned_diff_scope(tmp_
         inputs=_inputs(tmp_path), journal=EventJournal(),
         deadline=RunDeadline(0.0, 90.0, PhaseShares()), evidence=EvidenceStore(),
     )
+    guide = state.evidence.add_tool_result(
+        session_id="S1", tool="read_file", arguments={"path": "docs/DeveloperGuide.md"},
+        result={"status": "ok", "content": "The caller treats an empty result as a retry."},
+        provenance=EvidenceProvenance(head_sha=state.inputs.head_sha),
+    )
     lead = InvestigationLead(
         lead_id="lead:docs", summary="Compare the fallback with its documented contract.",
-        affected_paths=("src/worker.py",), evidence_ids=("evidence:1",),
+        affected_paths=("src/worker.py",), evidence_ids=(guide.id,),
         next_action="Read the documented fallback.", required_capability="repository",
         origin_session_id="S1", supporting_paths=("docs/DeveloperGuide.md",),
     )
@@ -660,6 +666,8 @@ def test_new_lead_assignment_keeps_supporting_paths_out_of_owned_diff_scope(tmp_
     assert followup.investigation_leads[0].supporting_paths == ("docs/DeveloperGuide.md",)
     assert followup.owned_changed_paths == ("src/worker.py",)
     assert followup.seed_paths == followup.boundary_paths == ("src/worker.py",)
+    _, retained = controller._followup_prior_work(state, followup, followup.investigation_leads[0])
+    assert retained.evidence_ids == (guide.id,)
 
 
 def test_handoff_focus_includes_only_blocked_investigation_leads(tmp_path):
@@ -3406,7 +3414,7 @@ def test_exhausted_question_does_not_skip_other_checks_on_the_same_obligation(tm
                     ObligationAssessment(
                         f"O{index}", item.id, terminal,
                         "The selected question could not be answered with retained evidence.",
-                        next_actions=(checks if self.calls == 1 else checks[:1])
+                        next_actions=(checks if self.calls == 1 else ("Re-read the empty-job dispatch logic.",))
                         if item.origin == "component" else (),
                         assessment_version=self.calls,
                     )
@@ -3435,6 +3443,7 @@ def test_exhausted_question_does_not_skip_other_checks_on_the_same_obligation(tm
 
     assert questions[:2] == list(checks)
     assert all(questions.count(check) == 1 for check in checks)
+    assert "Re-read the empty-job dispatch logic." not in questions
 
 
 @pytest.mark.parametrize("continuation_blocked", [False, True])

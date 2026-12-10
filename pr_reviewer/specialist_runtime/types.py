@@ -109,6 +109,7 @@ class InvestigationLead:
     last_evidence_delta: int = 0
     last_outcome: str = ""
     supporting_paths: tuple[str, ...] = ()
+    investigation_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -225,6 +226,7 @@ class CandidateFinding:
     contributor_candidate_ids: tuple[str, ...] = ()
     controller_root_fingerprint: str = ""
     investigation_lead_id: str = ""
+    investigation_id: str = ""
 
 
 @dataclass(frozen=True)

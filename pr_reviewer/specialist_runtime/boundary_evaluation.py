@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping
 
 from .evidence import EvidenceRecord, EvidenceSnapshot
+from .investigations import Investigation
 from .obligation_assessment import (
     ObligationAssessment, ObligationDisposition,
     boundary_changed_side_diff,
@@ -77,6 +78,8 @@ def build_boundary_context(
     change_scope: str = "",
     unaffected_diff_paths: Mapping[str, tuple[str, ...]] | None = None,
     contract_unchanged: bool = False,
+    investigations: Iterable[Investigation] = (),
+    interaction: str | None = None,
 ) -> dict:
     if not isinstance(boundary, BoundaryPolicy):
         raise TypeError("boundary must be a BoundaryPolicy")
@@ -110,6 +113,18 @@ def build_boundary_context(
         for _participant, assessment in relevant
         for evidence_id in assessment.evidence_ids
     }
+    crossing_evidence: dict[str, dict[str, set[str]]] = {}
+    for investigation in investigations:
+        for crossing in investigation.boundary_crossings:
+            if crossing.boundary_id != boundary.id or crossing.participant_id not in participants:
+                continue
+            if interaction is not None and interaction != crossing.interaction:
+                continue
+            group = crossing_evidence.setdefault(crossing.interaction, {})
+            group.setdefault(crossing.participant_id, set()).update(investigation.evidence_ids)
+    cited_ids.update(
+        evidence_id for group in crossing_evidence.values() for ids in group.values() for evidence_id in ids
+    )
     selected_ids = set(cited_ids)
     contract_records = tuple(
         record for record in evidence.records
@@ -179,6 +194,32 @@ def build_boundary_context(
         })
         for participant in participants
     }
+    interactions = []
+    for interaction_name, grouped in sorted(crossing_evidence.items()):
+        by_participant = {
+            participant: sorted(
+                evidence_id for evidence_id in grouped.get(participant, ())
+                if evidence_id in source_records and boundary_participant_source(
+                    source_records[evidence_id], boundary.endpoint_paths.get(participant, ()),
+                    boundary.contract_paths,
+                )
+            ) for participant in participants
+        }
+        shared_contract = {
+            evidence_id for group in by_participant.values() for evidence_id in group
+            if any(record.id == evidence_id for record in contract_records)
+            and sum(evidence_id in ids for ids in by_participant.values()) > 1
+        }
+        if shared_contract:
+            by_participant = {key: [item for item in ids if item not in shared_contract]
+                              for key, ids in by_participant.items()}
+        interactions.append({
+            "interaction": interaction_name,
+            "participant_evidence_ids": by_participant,
+            "missing_participants": [key for key, ids in by_participant.items() if not ids],
+        })
+        for participant, ids in by_participant.items():
+            participant_evidence[participant] = sorted(set(participant_evidence[participant]).union(ids))
     contradicted = {
         contradicted_id
         for record in source_records.values()
@@ -209,7 +250,10 @@ def build_boundary_context(
                 and set(assessment.evidence_ids).intersection(contradicted)
             )
         ]
-        if not usable:
+        covered_by_crossings = bool(interactions) and all(
+            item["participant_evidence_ids"][participant] for item in interactions
+        )
+        if not usable and not covered_by_crossings:
             missing.append(participant)
             if not participant_evidence[participant]:
                 diagnostics.append(f"missing usable source evidence for participant {participant}")
@@ -257,12 +301,16 @@ def build_boundary_context(
 
     # A changed-side non-impact review asks whether the unchanged contract is
     # reached at all, not whether new producer and consumer values agree.
-    changed_side_only = (contract_unchanged and not missing and any(changed_side_evidence.values())
+    changed_side_only = (not interactions and contract_unchanged and not missing and any(changed_side_evidence.values())
                          and all(item.disposition is ObligationDisposition.NOT_APPLICABLE for _, item in relevant))
     contract_missing = bool(boundary.contract_paths and not contract_evidence_ids and not changed_side_only)
     if contract_missing:
         diagnostics.append("missing usable source evidence for boundary contract")
         followups.append("Read only the relevant contract slice in " + ", ".join(boundary.contract_paths[:3]) + ".")
+    missing_interactions = [item for item in interactions if item["missing_participants"]]
+    for group in missing_interactions:
+        participants_missing = ", ".join(group["missing_participants"])
+        diagnostics.append(f"Interaction {group['interaction']} has no source evidence for {participants_missing}")
     configuration_only_gap = bool(mapping_gaps and not followups and not mixed_revisions)
 
     invalid_evidence = sorted(
@@ -278,7 +326,7 @@ def build_boundary_context(
     semantic = {
         "boundary": {
             "id": boundary.id,
-            "question": boundary.objective,
+            "question": (f"{boundary.objective} Interaction: {interaction}." if interaction else boundary.objective),
             "contract_paths": list(boundary.contract_paths),
             "participants": list(participants),
             "contract_change_owner": boundary.contract_change_owner,
@@ -292,6 +340,7 @@ def build_boundary_context(
         "changed_side_only": changed_side_only,
         "changed_side_evidence_ids": changed_side_evidence,
         "configuration_only_gap": configuration_only_gap,
+        **({"interactions": interactions} if interactions else {}),
     }
     fingerprint = "boundary:" + hashlib.sha256(
         _canonical_json(semantic).encode("utf-8")
@@ -299,7 +348,7 @@ def build_boundary_context(
     context = {
         "boundary_id": boundary.id,
         "boundary": semantic["boundary"],
-        "question": boundary.objective,
+        "question": semantic["boundary"]["question"],
         "change_scope": change_scope,
         "changed_side_evidence_ids": changed_side_evidence,
         "changed_side_only": changed_side_only,
@@ -311,7 +360,8 @@ def build_boundary_context(
         "contract_evidence_ids": contract_evidence_ids,
         "source_evidence_ids": sorted(source_records),
         "missing_participants": missing,
-        "incomplete": bool(missing or mixed_revisions or contract_missing),
+        **({"interactions": interactions} if interactions else {}),
+        "incomplete": bool(missing or mixed_revisions or contract_missing or missing_interactions),
         "diagnostics": diagnostics,
         "suggested_investigation": " ".join(followups),
         "input_fingerprint": fingerprint,
@@ -330,6 +380,11 @@ def build_boundary_context(
         context["participant_evidence_ids"] = {
             participant: [] for participant in participants
         }
+        if interactions:
+            context["interactions"] = [
+                {**item, "participant_evidence_ids": {participant: [] for participant in participants}}
+                for item in interactions
+            ]
         context["missing_participants"] = list(participants)
         context["incomplete"] = True
         context["configuration_only_gap"] = False
@@ -371,6 +426,11 @@ def validate_boundary_evaluation(
         participant_evidence = context.get("participant_evidence_ids", {})
         groups = {f"participant:{item}": tuple(participant_evidence.get(item, ()))
                   for item in context.get("required_participants", ())}
+        groups.update({
+            f"interaction:{row['interaction']}:participant:{participant}": tuple(ids)
+            for row in context.get("interactions", ())
+            for participant, ids in row["participant_evidence_ids"].items()
+        })
         if contract_ids := tuple(context.get("contract_evidence_ids", ())):
             groups["contract"] = contract_ids
     if not isinstance(raw_evidence_ids, list) or any(
@@ -407,12 +467,11 @@ def validate_boundary_evaluation(
         if not evidence_ids:
             raise BoundaryCitationError(f"{outcome} boundary evaluation requires source evidence citations", groups)
         cited = set(evidence_ids)
-        participant_evidence = context.get("participant_evidence_ids", {})
-        for participant in context.get("required_participants", ()):
-            if not cited.intersection(participant_evidence.get(participant, ())):
+        for group, allowed in groups.items():
+            if group != "contract" and not cited.intersection(allowed):
                 raise BoundaryCitationError(
-                    f"{outcome} boundary evaluation requires source evidence for "
-                    f"participant {participant}", groups, evidence_ids,
+                    f"{outcome} boundary evaluation requires source evidence for {group.replace(':', ' ')}",
+                    groups, evidence_ids,
                 )
         contract_ids = set(context.get("contract_evidence_ids", ()))
         if outcome == "incompatible" and context.get("changed_side_only") and not contract_ids:

@@ -4762,6 +4762,34 @@ def test_emergency_checkpoint_recovers_one_exploration_context_error():
     assert diagnostic["emergency_outcome"] == "checkpoint_succeeded"
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_report_candidate_can_link_a_question_without_changing_proof_admission(linked):
+    from pr_reviewer.specialist_runtime.investigations import InvestigationLedger
+
+    session = make_session(ScriptedGateway([]), tool_schemas=[{"name": "read_file"}])
+    ledger = InvestigationLedger("head")
+    work = ledger.open(session.assignment.assignment_id, question="How does the state escape?",
+                       next_action="Read caller", affected_paths=("a.py",))
+    session.bind_investigation_handler(lambda _request: {}, lambda: ledger.snapshot().investigations)
+    record = seed_successful_tool_exchange(session, call_id="read-state", path="a.py",
+                                           content="The changed branch returns the wrong state.")
+    draft = {
+        "claim": "The changed branch returns the wrong state.",
+        "affected_location": "a.py:4",
+        "causal_chain": "The changed state reaches invalid branch through the invalid return branch.",
+        "severity": "major", "supporting_evidence_ids": [record.id], "related_targets": ["O1"],
+        "consequence_support": reachable_consequence_support(outcome="The caller receives the wrong state."),
+        "user_visible_consequence": "The caller receives the wrong state.",
+        "manual_validation": "Run the state transition test.",
+    }
+    if linked:
+        draft["investigation_id"] = work.investigation_id
+    _, accepted = session._admit_candidate(draft)
+    assert accepted
+    assert session.candidate_findings[0].investigation_id == (work.investigation_id if linked else "")
+    assert ledger.get(work.investigation_id).status == "open"
+
+
 def test_report_candidate_rejection_returns_repair_hints_and_retains_lead():
     session = make_session(ScriptedGateway([]))
     session._execute_calls(({

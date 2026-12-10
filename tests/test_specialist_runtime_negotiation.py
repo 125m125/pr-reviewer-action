@@ -79,6 +79,33 @@ def test_negotiator_only_offers_unattempted_durable_questions_for_an_obligation(
     assert (action.investigation_id, action.action_revision) == (sibling.investigation_id, sibling.revision)
 
 
+def test_scoped_question_targets_its_own_session_when_an_obligation_is_split():
+    ledger = InvestigationLedger("head")
+    work = ledger.open("A2", question="Can the second handler replay?", next_action="Read second handler",
+                       affected_paths=("b.py",), obligation_ids=("OB1",),
+                       source_key=("obligation", "OB1", "read second handler", "b.py"))
+    lead = InvestigationLead(
+        work.investigation_id, work.question, work.affected_paths, (), work.next_action,
+        "none", "S2", kind="obligation_action", investigation_id=work.investigation_id,
+    )
+    state = replace(state_for(
+        covered=("OB2",),
+        assignments=(assignment("A1", ("OB1",)), assignment("A2", ("OB1",))),
+        session_ownership=(SessionOwnership("S1", "A1", ("OB1",)), SessionOwnership("S2", "A2", ("OB1",))),
+        resources=tuple(SessionResources(session_id, 5, 100, 5, allowed_diff_paths=(path,))
+                        for session_id, path in (("S1", "a.py"), ("S2", "b.py"))),
+        investigation_leads=(lead,),
+    ), investigations=(work,), eligible_investigation_ids=frozenset({work.investigation_id}))
+    targets = compact_negotiation_context(state)["targets"]
+    assert [item["handle"] for item in targets] == [work.investigation_id]
+    request = {"kind": "resume", "target": work.investigation_id,
+               "action_revision": work.revision, "reason": "Inspect the second handler."}
+    action, = validate_compact_negotiation(request, state).actions
+    assert action.session_id == "S2"
+    with pytest.raises(NegotiationError, match="action_revision"):
+        validate_compact_negotiation({**request, "action_revision": 9}, state)
+
+
 @pytest.mark.parametrize("local_route", [False, True])
 @pytest.mark.parametrize("access_request", [
     RepositoryAccessRequest(

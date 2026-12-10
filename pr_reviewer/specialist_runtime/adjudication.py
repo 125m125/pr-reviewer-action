@@ -101,6 +101,7 @@ class AcceptedFinding:
     user_visible_consequences: tuple[str, ...] = ()
     manual_validations: tuple[str, ...] = ()
     investigation_lead_id: str = ""
+    investigation_id: str = ""
 
     @property
     def affected_location(self) -> str:
@@ -1113,6 +1114,7 @@ def _candidate_from_accepted(value: AcceptedFinding | CandidateFinding) -> Candi
         contributor_candidate_ids=value.contributor_candidate_ids,
         controller_root_fingerprint=value.root_cause_fingerprint,
         investigation_lead_id=value.investigation_lead_id,
+        investigation_id=value.investigation_id,
     )
 
 
@@ -1238,6 +1240,7 @@ def _authorize(
             candidate.contributor_candidate_ids or (candidate.candidate_id,)
         ),
         investigation_lead_id=candidate.investigation_lead_id,
+        investigation_id=candidate.investigation_id,
     ), ""
 
 

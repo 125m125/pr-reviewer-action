@@ -5,6 +5,13 @@ from threading import RLock
 
 
 @dataclass(frozen=True)
+class BoundaryCrossing:
+    boundary_id: str
+    interaction: str
+    participant_id: str
+
+
+@dataclass(frozen=True)
 class Investigation:
     investigation_id: str
     revision: int
@@ -19,6 +26,7 @@ class Investigation:
     conclusion: str = ""
     source_key: tuple[str, ...] = ()
     parent_investigation_id: str | None = None
+    boundary_crossings: tuple[BoundaryCrossing, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -28,6 +36,7 @@ class InvestigationAttempt:
     assignment_id: str
     prior_owner_assignment_id: str
     outcome: str = "executing"
+    evidence_delta: int = 0
 
 
 @dataclass(frozen=True)
@@ -36,6 +45,13 @@ class InvestigationSnapshot:
     investigations: tuple[Investigation, ...]
     revisions: tuple[Investigation, ...]
     attempts: tuple[InvestigationAttempt, ...]
+
+
+def _new_read_route(before: Investigation, after: Investigation) -> bool:
+    return after.next_action != before.next_action and any(
+        path in after.next_action
+        for path in set(after.supporting_paths).difference(before.supporting_paths)
+    )
 
 
 class InvestigationLedger:
@@ -75,6 +91,7 @@ class InvestigationLedger:
         affected_paths: tuple[str, ...], supporting_paths: tuple[str, ...] = (),
         obligation_ids: tuple[str, ...] = (), evidence_ids: tuple[str, ...] = (),
         source_key: tuple[str, ...] = (), parent_investigation_id: str | None = None,
+        boundary_crossings: tuple[BoundaryCrossing, ...] = (),
     ) -> Investigation:
         with self._lock:
             if source_key and (existing := self.by_source(source_key)) is not None:
@@ -87,12 +104,15 @@ class InvestigationLedger:
                 tuple(dict.fromkeys(supporting_paths)), tuple(dict.fromkeys(obligation_ids)),
                 tuple(dict.fromkeys(evidence_ids)), source_key=source_key,
                 parent_investigation_id=parent_investigation_id,
+                boundary_crossings=tuple(dict.fromkeys(boundary_crossings)),
             ))
 
     def update(
         self, owner: str, investigation_id: str, revision: int, *,
         next_action: str | None = None, evidence_ids: tuple[str, ...] = (),
         status: str | None = None, conclusion: str | None = None,
+        boundary_crossings: tuple[BoundaryCrossing, ...] = (),
+        supporting_paths: tuple[str, ...] = (),
     ) -> Investigation:
         with self._lock:
             current = self.get(investigation_id)
@@ -107,14 +127,17 @@ class InvestigationLedger:
                              current.next_action if next_action is None else next_action),
                 evidence_ids=tuple(dict.fromkeys((*current.evidence_ids, *evidence_ids))),
                 conclusion=current.conclusion if conclusion is None else conclusion,
+                boundary_crossings=tuple(dict.fromkeys((*current.boundary_crossings, *boundary_crossings))),
+                supporting_paths=tuple(dict.fromkeys((*current.supporting_paths, *supporting_paths))),
             )
             if updated == current and (revision == current.revision or revision == current.revision - 1):
                 return current
             if current.revision != revision:
                 raise ValueError("Stale investigation revision")
             if (current.status in {"blocked", "exhausted"} and disposition == "open"
-                    and not set(updated.evidence_ids).difference(current.evidence_ids)):
-                raise ValueError("Reopening an exhausted or blocked question requires new evidence")
+                    and not set(updated.evidence_ids).difference(current.evidence_ids)
+                    and not _new_read_route(current, updated)):
+                raise ValueError("Reopening an exhausted or blocked question requires new evidence or a new readable source path")
             return self._record(replace(updated, revision=current.revision + 1))
 
     def eligible(self, investigation: Investigation) -> bool:
@@ -163,6 +186,7 @@ class InvestigationLedger:
             baseline = next(item for item in self._revisions
                             if (item.investigation_id, item.revision) == key)
             updated = current
+            evidence_delta = len(set(current.evidence_ids).difference(baseline.evidence_ids))
             if not completed:
                 updated = replace(updated, owner_assignment_id=attempt.prior_owner_assignment_id)
                 outcome = "launch_failed"
@@ -170,13 +194,13 @@ class InvestigationLedger:
                 outcome = current.status
             elif handoff_queued:
                 outcome = "handoff_queued"
-            elif set(current.evidence_ids).difference(baseline.evidence_ids) and current.next_action:
+            elif current.next_action and (evidence_delta or _new_read_route(baseline, current)):
                 outcome = "advanced"
             else:
                 outcome = "exhausted"
                 updated = replace(updated, status=outcome,
                                   conclusion="The selected action ended without new cited evidence or an answer.")
-            self._attempts[key] = replace(attempt, outcome=outcome)
+            self._attempts[key] = replace(attempt, outcome=outcome, evidence_delta=evidence_delta)
             if updated != current or not completed or handoff_queued:
                 return self._record(replace(updated, revision=current.revision + 1))
             return current

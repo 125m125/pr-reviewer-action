@@ -339,7 +339,8 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
         for action in ("resume", "consult"):
             if action in owner_actions:
                 actions.insert(0, action)
-        if item.id in pending and len(actions) > 1 and "record_unknown" in actions:
+        if ((item.id in pending or _obligation_investigations(state, item.id))
+                and len(actions) > 1 and "record_unknown" in actions):
             actions.remove("record_unknown")
         if not actions:
             continue
@@ -387,8 +388,12 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
     reserved_delegations = _reserved_delegation_lead_ids(state)
     for handle, lead in _compact_target_leads(state).items():
         tracked = _lead_investigation(state, lead.lead_id)
+        route_blocked = tracked is not None and any(
+            _blocked_source_action(lead.next_action, obligation_id, state)
+            for obligation_id in tracked.obligation_ids
+        )
         allowed_actions = ["record_unknown"]
-        if _requires_human_action(lead.next_action):
+        if route_blocked or _requires_human_action(lead.next_action):
             pass
         elif lead.lead_id in reserved_delegations:
             if (
@@ -423,7 +428,10 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
         targets.append({
             "handle": handle,
             **({"action_revision": tracked.revision} if tracked is not None else {}),
-            "risk_tier": "normal",
+            "risk_tier": min(
+                (item.risk_tier for item in state.obligations if tracked and item.id in tracked.obligation_ids),
+                key=lambda risk: _RISK_RANK.get(risk, 2), default="normal",
+            ),
             "subject": lead.affected_paths[0] if lead.affected_paths else "investigation lead",
             "summary": lead.summary,
             **({"supporting_paths": lead.supporting_paths} if lead.supporting_paths else {}),
@@ -433,7 +441,7 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             "attempt_count": lead.attempt_count,
             "evidence_delta": lead.last_evidence_delta,
             "retained_evidence_count": len(lead.evidence_ids),
-            "next_actions": () if _requires_human_action(lead.next_action) else (lead.next_action,),
+            "next_actions": () if route_blocked or _requires_human_action(lead.next_action) else (lead.next_action,),
             "required_capability": lead.required_capability,
         })
     has_feasible_high_risk = any(
@@ -603,6 +611,9 @@ def _negotiable_obligations(
         and assignment.parent_assignment_id is not None
         for obligation_id in assignment.obligation_ids
     }
+    managed = {obligation_id for lead in state.investigation_leads if lead.kind == "obligation_action"
+               if (tracked := _lead_investigation(state, lead.lead_id)) is not None
+               for obligation_id in tracked.obligation_ids}
 
     def eligible(item: CoverageObligation) -> bool:
         status = statuses.get(item.id, ObligationStatus.PENDING)
@@ -621,7 +632,7 @@ def _negotiable_obligations(
     return tuple(sorted(
         (
             item for item in state.obligations
-            if item.id not in excluded
+            if item.id not in excluded and item.id not in managed
             and item.mandatory
             and not item.evaluator_owned
             and item.required_evidence_categories
@@ -693,6 +704,11 @@ def _capable_lead_sessions(
     if state.changed_files is not None:
         # Unchanged supporting sources use read_file, not the scoped PR diff.
         required_diff_paths.intersection_update(state.changed_files)
+    tracked = _lead_investigation(state, lead.lead_id)
+    boundary_gap = tracked.source_key if tracked and tracked.source_key[:1] == ("boundary",) else ()
+    if boundary_gap:
+        assignments = {_assignment_id(item): item for item in state.assignments}
+        owners = {item.session_id: assignments.get(item.assignment_id) for item in state.session_ownership}
     result = []
     for resource in sorted(state.session_resources, key=lambda item: item.session_id):
         if resource.remaining_model_turns <= _CHECKPOINT_TURN_RESERVE:
@@ -708,6 +724,16 @@ def _capable_lead_sessions(
             continue
         if not required_diff_paths.issubset(resource.allowed_diff_paths):
             continue
+        if boundary_gap:
+            assignment = owners.get(resource.session_id)
+            if not isinstance(assignment, Assignment):
+                continue
+            participant = boundary_gap[3]
+            if participant:
+                if assignment.owner_component_id != participant:
+                    continue
+            elif not any(item.lead_id == lead.lead_id for item in assignment.investigation_leads):
+                continue
         result.append(resource.session_id)
     return tuple(result)
 
