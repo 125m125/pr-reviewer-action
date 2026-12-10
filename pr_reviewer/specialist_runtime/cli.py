@@ -1293,11 +1293,12 @@ def build_controller(
         config.planner_max_tokens,
         role_response_format,
         max_context_bytes=config.planner_max_context_bytes,
+        max_context_tokens=config.model_context_tokens,
         runtime_logger=runtime_logger,
     )
     remainder_planner = _BoundedRoleAdapter(
         gateway, _role_prompt(config.system_prompt, "remainder_planner"),
-        min(config.planner_max_tokens, 4096), role_response_format,
+        config.planner_max_tokens, role_response_format,
         max_context_bytes=config.planner_max_context_bytes,
         max_context_tokens=config.model_context_tokens,
         runtime_logger=runtime_logger,
@@ -1305,6 +1306,7 @@ def build_controller(
     negotiator = _BoundedRoleAdapter(
         gateway, _role_prompt(config.system_prompt, "negotiator"), config.max_tokens,
         role_response_format,
+        max_context_tokens=config.model_context_tokens,
         runtime_logger=runtime_logger,
     )
     critic = _BoundedRoleAdapter(
@@ -1336,6 +1338,7 @@ def build_controller(
         gateway, _role_prompt(config.system_prompt, "handoff_summarizer"),
         config.max_tokens,
         role_response_format,
+        max_context_tokens=config.model_context_tokens,
         runtime_logger=runtime_logger,
     )
 

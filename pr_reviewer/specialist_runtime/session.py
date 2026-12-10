@@ -2230,7 +2230,7 @@ class SpecialistSession:
         unresolved_items: dict[str, Any] = {"type": "string"}
         if obligation_targets:
             unresolved_items["enum"] = obligation_targets
-        return {
+        schema = {
             "type": "object",
             "properties": {
                 "unresolved": {
@@ -2249,6 +2249,11 @@ class SpecialistSession:
             ],
             "additionalProperties": False,
         }
+        if rejections and not obligation_targets:
+            field = "new_candidates" if rejections[0].kind == "candidate-new" else "candidate_updates"
+            for name, array in schema["properties"].items():
+                schema["properties"][name] = {**array, "maxItems": 1 if name == field else 0}
+        return schema
 
     def _checkpoint_correction_prompt(
         self, rejections: tuple[_CheckpointChangeRejection, ...],
@@ -2273,19 +2278,54 @@ class SpecialistSession:
             )
         elif any(item.kind == "obligation" for item in rejections):
             lines.append(_OBLIGATION_DISPOSITION_RULE)
+        else:
+            item = rejections[0]
+            is_new = item.kind == "candidate-new"
+            field = "new_candidates" if is_new else "candidate_updates"
+            draft = mask_runtime_text(json.dumps(item.payload, ensure_ascii=False), limit=3000)
+            lines.extend((
+                f"Rejected draft: {draft}",
+                f"Return at most one corrected entry in {field}. Leave the other arrays empty.",
+                "Keep the evidence and valid fields that already support this draft. "
+                "Return empty arrays if the retained evidence cannot support the correction.",
+            ))
+            if is_new:
+                shape = _CHECKPOINT_SCHEMA["properties"][field]["items"]
+                unsupported = sorted(set(item.payload) - set(shape["properties"]) - {"related_obligation_ids"})
+                if unsupported:
+                    lines.append("Unsupported fields: " + ", ".join(unsupported))
+                lines.extend((
+                    "Required draft fields: " + ", ".join(shape["required"]),
+                    "Use consequence_support.kind to select the proof and name the "
+                    "concrete effect in user_visible_consequence.",
+                    _CONSEQUENCE_SUPPORT_SCHEMA["description"],
+                ))
+            return "\n".join(lines)
         lines.extend((
             "Return only corrections for these rejected changes. For each "
             "rejected obligation, revise its obligation_updates entry or list "
             "its target in unresolved. Listing a target in unresolved leaves "
-            "its current assessment unchanged; this partial correction does "
-            "not require a new working summary or proposed_next_actions. "
-            "A rejected new candidate may be revised "
-            "in new_candidates or omitted; omission leaves it inactive. A "
-            "rejected candidate update may be revised in candidate_updates or "
-            "omitted; omission preserves the current candidate state.",
+            "its current assessment unchanged. Leave the candidate arrays empty.",
             _CHECKPOINT_TOOL_STATE_INSTRUCTION,
         ))
         return "\n".join(lines)
+
+    def _candidate_correction_in_scope(
+        self, correction: Mapping[str, Any], rejection: _CheckpointChangeRejection,
+    ) -> bool:
+        field = "new_candidates" if rejection.kind == "candidate-new" else "candidate_updates"
+        entries = correction.get(field, [])
+        if not isinstance(entries, list) or len(entries) > 1:
+            return False
+        if any(value != [] for key, value in correction.items() if key != field):
+            return False
+        if field == "new_candidates" or not entries:
+            return True
+        return (
+            isinstance(entries[0], Mapping)
+            and self._candidate_id_from_reference(entries[0].get("candidate_id"))
+            == self._candidate_id_from_reference(rejection.payload.get("candidate_id"))
+        )
 
     def _checkpoint_correction_receipt(
         self,
@@ -2755,6 +2795,17 @@ class SpecialistSession:
             schema=schema,
             conversation=conversation,
         )
+        if purpose == "checkpoint-change-correction" and admission.admission_tokens > self.max_context_tokens:
+            available = self.max_context_tokens - admission.input_tokens - self.wire_safety_tokens
+            if available >= min(512, request_max_tokens):
+                request_max_tokens = available
+                admission = self._estimate_admission(
+                    tools_enabled=tools_enabled,
+                    thinking_budget_tokens=thinking_budget_tokens,
+                    max_tokens=request_max_tokens,
+                    schema=schema,
+                    conversation=conversation,
+                )
         remaining_input_tokens = self.budget.remaining_input_tokens()
         if (
             remaining_input_tokens is not None
@@ -5611,7 +5662,9 @@ class SpecialistSession:
                     self._checkpoint_correction_prompt(correction_group)
                 )
                 correction_event_count = len(self._request_events)
-                correction_max_tokens = min(self.checkpoint_max_tokens, 2_048)
+                correction_max_tokens = self.max_tokens
+                if all(item.citation_repair for item in correction_group):
+                    correction_max_tokens = min(correction_max_tokens, 2_048)
                 try:
                     correction = self._request(
                         tools_enabled=False,
@@ -5632,6 +5685,7 @@ class SpecialistSession:
                     correction_invalid_count += 1
                 group_correction_rejections: tuple[_CheckpointChangeRejection, ...] = ()
                 if correction is not None:
+                    correction_max_tokens = self._last_context_admission["response_reserve_tokens"]
                     self.conversation.add_assistant_turn(
                         reasoning=correction.reasoning,
                         content=correction.content,
@@ -5680,7 +5734,16 @@ class SpecialistSession:
                             for item in self.obligation_assessments.assessments()
                         }
                         correction_text = correction.content
-                        if (isinstance(correction_raw, Mapping)
+                        if correction_group[0].kind != "obligation":
+                            if (isinstance(correction_raw, Mapping)
+                                    and not self._candidate_correction_in_scope(correction_raw, correction_group[0])):
+                                correction_text = ""
+                                correction_errors.append("candidate correction exceeded the rejected draft scope")
+                        elif (isinstance(correction_raw, Mapping)
+                              and any(correction_raw.get(field) for field in ("new_candidates", "candidate_updates"))):
+                            correction_text = ""
+                            correction_errors.append("obligation correction attempted to change candidates")
+                        elif (isinstance(correction_raw, Mapping)
                                 and all(item.citation_repair for item in correction_group)):
                             originals = {item.target: item.payload for item in correction_group}
                             updates = correction_raw.get("obligation_updates")

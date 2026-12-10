@@ -17,6 +17,7 @@ from scripts.redact import mask_secrets
 
 POLICY = Path(__file__).with_name("reviewbench-policy.json")
 FULL_SOURCES = Path(__file__).with_name("reviewbench-full-sources.json")
+REVIEWBENCH_OUTPUT_TOKENS = 8192
 STATUS = {"A": "added", "D": "removed", "R": "renamed", "T": "changed"}
 EXTERNAL_TOOLS = {
     "gh_api", "read_remote_file", "web_fetch", "web_search", "web_fetch_search_result",
@@ -154,6 +155,8 @@ def review_config(env, repo, artifacts, head):
         "PR_HEAD_SHA": head, "IS_FORK_PR": "false", "REVIEW_STRATEGY": "specialists_evaluate",
         "PUBLISH_MODE": "review_comment",
         "SPECIALIST_DEPENDENCY_LOOKUP": env.get("SPECIALIST_DEPENDENCY_LOOKUP", "false"),
+        "SPECIALIST_MAX_TOKENS": env.get("SPECIALIST_MAX_TOKENS", str(REVIEWBENCH_OUTPUT_TOKENS)),
+        "SPECIALIST_PLANNER_MAX_TOKENS": env.get("SPECIALIST_PLANNER_MAX_TOKENS", str(REVIEWBENCH_OUTPUT_TOKENS)),
         "SPECIALIST_TEMPERATURE": env.get("RB_CONFIG_TEMPERATURE", "0.8"),
         "AI_REASONING_EFFORT": env.get("RB_CONFIG_REASONING_EFFORT", "high"),
         "AI_NO_REASONING_EFFORT": env.get("AI_NO_REASONING_EFFORT", "off"),

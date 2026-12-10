@@ -5695,7 +5695,8 @@ def test_focused_unresolved_correction_preserves_existing_coverage_and_scope():
     assert session._checkpoint_from_text(correction) is None
 
 
-def test_checkpoint_repairs_only_obligation_declared_updated_and_unresolved():
+@pytest.mark.parametrize("model_turns", [2, 8])
+def test_checkpoint_repairs_only_obligation_declared_updated_and_unresolved(model_turns):
     initial = checkpoint_response(
         inspected=[], unresolved=["O1"],
         obligation_updates=[
@@ -5720,11 +5721,16 @@ def test_checkpoint_repairs_only_obligation_declared_updated_and_unresolved():
         request_diagnostics={},
     )
     gateway = ScriptedGateway([initial, correction])
-    session = make_session(gateway)
+    session = make_session(gateway, model_turns=model_turns)
 
     result = session.request_checkpoint("controller-request")
 
     assert result.degraded is False
+    assert session.obligation_assessments.assessment("O2").disposition.value == "blocked"
+    if model_turns == 2:
+        assert len(gateway.requests) == 1
+        assert session.budget.remaining_model_turns() == 1
+        return
     assert len(gateway.requests) == 2
     correction_prompt = json.loads(gateway.requests[1].messages)[-1]["content"]
     assert (
@@ -5732,9 +5738,6 @@ def test_checkpoint_repairs_only_obligation_declared_updated_and_unresolved():
         in correction_prompt
     )
     assert "O2 rejected" not in correction_prompt
-    assert session.obligation_assessments.assessment("O2").disposition.value == (
-        "blocked"
-    )
 
 
 @pytest.mark.parametrize("disposition", ("partially_covered", "unresolved"))
@@ -5850,7 +5853,8 @@ def test_checkpoint_rejects_terminal_obligation_update_with_next_actions():
     )
 
 
-def test_checkpoint_partially_accepts_candidates_and_repairs_only_rejected_draft():
+@pytest.mark.parametrize("attempted_sibling_update", [False, True])
+def test_checkpoint_partially_accepts_candidates_and_repairs_only_rejected_draft(attempted_sibling_update):
     session = make_session(ScriptedGateway([]))
     record = seed_successful_tool_exchange(
         session, call_id="candidate-evidence", path="a.py",
@@ -5873,14 +5877,21 @@ def test_checkpoint_partially_accepts_candidates_and_repairs_only_rejected_draft
     rejected_candidate = {**base_candidate, "candidate_id": "candidate-bad"}
     rejected_candidate.pop("user_visible_consequence")
     initial = checkpoint_response(
-        inspected=[], unresolved=["OB-code", "OB-tests"],
-        obligation_updates=[], candidate_updates=[],
+        inspected=[], unresolved=["OB-code"],
+        obligation_updates=[{
+            "target": "O2", "disposition": "blocked",
+            "reason": "The external fixture is unavailable.",
+            "evidence_ids": [], "next_actions": ["Obtain the fixture."],
+        }], candidate_updates=[],
         new_candidates=[base_candidate, rejected_candidate], unknowns=[],
     )
     correction = ModelTurnResult(
         response={}, tool_calls=(), text=json.dumps({
             "unresolved": [], "obligation_updates": [],
-            "candidate_updates": [], "new_candidates": [],
+            "candidate_updates": (
+                [{"candidate_id": "candidate-good", "status": "withdrawn"}]
+                if attempted_sibling_update else []
+            ), "new_candidates": [],
         }), text_source="content", finish_reason="stop",
         usage={"prompt_tokens": 3, "completion_tokens": 2},
         request_diagnostics={},
@@ -5895,6 +5906,7 @@ def test_checkpoint_partially_accepts_candidates_and_repairs_only_rejected_draft
         "candidate-good",
     )
     assert session.candidate_findings[0].related_obligation_ids == ("OB-code",)
+    assert session.obligation_assessments.assessment("O2").disposition.value == "blocked"
     assert len(gateway.requests) == 2
     correction_prompt = json.loads(gateway.requests[1].messages)[-1]["content"]
     assert "candidate-bad rejected" in correction_prompt
@@ -5908,8 +5920,9 @@ def test_checkpoint_partially_accepts_candidates_and_repairs_only_rejected_draft
     )
 
 
-def test_checkpoint_repairs_each_rejected_candidate_in_a_focused_turn():
-    session = make_session(ScriptedGateway([]), model_turns=5)
+@pytest.mark.parametrize("available_output", [3200, 8192])
+def test_checkpoint_repairs_each_rejected_candidate_in_a_focused_turn(available_output, monkeypatch):
+    session = make_session(ScriptedGateway([]), model_turns=5, max_tokens=8192)
     record = seed_successful_tool_exchange(
         session, call_id="candidate-evidence", path="a.py",
         content="The changed branch returns the wrong state.",
@@ -5926,10 +5939,15 @@ def test_checkpoint_repairs_each_rejected_candidate_in_a_focused_turn():
         ),
         "manual_validation": "Run the state transition test.",
     }
-    rejected_one = {**base, "candidate_id": "candidate-one"}
+    rejected_one = {
+        **base, "candidate_id": "candidate-one",
+        "consequence": "The caller receives the wrong state.",
+        "affected_consumer": "The state transition caller.",
+        "consequence_support": {"type": "test_gap", "test": "state transition test"},
+    }
     rejected_two = {**base, "candidate_id": "candidate-two"}
     corrected_one = {
-        **rejected_one,
+        **base, "candidate_id": "candidate-one",
         "user_visible_consequence": "The caller receives the wrong state.",
     }
     corrected_two = {
@@ -5957,17 +5975,34 @@ def test_checkpoint_repairs_each_rejected_candidate_in_a_focused_turn():
         initial, correction(corrected_one), correction(corrected_two),
     ])
     session.gateway = gateway
+    estimate_admission = session._estimate_admission
+
+    def estimate_with_pressure(**kwargs):
+        estimate = estimate_admission(**kwargs)
+        if "Rejected draft:" not in session.conversation.events[-1].get("content", ""):
+            return estimate
+        input_tokens = session.max_context_tokens - session.wire_safety_tokens - available_output
+        return replace(
+            estimate, input_tokens=input_tokens,
+            admission_tokens=input_tokens + estimate.response_tokens + estimate.safety_tokens,
+        )
+
+    monkeypatch.setattr(session, "_estimate_admission", estimate_with_pressure)
 
     result = session.request_checkpoint("controller-request")
 
     assert result.degraded is False
     assert len(gateway.requests) == 3
+    assert [request.max_tokens for request in gateway.requests[1:]] == [available_output, available_output]
     first_prompt = json.loads(gateway.requests[1].messages)[-1]["content"]
     second_prompt = json.loads(gateway.requests[2].messages)[-1]["content"]
     assert "candidate-one rejected" in first_prompt
     assert "candidate-two rejected" not in first_prompt
     assert "candidate-two rejected" in second_prompt
     assert "candidate-one rejected" not in second_prompt
+    assert '"type": "test_gap"' in first_prompt
+    assert 'Unsupported fields: affected_consumer, consequence' in first_prompt
+    assert "failing_behavioral_test" in first_prompt
     assert {item.candidate_id for item in session.candidate_findings} == {
         "candidate-one", "candidate-two",
     }

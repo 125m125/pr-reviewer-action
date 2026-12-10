@@ -1663,6 +1663,45 @@ def _policy() -> ReviewPolicy:
     ),))
 
 
+@pytest.mark.parametrize("role, phase", [
+    ("remainder_planner", RunPhase.PLANNING), ("critic", RunPhase.FINALIZATION),
+])
+@pytest.mark.parametrize("fits_context", [True, False])
+def test_configured_role_budget_reaches_provider(tmp_path, role, phase, fits_context):
+    config = cli.CliConfig.from_env({
+        "AI_BASE_URL": "http://localhost:1234/v1", "AI_MODEL": "test",
+        "SPECIALIST_MAX_TOKENS": "8192", "SPECIALIST_PLANNER_MAX_TOKENS": "8192",
+    }, workspace=tmp_path)
+    controller = cli.build_controller(config)
+    component = getattr(controller, role)
+    requests = []
+
+    def transport(_url, _format, payload, _key, _timeout, **_kwargs):
+        requests.append(payload)
+        return {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
+
+    component.gateway.transport = transport
+    if not fits_context:
+        component.gateway.rendered_request_bytes = lambda _request: config.model_context_tokens * 3
+    state = _RunState(
+        replace(_inputs(tmp_path), config=config.runtime), EventJournal(),
+        RunDeadline(time.monotonic(), 100, PhaseShares()), EvidenceStore(),
+    )
+    def request_role():
+        return controller._model_request(
+            state, role=role, request_id="configured-budget", phase=phase,
+            component=component, method="complete", context={},
+        )
+
+    if not fits_context:
+        with pytest.raises(ValueError, match="rendered context exceeds token limit"):
+            request_role()
+        assert not requests
+        return
+    request_role()
+    assert requests[0]["max_tokens"] == 8192
+
+
 def _inputs(tmp_path) -> ReviewInputs:
     del tmp_path
     return ReviewInputs(

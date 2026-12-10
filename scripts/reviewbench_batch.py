@@ -13,7 +13,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from scripts.competition import finish, stay_awake
-from scripts.reviewbench import write_json
+from scripts.reviewbench import REVIEWBENCH_OUTPUT_TOKENS, write_json
 from scripts.redact import mask_secrets
 
 
@@ -94,6 +94,8 @@ def batch(reviewbench, output, indices, distribution, *, review_deadline_minutes
     summary = {"status": "waiting_for_token", "model": MODEL, "model_url": MODEL_URL,
                "temperature": 0.8, "context_tokens": 131072, "reasoning_effort": "high",
                "review_deadline_seconds": deadline_seconds,
+               "specialist_max_tokens": REVIEWBENCH_OUTPUT_TOKENS,
+               "planner_max_tokens": REVIEWBENCH_OUTPUT_TOKENS,
                "search_url": SEARCH_URL, "source_policy": source_policy,
                "dependency_repositories": dependencies.split(","),
                "npm_dependency_inspection": True,
@@ -128,6 +130,8 @@ def batch(reviewbench, output, indices, distribution, *, review_deadline_minutes
                     "-e", f"RB_SOURCE_POLICY={source_policy}",
                     "-e", f"SEARCH_URL={SEARCH_URL}", "-e", "ALLOW_PRIVATE_SEARCH_URL=true",
                     "-e", "SPECIALIST_DEPENDENCY_LOOKUP=true",
+                    "-e", f"SPECIALIST_MAX_TOKENS={REVIEWBENCH_OUTPUT_TOKENS}",
+                    "-e", f"SPECIALIST_PLANNER_MAX_TOKENS={REVIEWBENCH_OUTPUT_TOKENS}",
                     "-e", f"RB_MODEL_BASE_URL={MODEL_URL}", "-e", f"RB_CONFIG_MODEL={MODEL}",
                     "-e", f"SPECIALIST_REVIEW_DEADLINE_SEC={deadline_seconds}"]
             cancelled = False

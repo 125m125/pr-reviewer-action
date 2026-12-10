@@ -66,6 +66,7 @@ def test_search_can_be_enabled_by_the_reviewbench_operator(tmp_path):
         ({"SEARCH_URL": "http://host.docker.internal:8888/search", "ALLOW_PRIVATE_SEARCH_URL": "true"}, True),
     ):
         config = reviewbench.review_config({**env, **settings}, tmp_path, tmp_path, "a" * 40)
+        assert (config.max_tokens, config.planner_max_tokens) == (8192, 8192)
         catalog = web_tool_schemas(config.search_url, policy, config.allow_private_search_url)
         assert any(tool["name"] == "web_search" for tool in catalog) is expected
 
@@ -151,6 +152,8 @@ def test_batch_records_and_forwards_the_per_case_review_deadline(tmp_path, monke
     ) == 1
     assert shutdown_events == (["hold", "shutdown", "release"] if shutdown_after_run else ["hold", "release"])
     assert "SPECIALIST_REVIEW_DEADLINE_SEC=3300" in calls[0]
+    assert "SPECIALIST_MAX_TOKENS=8192" in calls[0]
+    assert "SPECIALIST_PLANNER_MAX_TOKENS=8192" in calls[0]
     repo_arg = next(arg for arg in calls[0] if arg.startswith("TOOL_ALLOWED_GH_API_REPOS="))
     assert {"dotnet/dotnet-docker", "wandb/wandb"} <= set(repo_arg.split("=", 1)[1].split(","))
     assert "RB_SOURCE_POLICY=baseline" in calls[0]
@@ -158,6 +161,7 @@ def test_batch_records_and_forwards_the_per_case_review_deadline(tmp_path, monke
     assert "dummy-token" not in calls[0]
     summary = json.loads((output / "summary.json").read_bytes())
     assert summary["review_deadline_seconds"] == 3300
+    assert (summary["specialist_max_tokens"], summary["planner_max_tokens"]) == (8192, 8192)
     assert summary["source_policy"] == "baseline"
     assert summary["cases"][0]["status"] == "failed"
 

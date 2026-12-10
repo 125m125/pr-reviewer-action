@@ -2293,6 +2293,11 @@ def _digest(value: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _role_output_tokens(component: object, lifetime_limit: int | None) -> int:
+    configured = getattr(component, "max_tokens", 4096)
+    return configured if lifetime_limit is None else min(configured, lifetime_limit)
+
+
 def _bounded_error(exc: BaseException) -> str:
     return format_callback_error(exc)
 
@@ -2970,7 +2975,7 @@ class ReviewController:
                 phase=phase,
                 lease=lease,
                 timeout_sec=timeout,
-                max_tokens=state.inputs.config.session_limits.output_tokens or 4096,
+                max_tokens=_role_output_tokens(component, state.inputs.config.session_limits.output_tokens),
                 context=frozen_context,
                 planner_request_budget=planner_request_budget,
                 attempt_admission=attempt_admission,
@@ -5216,8 +5221,7 @@ class ReviewController:
 
     def _run_critic_batches(self, state, context):
         limit = getattr(self.critic, "max_context_bytes", None) or 160_000
-        output_tokens = min(getattr(self.critic, "max_tokens", 4096),
-                            state.inputs.config.session_limits.output_tokens or 4096)
+        output_tokens = _role_output_tokens(self.critic, state.inputs.config.session_limits.output_tokens)
 
         def fits(items, batch_context):
             # Budget decision output too: many tiny candidates can fit the

@@ -50,6 +50,8 @@ Enter the read-only public-repository token in the masked dialog. The launcher h
 
 For all 25 cases in the predefined test set, use `--all`. The launcher orders them by total lines added and removed, then by number of changed files. The default reviewer deadline is 120 minutes per case. The batch continues until it completes or you press **Ctrl+C** in PowerShell. Ctrl+C stops the active attempt and preserves completed results. Use a fresh `--output` directory for another run.
 
+The batch sets the specialist and planner output ceilings to 8,192 tokens per turn and records both settings in `summary.json`. Compact roles and context limits can still require smaller responses.
+
 Runs selected with `--case` use the baseline source policy. The `--all` launcher enables the [additional documentation paths](../../scripts/reviewbench-full-sources.json) and the GitHub repositories `cli/go-gh`, `microsoft/winget-cli`, and `contributor-assistant/github-action`. The batch summary records the selected profile and repository allowlist.
 
 Add `--shutdown-after-run` for an unattended run. Once the batch saves its final results, Windows shows a 60-second shutdown countdown with a Cancel button. The sleep inhibitor stays active through the countdown and shutdown handoff. Cancelling the batch skips shutdown.
