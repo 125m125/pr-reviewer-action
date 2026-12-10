@@ -506,6 +506,46 @@ def test_ci_failures_are_assigned_after_component_plan_without_becoming_findings
     assert not result.artifact["accepted_candidates"]
 
 
+def test_controller_projects_admitted_legacy_work_to_stable_investigations(tmp_path):
+    controller = _controller(tmp_path)
+    state = _RunState(
+        _inputs(tmp_path), EventJournal(), RunDeadline(0, 100, PhaseShares()), EvidenceStore(),
+    )
+    obligation = CoverageObligation("OB-1", "test", "Retry behavior", scope=("src/worker.py",))
+    state.obligations = (obligation,)
+    state.assignments["worker"] = controller_module.Assignment(
+        "worker", "Worker", "Review retries", (obligation.id,), (), (),
+        ("src/worker.py",), (), (), 4, "normal",
+        primary_obligation_ids=(obligation.id,), owned_changed_paths=("src/worker.py",),
+    )
+    checkpoint = SessionCheckpoint("S1", SessionState.CHECKPOINT, obligation_assessments=(
+        ObligationAssessment(
+            "O1", obligation.id, ObligationDisposition.BLOCKED,
+            next_actions=("Read the retry caller.",), assessed_paths=("src/worker.py",),
+            assessment_version=1,
+        ),
+    ))
+    lead = InvestigationLead(
+        "lead:docs", "Check public retry contract.", ("src/worker.py",), ("E1", "E1"),
+        "Read the documentation.", "repository", "S1", supporting_paths=("docs/api.md",),
+    )
+    result = SessionResult(
+        "S1", SessionState.CHECKPOINT, checkpoint, BudgetUsage(), investigation_leads=(lead,),
+    )
+    for _ in range(2):
+        controller._retain_session_result(state, "worker", "S1", result)
+        controller._admit_investigation_lead_state(state, result)
+
+    snapshot = state.investigations.snapshot()
+    obligation_work, lead_work = snapshot.investigations
+    assert obligation_work.owner_assignment_id == lead_work.owner_assignment_id == "worker"
+    assert obligation_work.obligation_ids == (obligation.id,)
+    assert lead_work.affected_paths == ("src/worker.py",)
+    assert lead_work.supporting_paths == ("docs/api.md",)
+    assert lead_work.evidence_ids == ("E1",)
+    assert snapshot.revisions == snapshot.investigations
+
+
 def test_controller_admits_and_explicitly_resolves_session_investigation_lead(tmp_path):
     controller = _controller(tmp_path)
     state = _RunState(

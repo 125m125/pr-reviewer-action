@@ -152,6 +152,7 @@ from .negotiation import (
     validate_compact_negotiation,
     validate_negotiation,
 )
+from .investigations import InvestigationLedger
 from .obligation_assessment import (
     ObligationAssessment,
     ObligationAssessmentLedger,
@@ -1827,6 +1828,7 @@ class _RunState:
     boundary_evaluations: dict[str, object] = field(default_factory=dict)
     boundary_model_turns: int = 0
     admission_lock: object = field(default_factory=RLock)
+    investigations: InvestigationLedger = field(init=False)
     delegation_request_fingerprints: set[str] = field(default_factory=set)
     admitted_specialist_model_turns: int = 0
     admitted_specialist_tool_calls: int = 0
@@ -1844,6 +1846,9 @@ class _RunState:
     blocking_finding_ids: tuple[str, ...] = ()
     blocking_obligation_ids: tuple[str, ...] = ()
     publishing_ready: bool = False
+
+    def __post_init__(self) -> None:
+        self.investigations = InvestigationLedger(self.inputs.head_sha, lock=self.admission_lock)
 
 
 @dataclass
@@ -3235,6 +3240,27 @@ class ReviewController:
         state.session_result_sequence += 1
         state.session_results[key] = result
         state.session_result_revisions[key] = state.session_result_sequence
+        assignment = state.assignments[assignment_id]
+        owned_paths = set(assignment.owned_changed_paths or assignment.seed_paths)
+        changed_paths = set(state.inputs.changed_files)
+        obligations = {obligation.id: obligation for obligation in state.obligations}
+        for assessment in getattr(result.checkpoint, "obligation_assessments", ()):
+            if not isinstance(assessment, ObligationAssessment) or assessment.next_actions_consumed:
+                continue
+            obligation_id = assessment.obligation_id
+            if obligation_id not in state.ownership[session_id].obligation_ids:
+                continue
+            obligation = obligations[obligation_id]
+            scope = tuple(sorted(owned_paths.intersection(changed_paths, obligation.scope)))
+            if not scope:
+                continue
+            for action in assessment.next_actions:
+                state.investigations.open(
+                    assignment_id, question=action, next_action=action,
+                    affected_paths=scope, obligation_ids=(obligation_id,),
+                    evidence_ids=assessment.evidence_ids,
+                    source_key=("obligation", assignment_id, obligation_id, action.casefold()),
+                )
 
     def _admit_global_specialist_budget(
         self, state: _RunState, kind: str, count: int,
@@ -3732,6 +3758,13 @@ class ReviewController:
                 })
                 continue
             state.investigation_leads[lead.lead_id] = lead
+            owner = state.ownership.get(session_result.session_id)
+            if lead.kind == "investigation" and owner is not None:
+                state.investigations.open(
+                    owner.assignment_id, question=lead.summary, next_action=lead.next_action,
+                    affected_paths=lead.affected_paths, supporting_paths=lead.supporting_paths,
+                    evidence_ids=lead.evidence_ids, source_key=("lead", lead.lead_id),
+                )
             state.journal.emit("investigation_lead_reported", {
                 "lead_id": lead.lead_id,
                 "origin_session_id": lead.origin_session_id,
@@ -7228,6 +7261,7 @@ class ReviewController:
                     "new_updates": sum(bool(row.get("update")) for row in state.review_thread_assessments.values()),
                 },
             },
+            "investigations": _json_value(state.investigations.snapshot()),
             "investigation_leads": [
                 _json_value(state.investigation_leads[key])
                 for key in sorted(state.investigation_leads)
@@ -7599,6 +7633,7 @@ class ReviewController:
                 "resolution_policy": "human_review",
             }],
             "source_access_requests": [],
+            "investigations": {"head_sha": identity.head_sha, "investigations": [], "revisions": [], "attempts": []},
             "investigation_leads": [],
             "ownership_warnings": [],
             "boundary_evaluations": [],
