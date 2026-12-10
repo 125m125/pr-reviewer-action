@@ -3280,6 +3280,123 @@ class ReviewController:
                     raise BudgetExhausted("global tool-call budget exhausted")
                 state.admitted_specialist_tool_calls += count
 
+    def _admit_investigation_update(
+        self, state: _RunState, handle: _IsolatedSessionHandle, raw: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        owner = handle.assignment.id
+
+        def strings(field: str) -> tuple[str, ...]:
+            values = raw.get(field, [])
+            if (not isinstance(values, list) or len(values) > 16
+                    or any(not isinstance(item, str) or not item or len(item) > 500 for item in values)):
+                raise ValueError(f"{field} must list up to 16 non-empty strings")
+            return tuple(dict.fromkeys(values))
+
+        def description(field: str) -> str:
+            if field in raw and not isinstance(raw[field], str):
+                raise ValueError(f"{field} must be a string")
+            return _mask_runtime_text(raw.get(field) or "")[:500].strip()
+
+        with state.admission_lock:
+            try:
+                session_id = handle.session_id
+                if (state.sessions.get(session_id) is not handle
+                        or state.assignment_sessions.get(owner) != session_id
+                        or session_id in state.quarantined_session_ids
+                        or not handle.lease.active(now=self.clock())
+                        or not state.deadline.exploration_allowed(now=self.clock())):
+                    raise ValueError("The investigation update needs an active specialist lease")
+                assignment = state.assignments[owner]
+                investigation_id = description("investigation_id")
+                status = description("status")
+                conclusion = description("conclusion")
+                next_action = description("next_action")
+                evidence_ids = strings("evidence_ids")
+                current = None
+                source_key = ()
+                if investigation_id:
+                    if set(raw) - {"investigation_id", "revision", "status", "conclusion", "next_action", "evidence_ids"}:
+                        raise ValueError("An existing investigation accepts status, conclusion, next_action and evidence_ids")
+                    current = state.investigations.get(investigation_id)
+                    if current.owner_assignment_id != owner:
+                        raise ValueError("Only the investigation owner may update it")
+                    revision = raw.get("revision")
+                    if type(revision) is not int or revision < 1:
+                        raise ValueError("Use the revision from the investigation receipt")
+                    if status in {"answered", "blocked", "exhausted"} and not conclusion:
+                        raise ValueError("Give a concrete conclusion when answering or pausing a question")
+                    if status and status not in {"open", "answered", "blocked", "exhausted"}:
+                        raise ValueError("Unknown investigation status")
+                else:
+                    if set(raw) - {"question", "next_action", "affected_paths", "supporting_paths", "targets", "evidence_ids"}:
+                        raise ValueError("Open a new investigation with a question, affected paths and next action")
+                    question = description("question")
+                    affected = strings("affected_paths")
+                    supporting = strings("supporting_paths")
+                    targets = strings("targets")
+                    owned = set(assignment.owned_changed_paths or assignment.seed_paths)
+                    if not (question and next_action and affected):
+                        raise ValueError("A question, next action, and at least one affected path are required")
+                    if not set(affected).issubset(owned.intersection(state.inputs.changed_files)):
+                        raise ValueError("Every affected path must be a changed path owned by this assignment")
+                    is_supporting = getattr(handle.session, "_is_supporting_path", None)
+                    if any(path in state.inputs.changed_files or not callable(is_supporting)
+                           or not is_supporting(path) for path in supporting):
+                        raise ValueError("Supporting paths must be readable unchanged repository paths")
+                    if not set(targets).issubset(assignment.obligation_ids):
+                        raise ValueError("Use only obligation targets assigned to this specialist")
+                    source_key = ("question", owner, " ".join(question.casefold().split()), *sorted(affected))
+                    current = state.investigations.by_source(source_key)
+                    if current is not None:
+                        return {"accepted": True, "investigation_id": current.investigation_id,
+                                "revision": current.revision, "status": current.status, "duplicate": True}
+
+                if evidence_ids:
+                    local = handle.evidence.snapshot()
+                    selected = tuple(record for record in local.records if record.id in evidence_ids)
+                    if len(selected) != len(evidence_ids) or any(
+                        not record.is_usable_for_coverage or (
+                            record.provenance.head_sha and record.provenance.head_sha != state.inputs.head_sha
+                        ) for record in selected
+                    ):
+                        raise ValueError("Use retained, usable evidence from this review")
+                    if current is not None and revision not in {current.revision, current.revision - 1}:
+                        raise ValueError("Stale investigation revision")
+                    collections = tuple(item for item in local.collections if item.evidence_id in evidence_ids)
+                    collection_ids = {item.id for item in collections}
+                    state.evidence.merge_completed_snapshot(EvidenceSnapshot(
+                        selected, collections,
+                        tuple(item for item in local.associations if item.collection_id in collection_ids),
+                        max_content_bytes=local.max_content_bytes,
+                    ))
+                    run_evidence = state.evidence.snapshot()
+                    retained_ids = set(run_evidence.evidence_ids)
+                    canonical_ids = {item.canonical_key: item.id for item in run_evidence.records
+                                     if item.is_usable_for_coverage}
+                    evidence_ids = tuple(item.id if item.id in retained_ids else canonical_ids[item.canonical_key]
+                                         for item in selected)
+                if current is not None:
+                    record = state.investigations.update(
+                        owner, investigation_id, revision, status=status or None,
+                        conclusion=conclusion or None, evidence_ids=evidence_ids,
+                        next_action=next_action if "next_action" in raw else None,
+                    )
+                else:
+                    record = state.investigations.open(
+                        owner, question=question, next_action=next_action, affected_paths=affected,
+                        supporting_paths=supporting, obligation_ids=targets, evidence_ids=evidence_ids,
+                        source_key=source_key,
+                    )
+            except ValueError as exc:
+                return {"accepted": False, "reason": _bounded_error(exc)}
+            if record is not current:
+                state.journal.emit("investigation_updated", {
+                    "investigation_id": record.investigation_id, "revision": record.revision,
+                    "status": record.status, "session_id": handle.session_id,
+                })
+            return {"accepted": True, "investigation_id": record.investigation_id,
+                    "revision": record.revision, "status": record.status, "duplicate": record is current}
+
     def _admit_delegation_request(
         self,
         state: _RunState,
@@ -3543,6 +3660,17 @@ class ReviewController:
             session._accepted_work_observer = handle.retain_accepted_work
         state.sessions[session_id] = handle
         state.assignment_sessions[assignment.id] = session_id
+        investigation_binder = getattr(session, "bind_investigation_handler", None)
+        if callable(investigation_binder) and not any(
+            lead.kind == "review_thread" for lead in assignment.investigation_leads
+        ):
+            investigation_binder(
+                lambda raw: self._admit_investigation_update(state, handle, raw),
+                lambda: tuple(
+                    item for item in state.investigations.snapshot().investigations
+                    if item.owner_assignment_id == assignment.id
+                ),
+            )
         if lease.phase is RunPhase.FOLLOWUP and callable(getattr(
             session, "apply_investigation_lead_feedback", None,
         )):

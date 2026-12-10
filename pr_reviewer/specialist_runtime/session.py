@@ -38,6 +38,7 @@ from .evidence import (
     EvidenceRecord,
     EvidenceStore,
 )
+from .investigations import Investigation
 from .model_gateway import ModelGateway, ModelTurnRequest, ModelTurnResult, is_context_limit_error
 from .obligation_assessment import ObligationAssessment, ObligationAssessmentLedger
 from .request_attempts import RequestAttemptJournal
@@ -484,9 +485,41 @@ _DELEGATION_TOOL_SCHEMA = {
         "required": ["question", "reason"],
     },
 }
+_INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "update_investigation",
+    "description": (
+        "Keep a concrete review question across checkpoints or hand it to the scheduler. "
+        "Open with question, affected_paths and next_action. Use targets to link any assigned obligations. "
+        "Update using the I# and revision from the last receipt. To answer or block a "
+        "question, supply status, conclusion, and any retained evidence_ids."
+    ),
+    "parameters": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "investigation_id": {"type": "string"},
+            "revision": {"type": "integer"},
+            "question": {"type": "string"},
+            "affected_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+            "supporting_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+            "targets": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+            "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+            "next_action": {"type": "string"},
+            "status": {"type": "string", "enum": ["open", "answered", "blocked", "exhausted"]},
+            "conclusion": {"type": "string"},
+        },
+    },
+}
+_INVESTIGATION_GUIDANCE = (
+    "Scan the assigned diff for changed behavior and connections before committing to a deep dive. "
+    "Use update_investigation for concrete questions that need to survive a checkpoint or handoff. "
+    "Usually pursue one question at a time and link shared evidence where it applies. "
+    "Quick answers and report_candidate can proceed directly during the scan. "
+    "Use propose_obligation_resolution separately for coverage."
+)
 _OBLIGATION_LOCAL_TOOL_NAMES = frozenset(
     str(item["name"]) for item in _OBLIGATION_LOCAL_TOOL_SCHEMAS
-) | {"request_delegation"}
+) | {"request_delegation", "update_investigation"}
 
 COMPACTED_EVIDENCE_TOOL_NAME = "read_compacted_evidence"
 TEST_RESULTS_TOOL_NAME = "read_test_results"
@@ -1693,6 +1726,8 @@ class SpecialistSession:
         self._checkpoint_state_degraded = False
         self._checkpoint_recovery_required = False
         self._review_thread_followup = False
+        self._investigation_handler = None
+        self._investigation_view = None
         self._historical_evidence_ids: set[str] = set()
         self._last_context_admission: dict[str, object] = {}
         self._admission_calibration = {
@@ -1841,6 +1876,9 @@ class SpecialistSession:
         )
         payload = json.loads(prompt.split("\n", 1)[1])
         payload["delegation_receipts"] = self._delegation_receipts
+        if self._investigation_view is not None:
+            payload["investigation_guidance"] = _INVESTIGATION_GUIDANCE
+            payload["investigations"] = self._investigation_memory()
         if self._lead_only_followup():
             payload["investigation_lead_completion"] = self._lead_only_completion_instruction()
         if include_followup_reminder and (reminder := self._external_source_reminder()):
@@ -1950,6 +1988,60 @@ class SpecialistSession:
         if self._global_budget_admission_handler is not None:
             self._global_budget_admission_handler("tool_calls", count)
         self.budget.reserve_tool_calls(count)
+
+    def bind_investigation_handler(
+        self, handler: Callable[[Mapping[str, object]], Mapping[str, object]],
+        view: Callable[[], tuple[Investigation, ...]],
+    ) -> None:
+        if not self.conversation.tool_schemas or self._review_thread_followup:
+            return
+        self._investigation_handler = handler
+        self._investigation_view = view
+        if not any(item.get("name") == "update_investigation" for item in self.conversation.tool_schemas):
+            self.conversation.tool_schemas.append(copy.deepcopy(_INVESTIGATION_TOOL_SCHEMA))
+        if len(self.conversation.events) == 1 and self.conversation.events[0].get("kind") == "user":
+            content = self.conversation.events[0].get("content", "")
+            if content.startswith("Immutable specialist assignment:\n"):
+                self.conversation.events[0]["content"] = self._assignment_prompt(
+                    include_followup_reminder=self.lease.phase is RunPhase.FOLLOWUP
+                    and not getattr(self.assignment, "investigation_leads", ()),
+                )
+
+    def _investigation_memory(self) -> list[dict[str, object]]:
+        if self._investigation_view is None:
+            return []
+        latest = tuple(reversed(self._investigation_view()))
+        ordered = sorted(latest, key=lambda item: item.status != "open")
+        return [
+            {
+                "investigation_id": record.investigation_id, "revision": record.revision,
+                "question": record.question[:240], "status": record.status,
+                "next_action": record.next_action[:240], "conclusion": record.conclusion[:240],
+                "evidence_ids": record.evidence_ids[-4:],
+                "affected_paths": tuple(path[:240] for path in record.affected_paths[:4]),
+            }
+            for record in ordered[:8]
+        ]
+
+    def _execute_investigation_update(self, call_id: str, arguments: Mapping[str, Any]) -> bool:
+        if self._investigation_handler is None or self._review_thread_followup:
+            self._add_tool_result(call_id, {"accepted": False, "reason": "Investigations are unavailable for this assignment."})
+            return False
+        self._reserve_tool_calls(1)
+        request = dict(arguments)
+        if isinstance(request.get("targets"), list):
+            request["targets"] = [
+                self.obligation_assessments.obligation_id(target) or target
+                for target in request["targets"] if isinstance(target, str)
+            ]
+        if isinstance(request.get("evidence_ids"), list):
+            retained = {record.id: record for record in self.evidence_store.snapshot().records}
+            request["evidence_ids"] = [
+                _resolve_retained_evidence_id(item, retained) or item for item in request["evidence_ids"]
+            ]
+        result = self._investigation_handler(request)
+        self._add_tool_result(call_id, result)
+        return result.get("accepted") is True and not result.get("duplicate", False)
 
     def bind_delegation_request_handler(
         self, handler: Callable[[Mapping[str, object]], Mapping[str, object]],
@@ -3402,6 +3494,12 @@ class SpecialistSession:
     def _execute_obligation_tool(
         self, call_id: str, name: str, arguments: Mapping[str, Any],
     ) -> bool:
+        if name == "update_investigation":
+            try:
+                return self._execute_investigation_update(call_id, arguments)
+            except BudgetExhausted as exc:
+                self._add_tool_result(call_id, {"accepted": False, "reason": str(exc)})
+                return False
         target = str(arguments.get("target") or "").strip()
         if self._obligation_local_tool_calls >= self.OBLIGATION_LOCAL_TOOL_CALL_LIMIT:
             self._add_tool_result(call_id, {
@@ -8324,6 +8422,7 @@ class SpecialistSession:
         checkpoint = self.latest_checkpoint
         return {
             **({"review_thread_state": self._review_threads.state()} if self._review_threads.threads else {}),
+            **({"investigations": self._investigation_memory()} if self._investigation_view is not None else {}),
             "working_summary": checkpoint.working_summary,
             "completed_steps": list(checkpoint.completed_steps),
             "hypotheses": list(checkpoint.hypotheses),

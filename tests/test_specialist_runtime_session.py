@@ -6012,6 +6012,48 @@ def test_checkpoint_repairs_each_rejected_candidate_in_a_focused_turn(available_
     assert diagnostic["change_correction_parse"] == "valid"
 
 
+def test_investigation_updates_reappear_after_checkpoint_reconstruction():
+    from pr_reviewer.specialist_runtime.investigations import InvestigationLedger
+
+    session = make_session(ScriptedGateway([]), tool_schemas=[{"name": "read_file"}])
+    ledger = InvestigationLedger("head")
+    owner = session.assignment.assignment_id
+
+    def update(arguments):
+        record = ledger.update(
+            owner, arguments["investigation_id"], arguments["revision"],
+            status=arguments["status"], conclusion=arguments["conclusion"],
+        )
+        return {"accepted": True, "investigation_id": record.investigation_id,
+                "revision": record.revision}
+
+    session.bind_investigation_handler(update, lambda: ledger.snapshot().investigations)
+    assert any(item["name"] == "update_investigation" for item in session.conversation.tool_schemas)
+    checkpoint = checkpoint_response(
+        inspected=[], unresolved=["O1", "O2"], working_summary="The retry path changed.",
+        completed_steps=["Read the changed branch."],
+    )
+    session.gateway = ScriptedGateway([checkpoint])
+    session.request_checkpoint("context-pressure", disposition=CheckpointDisposition.COMPACT_RESUME)
+    first = ledger.open(owner, question="Can callers retry?", next_action="Read caller",
+                        affected_paths=("a.py",))
+    second = ledger.open(owner, question="Does it preserve the default?", next_action="Read default",
+                         affected_paths=("a.py",))
+    session._execute_calls(({
+        "id": "answer", "name": "update_investigation",
+        "arguments": json.dumps({"investigation_id": first.investigation_id, "revision": first.revision,
+                                 "status": "answered", "conclusion": "The caller rejects retries."}),
+    },))
+    assert session._checkpoint_from_text("{") is None
+    assert session._reconstruct_from_valid_checkpoint(preserve_recent_exchanges=False)
+    memory = session._model_checkpoint_memory()["investigations"]
+    assert [(item["investigation_id"], item["status"]) for item in memory] == [
+        (second.investigation_id, "open"), (first.investigation_id, "answered"),
+    ]
+    assert "Read caller" not in json.dumps(memory)
+    assert "The caller rejects retries." in json.dumps(session.conversation.events)
+
+
 def test_checkpoint_receipt_explains_a_rejected_candidate_correction():
     session = make_session(ScriptedGateway([]), model_turns=3)
     record = seed_successful_tool_exchange(

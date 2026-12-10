@@ -546,6 +546,52 @@ def test_controller_projects_admitted_legacy_work_to_stable_investigations(tmp_p
     assert snapshot.revisions == snapshot.investigations
 
 
+def test_controller_admits_questions_only_for_active_owned_paths(tmp_path):
+    from types import SimpleNamespace
+
+    controller = _controller(tmp_path)
+    state = _RunState(
+        _inputs(tmp_path), EventJournal(), RunDeadline(0, 100, PhaseShares()), EvidenceStore(),
+    )
+    assignment = controller_module.Assignment(
+        "worker", "Worker", "Review retries", (), (), (),
+        ("src/worker.py",), (), (), 4, "normal",
+        owned_changed_paths=("src/worker.py",),
+    )
+    local = EvidenceStore()
+    session = SimpleNamespace(_is_supporting_path=lambda path: path == "docs/api.md")
+    lease = state.deadline.lease_for(RunPhase.INITIAL)
+    handle = controller_module._IsolatedSessionHandle(
+        assignment, session, "S1", local, CoverageLedger(()), lease,
+    )
+    state.assignments["worker"] = assignment
+    state.sessions["S1"] = handle
+    state.assignment_sessions["worker"] = "S1"
+    first = {
+        "question": "Can the caller retry?", "next_action": "Read the caller.",
+        "affected_paths": ["src/worker.py"], "supporting_paths": ["docs/api.md"],
+    }
+
+    def submit(request):
+        return controller._admit_investigation_update(state, handle, request)
+
+    assert not submit({**first, "affected_paths": ["docs/api.md"]})["accepted"]
+    assert not submit({**first, "evidence_ids": ["unknown"]})["accepted"]
+    accepted = submit(first)
+    assert accepted["accepted"]
+    assert submit(first)["duplicate"]
+    second = submit({**first, "question": "Is the default unchanged?"})
+    assert second["investigation_id"] != accepted["investigation_id"]
+    answered = submit({
+        "investigation_id": accepted["investigation_id"], "revision": accepted["revision"],
+        "status": "answered", "conclusion": "The retry branch is unreachable.",
+    })
+    assert answered["revision"] == 2
+    state.quarantined_session_ids.add("S1")
+    assert not submit({**first, "question": "Can a quarantined worker write?"})["accepted"]
+    assert [item.status for item in state.investigations.snapshot().investigations] == ["answered", "open"]
+
+
 def test_controller_admits_and_explicitly_resolves_session_investigation_lead(tmp_path):
     controller = _controller(tmp_path)
     state = _RunState(
