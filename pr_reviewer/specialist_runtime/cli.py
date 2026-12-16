@@ -245,11 +245,16 @@ _ROLE_SYSTEM = {
         "consequence, not merely that the cited code or mechanism changed. Require one "
         "concrete support path: a failing behavioral test, an explicit violated invariant "
         "or contract, a changed producer plus affected consumer, a reachable input/condition/"
-        "failure path, or actual contradicting evidence. Request verification or downgrade "
-        "a genuine unknown when that support is incomplete. Request verification only when the "
-        "candidate already describes a plausible concrete defect consequence and exactly one "
-        "clearly identified missing fact would decide it; reject a vague or speculative concern "
-        "instead of sending it to a human. You receive bounded redacted excerpts "
+        "failure path, or actual contradicting evidence. Prefer request_verification over reject "
+        "or downgrade_unknown for a concrete, evidence-backed failure path with an unresolved premise. "
+        "Include verification_question naming the decisive missing fact for the specialist or maintainer. "
+        "Write the question first in one sentence under 300 characters. Omit evidence IDs and recaps. "
+        "Keep a supported conditional failure when the evidence shows the condition is possible and "
+        "establishes its consequence. Do not require a live deployment, a production example or proof "
+        "of prevalence. Only ask which fact would confirm or rule out the failure when that fact "
+        "could change the decision. Passing tests or documented intent alone do not rule it out. "
+        "Reject disproved claims and vague speculation. "
+        "You receive bounded redacted excerpts "
         "and provenance metadata for each candidate's cited retained evidence; verify the claimed "
         "execution path against those excerpts independently of specialist prose. Empty or truncated "
         "evidence cannot be rescued by repeating the claim. Do not invent evidence or widen policy."
@@ -258,8 +263,8 @@ _ROLE_SYSTEM = {
         "Similar terminology is not proof: artifact metadata permissions do not establish "
         "workflow artifact upload permissions. Search snippets are discovery only, even from "
         "official allowlisted hosts; require fetched source evidence. A wrapper calling an SDK "
-        "does not by itself establish the SDK's endpoint or authentication mechanism. Reject "
-        "unsupported external premises rather than accepting a plausible-sounding execution path."
+        "does not by itself establish the SDK's endpoint or authentication mechanism. "
+        "If an external contract is the missing fact, request verification of that contract."
         " Consider candidate_assessments from the latest collector checkpoints, especially "
         "qualifications that undermine an earlier candidate. These are context, not proof or "
         "automatic withdrawals. prior_candidate_rejections and delegated_assessments "
@@ -270,14 +275,17 @@ _ROLE_SYSTEM = {
         "not a later summary merely asserting confirmation. These historical limitations are "
         "not permanent vetoes when new evidence actually resolves them. truncated describes "
         "the retained source; excerpt_truncated describes what you can actually see. "
+        "An intact_excerpt can establish facts visible within a complete diff page or selected "
+        "documentation passages. Never infer absence or exhaustive coverage from a partial source. "
         "Missing text in a shortened excerpt proves "
         "neither presence nor absence of the claimed contract."
-        " Different file anchors do not rule out a duplicate. For a cross-file merge include "
+        " Different file anchors do not rule out a duplicate. For every merge include "
         'merge_basis: {"same_fix":"why one concrete fix resolves both claims",'
         '"source_evidence_id":"support cited by the source",'
         '"target_evidence_id":"support cited by the target"}. '
         "IDs may differ; a shared file, term, or evidence ID alone does not establish a duplicate. "
-        "The target must be kept, not merged onward. If one fix would not resolve both, keep both."
+        "The target must be kept, not merged onward. If either defect could remain after fixing "
+        "the other, or if unsure, keep the candidates separate."
         " If the controller supplies a critic repair request, return decisions only for "
         "the listed missing_candidate_ids; accepted decisions are already retained and "
         "must not be repeated."
@@ -296,7 +304,8 @@ _ROLE_SYSTEM = {
         "complete replacement that follows directly from current-head diff evidence; "
         "the range must stay within ten lines of the supplied finding line and end "
         "on an added right-side diff line. Use guidance for broader or multi-file "
-        "work. When affected_line is null, exact remediation is unavailable: return "
+        "work. Keep guidance to two or three concise sentences under 600 characters. "
+        "When affected_line is null, exact remediation is unavailable: return "
         "guidance or skip according to the supplied output_contract. "
         "Skip when the evidence does not justify a safe change. "
         "Do not change the finding, add defects, mention evidence IDs to the human, or "
@@ -400,8 +409,12 @@ _SPECIALIST_SYSTEM = (
     "The controller closes a valid checkpoint deterministically; do not emit a separate "
     "specialist final report. "
     "As soon as retained evidence supports a concrete defect, call report_candidate; "
-    "do not wait for a checkpoint. If later evidence disproves it or a necessary premise "
-    "remains unsupported, call "
+    "do not wait for a checkpoint. Report independently fixable defects separately even in one investigation. "
+    "If the changed behavior can cause a concrete failure under a specific condition, submit it even "
+    "when intent or real-world reachability is uncertain. State the condition and precise missing fact "
+    "in the candidate itself. Check whether the change now relies on an existing limitation. "
+    "Trace a changed assumption to the caller, consumer or deployment that must satisfy it. "
+    "If later evidence disproves the claim, call "
     "withdraw_candidate with its returned C# target and a concrete reason. Silence "
     "never withdraws a reported candidate. "
     "For every candidate finding, affected_location must be an exact changed repository path "
@@ -881,6 +894,27 @@ def _load_json(path: Path, *, expected: type) -> Any:
     if not isinstance(value, expected):
         raise ValueError(f"review workspace file has wrong shape: {path.name}")
     return value
+
+
+def _git_added_lines(workspace: Path, base_sha: str, head_sha: str) -> dict[str, frozenset[int]]:
+    """Read the whole PR once, independently of specialist diff pagination."""
+    from pr_reviewer.github_review_notes import diff_snapshot_lines
+
+    with subprocess.Popen(
+        ["git", "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff",
+         "--no-textconv", "--find-renames", "--unified=0", "--src-prefix=a/",
+         "--dst-prefix=b/", f"{base_sha}...{head_sha}", "--"],
+        cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        assert process.stdout is not None
+        paths, added = diff_snapshot_lines(
+            raw.decode("utf-8", errors="surrogateescape") for raw in process.stdout
+        )
+    if process.returncode:
+        # Never substitute a partial specialist page for an unavailable full diff.
+        print("WARN: complete diff unavailable for candidate line validation", file=sys.stderr)
+        return {}
+    return {path: frozenset(added.get(path, ())) for path in paths}
 
 
 def _git_changed_files(workspace: Path, base_sha: str, head_sha: str) -> tuple[str, ...]:
@@ -1600,11 +1634,14 @@ def build_controller(
         thread_matcher=thread_matcher,
         remediator=remediator,
         finalizer=finalizer,
-        evidence_store_factory=lambda: EvidenceStore(max_content_bytes=max(
-            64 * 1024,
-            config.delegated_summary_max_source_bytes
-            or config.model_context_tokens * 4,
-        )),
+        evidence_store_factory=lambda: EvidenceStore(
+            max_content_bytes=max(
+                64 * 1024,
+                config.delegated_summary_max_source_bytes or config.model_context_tokens * 4,
+            ),
+            added_lines=(_git_added_lines(config.workspace, *immutable_diff_range)
+                         if immutable_diff_range else None),
+        ),
         artifact_output_root=config.artifact_root,
         performance_snapshot=gateway.performance_snapshot,
         event_sink=event_sink,

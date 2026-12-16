@@ -155,6 +155,12 @@ def review_config(env, repo, artifacts, head):
         "PR_HEAD_SHA": head, "IS_FORK_PR": "false", "REVIEW_STRATEGY": "specialists_evaluate",
         "PUBLISH_MODE": "review_comment",
         "SPECIALIST_DEPENDENCY_LOOKUP": env.get("SPECIALIST_DEPENDENCY_LOOKUP", "false"),
+        # The planner divides these global ceilings among the initial assignments.
+        # A single large component may use the available time beyond 64 fast turns.
+        "SPECIALIST_MAX_MODEL_TURNS_PER_SESSION": env.get(
+            "SPECIALIST_MAX_MODEL_TURNS_PER_SESSION", env.get("SPECIALIST_MAX_TOTAL_MODEL_TURNS", "320")),
+        "SPECIALIST_MAX_TOOL_CALLS_PER_SESSION": env.get(
+            "SPECIALIST_MAX_TOOL_CALLS_PER_SESSION", env.get("SPECIALIST_MAX_TOTAL_TOOL_CALLS", "640")),
         "SPECIALIST_MAX_TOKENS": env.get("SPECIALIST_MAX_TOKENS", str(REVIEWBENCH_OUTPUT_TOKENS)),
         "SPECIALIST_PLANNER_MAX_TOKENS": env.get("SPECIALIST_PLANNER_MAX_TOKENS", str(REVIEWBENCH_OUTPUT_TOKENS)),
         "SPECIALIST_TEMPERATURE": env.get("RB_CONFIG_TEMPERATURE", "0.8"),

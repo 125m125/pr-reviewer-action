@@ -506,7 +506,7 @@ def test_ci_failures_are_assigned_after_component_plan_without_becoming_findings
     assert not result.artifact["accepted_candidates"]
 
 
-def test_controller_projects_admitted_legacy_work_to_stable_investigations(tmp_path):
+def test_controller_keeps_reported_leads_and_ignores_legacy_actions(tmp_path):
     controller = _controller(tmp_path)
     state = _RunState(
         _inputs(tmp_path), EventJournal(), RunDeadline(0, 100, PhaseShares()), EvidenceStore(),
@@ -537,9 +537,8 @@ def test_controller_projects_admitted_legacy_work_to_stable_investigations(tmp_p
         controller._admit_investigation_lead_state(state, result)
 
     snapshot = state.investigations.snapshot()
-    obligation_work, lead_work = snapshot.investigations
-    assert obligation_work.owner_assignment_id == lead_work.owner_assignment_id == "worker"
-    assert obligation_work.obligation_ids == (obligation.id,)
+    lead_work, = snapshot.investigations
+    assert lead_work.owner_assignment_id == "worker"
     assert lead_work.affected_paths == ("src/worker.py",)
     assert lead_work.supporting_paths == ("docs/api.md",)
     assert lead_work.evidence_ids == ("E1",)
@@ -580,16 +579,61 @@ def test_controller_admits_questions_only_for_active_owned_paths(tmp_path):
     accepted = submit(first)
     assert accepted["accepted"]
     assert submit(first)["duplicate"]
-    second = submit({**first, "question": "Is the default unchanged?"})
+    second = submit({"question": "Is the default unchanged?", "path": "./src\\worker.py",
+                     "next_action": "Read defaults."})
+    assert second["accepted"]
     assert second["investigation_id"] != accepted["investigation_id"]
     answered = submit({
         "investigation_id": accepted["investigation_id"], "revision": accepted["revision"],
         "status": "answered", "conclusion": "The retry branch is unreachable.",
+        "question": first["question"], "affected_paths": ["outside.py"], "targets": [],
     })
     assert answered["revision"] == 2
+    assert answered["ignored_fields"] == ["affected_paths", "question", "targets"]
+    assert state.investigations.get(accepted["investigation_id"]).affected_paths == ("src/worker.py",)
+    stale = submit({"investigation_id": accepted["investigation_id"], "revision": 1,
+                    "status": "blocked", "conclusion": "Cannot inspect."})
+    assert stale["code"] == "stale_revision"
+    assert stale["retry"]["revision"] == 2
+    assert stale["fields"] == ["revision"]
+    direct = {"question": "Can the worker retry twice?", "status": "answered",
+              "path": "./src\\worker.py", "affected_paths": ["src/worker.py"],
+              "supporting_paths": ["src/worker.py", "docs/api.md"]}
+    assert submit(direct)["code"] == "missing_conclusion"
+    direct["conclusion"] = "The loop exits after the first retry."
+    assert submit({**direct, "path": "outside.py"})["code"] == "duplicate_path_fields"
+    receipt = submit(direct)
+    assert receipt["accepted"] and receipt["status"] == "answered"
+    assert "supporting" in receipt["warning"]
+    record = state.investigations.get(receipt["investigation_id"])
+    assert record.affected_paths == ("src/worker.py",)
+    assert record.supporting_paths == ("docs/api.md",)
+    assert record.conclusion == direct["conclusion"] and not record.next_action
+    assert submit(direct)["duplicate"]
+    defect = submit({**direct, "question": "Can the worker drop a retry?", "disposition": "confirmed_defect"})
+    assert defect["accepted"] and defect["status"] == "open"
+    pending = state.investigations.get(defect["investigation_id"])
+    assert state.investigations.eligible(pending)
+    assert "report_candidate" in pending.next_action
+    state.candidate_occurrences["report"] = controller_module.CandidateFinding(
+        candidate_id="candidate-1", root_cause_fingerprint="fingerprint", claim=direct["conclusion"],
+        investigation_id=pending.investigation_id, collector_session_id="S1",
+    )
+    controller._project_investigation_leads(state)
+    resolved = state.investigation_leads[pending.investigation_id]
+    assert resolved.status is controller_module.InvestigationLeadStatus.RESOLVED_CANDIDATE
+    assert resolved.candidate_ids == ("candidate-1",)
+    pending = submit({**first, "question": "Is the queue full?", "status": "open",
+                      "disposition": "suspected_defect"})
+    assert pending["accepted"] and pending["status"] == "open"
+    blocked = submit({"investigation_id": pending["investigation_id"], "revision": pending["revision"],
+                      "status": "blocked", "disposition": "no_defect", "conclusion": "Waiting on docs."})
+    assert blocked["status"] == "blocked" and "warning" in blocked
     state.quarantined_session_ids.add("S1")
     assert not submit({**first, "question": "Can a quarantined worker write?"})["accepted"]
-    assert [item.status for item in state.investigations.snapshot().investigations] == ["answered", "open"]
+    assert [item.status for item in state.investigations.snapshot().investigations] == [
+        "answered", "open", "answered", "answered", "blocked",
+    ]
 
 
 def test_controller_admits_and_explicitly_resolves_session_investigation_lead(tmp_path):
@@ -656,7 +700,13 @@ def test_new_lead_assignment_keeps_supporting_paths_out_of_owned_diff_scope(tmp_
         origin_session_id="S1", supporting_paths=("docs/DeveloperGuide.md",),
     )
     state.investigation_leads[lead.lead_id] = lead
+    work = state.investigations.open(
+        "worker", question=lead.summary, next_action=lead.next_action,
+        affected_paths=lead.affected_paths, supporting_paths=lead.supporting_paths,
+        evidence_ids=lead.evidence_ids, source_key=("lead", lead.lead_id),
+    )
     assignments = controller._followup_assignments(state, (NegotiationAction(
+        investigation_id=work.investigation_id, action_revision=work.revision,
         kind="new_session", session_id=None, obligation_ids=(), lead_ids=(lead.lead_id,),
         expected_evidence=("repository",), estimated_turns=1,
         reason="Compare the changed fallback with the developer guide.", expected_coverage_gain=1,
@@ -998,6 +1048,16 @@ def test_critic_response_diagnostics_are_bounded_and_attachment_safe():
     assert diagnostics["ignored_fields"] == ("rationale",)
     assert len(diagnostics["response_digest"]) == 64
     assert "long model explanation" not in str(diagnostics)
+
+
+def test_verification_question_survives_long_preamble_without_expanding_public_note():
+    from pr_reviewer.specialist_runtime.controller import _verification_question
+
+    question = "Which setting enables automatic retries?"
+    text = "Prior evidence:" + "a" * 64 + " confirms this. " + "Long recap. " * 60 + question + " More details."
+    internal = _verification_question(text)
+    assert question in internal and "evidence:" not in internal
+    assert _verification_question(internal, public=True) == question
 
 
 def test_partial_critic_result_identifies_only_missing_decisions():
@@ -1672,6 +1732,43 @@ def test_critic_receives_bounded_retained_evidence_excerpt_and_metadata(tmp_path
     assert "candidate_assessments" in observed
 
 
+def test_critic_sizes_full_sources_before_splitting_and_preserves_small_budget_fallback(tmp_path):
+    observed = []
+
+    def critic(request):
+        observed.append(request.context)
+        return {"actions": [{"candidate_id": item.candidate_id, "action": "keep"}
+                            for item in request.context["candidates"]]}
+
+    critic.max_context_bytes = 9000
+    controller = _controller(tmp_path, critic=critic)
+    state = _RunState(_inputs(tmp_path), EventJournal(), RunDeadline(0, 100, PhaseShares()), EvidenceStore())
+    source = "head\n" * 1000 + "const DEFAULT_MAX_PATHS: usize = 10_000;"
+    candidates = tuple(CandidateFinding(candidate_id=f"C{i}", root_cause_fingerprint="r", claim="claim")
+                       for i in range(2))
+    context = {
+        "candidates": candidates, "candidate_assessments": {}, "obligations": {},
+        "candidate_evidence": {item.candidate_id: ({
+            "evidence_id": "E1", "retained_bytes": len(source), "content_excerpt": source[:1200],
+            "excerpt_selection": "source prefix", "excerpt_truncated": True,
+        },) for item in candidates},
+    }
+    retained = {"E1": state.evidence.add_tool_result(
+        session_id="s", tool="read_file", arguments={"path": "rate_limit.rs"},
+        result={"status": "ok", "content": source},
+    )}
+    expanded = controller._expand_critic_evidence(context, retained, critic.max_context_bytes)
+    _, fallback, count = controller._run_critic_batches(state, expanded)
+    assert count == len(observed) == 2 and not fallback
+    for batch in observed:
+        assert controller._critic_context_bytes(batch) <= critic.max_context_bytes
+        record = next(iter(batch["candidate_evidence"].values()))[0]
+        assert record["content_excerpt"] == source and not record["excerpt_truncated"]
+    small = controller._expand_critic_evidence(context, retained, 4000)
+    excerpt = small["candidate_evidence"]["C0"][0]
+    assert excerpt["excerpt_truncated"] and 1200 <= len(excerpt["content_excerpt"]) < len(source)
+
+
 def test_critic_receives_latest_collector_doubts_not_private_todos(tmp_path):
     observed = {}
 
@@ -1703,9 +1800,10 @@ def test_critic_receives_latest_collector_doubts_not_private_todos(tmp_path):
     assert assessment["unknowns"] == ("The SDK may use a different credential.",)
     assert "PRIVATE TODO" not in str(observed["candidate_assessments"])
     excerpt = observed["candidate_evidence"]["candidate-delivery"][0]
-    assert excerpt["content_excerpt"] == "process()"
-    assert excerpt["excerpt_truncated"] is True
-    assert excerpt["excerpt_selection"] == "validated delegated excerpt"
+    assert excerpt["content_excerpt"] == "def process(): pass"
+    assert excerpt["excerpt_truncated"] is False
+    assert excerpt["excerpt_selection"] == "full retained source"
+    assert excerpt["excerpt_locator"] == "line 1"
     assert excerpt["truncated"] is False
 
 
@@ -1966,6 +2064,101 @@ class _SuccessfulSession:
             advertised_tools=result.advertised_tools,
             tool_activity=result.tool_activity,
         )
+
+
+@pytest.mark.parametrize("outcome,second,expected", [
+    ("resubmit", "keep", "keep"), ("resubmit", "request_verification", "request_verification"),
+    ("resubmit", "reject", "reject"), ("drop", None, "reject"),
+    ("keep_verification", None, "request_verification"), ("failed", None, "request_verification"),
+    ("bad_id", None, "request_verification"), ("no_slot", None, "request_verification"),
+    ("no_question", None, "request_verification"), ("search_only", None, "request_verification"),
+])
+def test_one_verification_round_preserves_unresolved_requests(tmp_path, outcome, second, expected):
+    calls = []
+    question = "Are duplicate deliveries allowed?"
+
+    class Verifier(_SuccessfulSession):
+        def verify_candidate(self, candidate, premise):
+            calls.append("specialist")
+            assert premise == question
+            if outcome == "failed":
+                raise TimeoutError("verification unavailable")
+            record = self.evidence_store.add_tool_result(
+                session_id=self.session_id, tool="web_search" if outcome == "search_only" else "read_file",
+                arguments={"path": "contract.md"},
+                result={"status": "ok", "content": "Retry can repeat delivery."}, category="implementation",
+            )
+            return SessionResult(
+                session_id=self.session_id, state=SessionState.COMPLETE,
+                checkpoint=SessionCheckpoint(session_id=self.session_id, state=SessionState.COMPLETE),
+                budget=BudgetUsage(model_turns=1, tool_calls=1),
+            ), {"outcome": "resubmit" if outcome in ("bad_id", "search_only") else outcome, "conclusion": "Read contract",
+                "evidence_ids": ["unknown" if outcome == "bad_id" else record.id]}
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        return Verifier(assignment, evidence_store, obligations, expected_session_id)
+
+    def critic(request):
+        calls.append("critic")
+        item, = request.context["candidates"]
+        if "verification" in request.context:
+            assert any(row["path"] == "contract.md" for row in request.context["candidate_evidence"][item.candidate_id])
+            action = second
+        else:
+            action = "request_verification"
+        return {"actions": [{"candidate_id": item.candidate_id, "action": action,
+                             "verification_question": "" if outcome == "no_question" else question}]}
+
+    inputs = _inputs(tmp_path)
+    if outcome == "no_slot":
+        inputs = replace(inputs, config=replace(inputs.config, max_followup_sessions=0))
+    result = _controller(tmp_path, critic=critic, session_factory=factory).run(inputs)
+    if outcome != "failed":
+        assert not [event.payload for event in result.events if event.kind == "candidate_verification_failed"]
+    expected_calls = ["critic"] if outcome in ("no_slot", "no_question") else ["critic", "specialist"]
+    assert calls == expected_calls + (["critic"] if second else [])
+    if expected == "request_verification" and outcome != "no_question":
+        assert any(question in note.markdown for note in result.notes)
+    assert bool(result.artifact["accepted_candidates"]) == (expected == "keep")
+    assert bool(result.artifact["rejected_candidates"]) == (expected == "reject")
+    assert any(note.kind.value == "verification_request" for note in result.notes) == (expected == "request_verification")
+
+
+@pytest.mark.parametrize("decision", ["keep", "request_verification"])
+def test_verification_discovery_gets_independent_nonrecursive_critic(tmp_path, decision):
+    seen = []
+
+    class Verifier(_SuccessfulSession):
+        def verify_candidate(self, candidate, premise):
+            evidence = self.evidence_store.add_tool_result(
+                session_id=self.session_id, tool="read_file", arguments={"path": "src/worker.py"},
+                result={"status": "ok", "content": "The retry path repeats processing."}, category="implementation",
+            )
+            self.candidate_findings = (replace(
+                candidate, candidate_id="distinct", claim="A different retry fails",
+                collector_session_id=self.session_id, supporting_evidence_ids=(evidence.id,),
+                confidence_rationale=candidate.confidence_rationale.replace(candidate.supporting_evidence_ids[0], evidence.id),
+            ),)
+            return SessionResult(
+                session_id=self.session_id, state=SessionState.COMPLETE,
+                checkpoint=SessionCheckpoint(session_id=self.session_id, state=SessionState.COMPLETE),
+                budget=BudgetUsage(model_turns=1, tool_calls=1),
+            ), {"outcome": "drop", "conclusion": "The original concern was disproved.", "evidence_ids": [evidence.id]}
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        return Verifier(assignment, evidence_store, obligations, expected_session_id)
+
+    def critic(request):
+        item, = request.context["candidates"]
+        seen.append(item.candidate_id)
+        return {"actions": [{"candidate_id": item.candidate_id, "verification_question": "Which branch runs?",
+                             "action": decision if item.candidate_id == "distinct" else "request_verification"}]}
+
+    result = _controller(tmp_path, critic=critic, session_factory=factory).run(_inputs(tmp_path))
+    assert seen == ["candidate-delivery", "distinct"]
+    assert {d["candidate_id"]: d["action"] for d in result.artifact["candidate_dispositions"]} == {
+        "candidate-delivery": "reject", "distinct": decision,
+    }
 
 
 def test_controller_runs_obligations_assignments_sessions_and_finalizer(tmp_path):
@@ -3228,7 +3421,7 @@ def test_lead_followup_retires_question_without_new_cited_evidence(tmp_path):
     assert any(event.kind == "investigation_attempt_finished" for event in result.events)
 
 
-def test_gateway_negotiator_receives_compact_targets_and_skips_empty_second_wave(tmp_path):
+def test_gateway_negotiator_receives_compact_targets_and_only_offers_unknown_for_bare_obligations(tmp_path):
     requests = []
 
     class Gateway:
@@ -3238,12 +3431,12 @@ def test_gateway_negotiator_receives_compact_targets_and_skips_empty_second_wave
             return ModelTurnResult(
                 response={},
                 tool_calls=(),
-                text='{"kind":"resume","target":"U1","reason":"Run one bounded owner check."}',
+                text='{"kind":"record_unknown","target":"U1","reason":"Record unresolved coverage."}',
                 text_source="content",
                 finish_reason="stop",
                 usage={},
                 request_diagnostics={},
-                content='{"kind":"resume","target":"U1","reason":"Run one bounded owner check."}',
+                content='{"kind":"record_unknown","target":"U1","reason":"Record unresolved coverage."}',
                 reasoning="",
             )
 
@@ -3280,12 +3473,11 @@ def test_gateway_negotiator_receives_compact_targets_and_skips_empty_second_wave
         artifact_output_root=tmp_path,
     ).run(inputs)
 
-    # Progress triggers a second scheduling round, but it has no eligible target.
-    # An unresolved obligation alone is not a reason to call the model again.
     assert len(requests) == 1
     assert all("obligation_id" not in target for target in requests[0]["negotiation_state"]["targets"])
-    assert result.artifact["evidence"]
-    assert [event.payload["round"] for event in result.events if event.kind == "negotiation_round"] == [1, 2]
+    assert all(target["allowed_actions"] == ["record_unknown"] or target["allowed_actions"] == ("record_unknown",)
+               for target in requests[0]["negotiation_state"]["targets"])
+    assert [event.payload["round"] for event in result.events if event.kind == "negotiation_round"] == [1]
 
 
 @pytest.mark.parametrize("failed_evidence", [False, True])
@@ -3315,8 +3507,12 @@ def test_unproductive_followup_retires_target_and_tries_a_different_one(tmp_path
                 request_diagnostics={},
             )
 
-    class NoProgressSession(_ResumeSession):
+    class NoProgressSession(_InvestigationResumeSession):
+        questions = ("Does the caller handle retries?", "Can the input be missing?")
+
         def explore(self):
+            if not self.calls:
+                self._open_questions()
             self.calls += 1
             if failed_evidence:
                 self.evidence_store.add_tool_result(
@@ -3330,12 +3526,13 @@ def test_unproductive_followup_retires_target_and_tries_a_different_one(tmp_path
                 state=SessionState.CHECKPOINT,
                 unknowns=self.assignment.obligation_ids,
             )
-            return SessionResult(
+            self.last_result = SessionResult(
                 session_id=self.session_id,
                 state=SessionState.CHECKPOINT,
                 checkpoint=checkpoint,
                 budget=BudgetUsage(model_turns=self.calls),
             )
+            return self.last_result
 
     recipe = RecipePolicy(
         id="delivery",
@@ -3384,8 +3581,8 @@ def test_unproductive_followup_retires_target_and_tries_a_different_one(tmp_path
         for event in result.events
         if event.kind == "negotiation_action"
     ]
-    assert len(actions) == request_count
-    targeted = [tuple(action["obligation_ids"]) for action in actions]
+    targeted = [action["investigation_id"] for action in actions if "investigation_id" in action]
+    assert len(targeted) >= 2
     assert len(set(targeted)) == len(targeted)
     assert [
         event.payload["round"]
@@ -3399,12 +3596,22 @@ def test_exhausted_question_does_not_skip_other_checks_on_the_same_obligation(tm
     questions = []
     checks = ("Inspect worker dispatch for empty jobs.", "Inspect worker retry scheduling.")
 
-    class TerminalQuestionSession(_ResumeSession):
-        def apply_coverage_feedback(self, gaps, question=""):
-            super().apply_coverage_feedback(gaps)
-            questions.append(question)
+    class TerminalQuestionSession(_InvestigationResumeSession):
+        def _open_questions(self):
+            for check in checks:
+                receipt = self.open_investigation({
+                    "question": check, "path": self.changed_files[0],
+                    "next_action": check,
+                    "targets": [self.assignment.obligation_ids[0]],
+                })
+                assert receipt["accepted"], receipt
+
+        def apply_investigation_lead_feedback(self, _target, lead, _prior_work):
+            questions.append(lead.next_action)
 
         def explore(self):
+            if not self.calls:
+                self._open_questions()
             self.calls += 1
             terminal = ObligationDisposition.EXHAUSTED if self.calls == 1 else later_disposition
             checkpoint = SessionCheckpoint(
@@ -3491,7 +3698,7 @@ def test_record_unknown_status_change_does_not_trigger_another_negotiation_round
     assert len(calls) == 1
     if continuation_blocked:
         state = calls[0].context["negotiation_state"]
-        assert state.session_resources == ()
+        assert all(resource.remaining_model_turns == 0 for resource in state.session_resources)
         assert state.checkpoints  # Retained work remains available.
     assert [event.payload["round"] for event in result.events if event.kind == "negotiation_round"] == [1]
 
@@ -3664,7 +3871,7 @@ def test_handoff_fallback_clips_long_facts_at_word_boundaries():
     assert "…" in summary[1]
 
 
-def test_specialist_failure_gets_one_bounded_followup_reassignment(tmp_path):
+def test_specialist_failure_does_not_schedule_unrecorded_followup(tmp_path):
     attempts = []
 
     def factory(
@@ -3681,9 +3888,8 @@ def test_specialist_failure_gets_one_bounded_followup_reassignment(tmp_path):
 
     result = _controller(tmp_path, session_factory=factory).run(_inputs(tmp_path))
 
-    assert len(attempts) == 2
-    assert "followup" in attempts[1]
-    assert result.artifact["recipes"]["delivery"]["status"] == "covered"
+    assert len(attempts) == 1
+    assert not result.artifact["investigations"]["attempts"]
     assert any(
         item["component"].startswith("specialist:")
         for item in result.artifact["degradation"]
@@ -3757,6 +3963,182 @@ class _ResumeSession:
         return replace(result, state=SessionState.COMPLETE, report={"summary": "done"})
 
 
+def test_rejected_draft_research_reaches_owner_once_with_full_payload(tmp_path):
+    seen = []
+
+    class DraftSession(_InvestigationResumeSession):
+        questions = ()
+
+        def explore(self):
+            result = super().explore()
+            if self.calls == 1:
+                result = replace(result, pending_candidate_drafts=({
+                    "lead": "L-draft",
+                    "draft": {"claim": "Retries lose work", "affected_location": "src/worker.py:7",
+                              "manual_validation": "Run two deliveries."},
+                    "reason": "Missing proof of retry contract", "evidence_ids": (),
+                },))
+            self.last_result = result
+            return result
+
+        def apply_investigation_lead_feedback(self, target, lead, prior_work):
+            seen.append(prior_work["rejected_draft"]["draft"]["manual_validation"])
+            receipt = self.open_investigation({
+                "investigation_id": lead.investigation_id, "revision": 1,
+                "status": "answered", "conclusion": "The caller deduplicates deliveries.",
+                "disposition": "no_defect",
+            })
+            assert receipt["accepted"], receipt
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        return DraftSession(assignment, evidence_store, obligations, expected_session_id)
+
+    inputs = _inputs(tmp_path)
+    result = _controller(tmp_path, session_factory=factory, negotiator=None).run(replace(
+        inputs, config=replace(inputs.config, max_followup_sessions=0),
+    ))
+    assert seen == ["Run two deliveries."]
+    assert result.artifact["evaluation_status"] == "complete"
+    assert not result.artifact["accepted_candidates"]
+
+
+class _InvestigationResumeSession(_ResumeSession):
+    questions = ("Does the change preserve the caller contract?",)
+
+    def bind_investigation_handler(self, handler, view, *, start_scan):
+        self.open_investigation = handler
+        self.conversation = Conversation(system="Review", tool_schemas=[{"name": "read_file"}])
+        self.changed_files = self.assignment.owned_changed_paths
+
+    def _open_questions(self):
+        for question in self.questions:
+            receipt = self.open_investigation({
+                "question": question, "path": self.changed_files[0],
+                "next_action": "Read the caller for " + question,
+            })
+            assert receipt["accepted"], receipt
+
+    def explore(self):
+        if not self.calls:
+            self._open_questions()
+        self.last_result = super().explore()
+        return self.last_result
+
+    def apply_investigation_lead_feedback(self, _target, lead, _prior_work):
+        self.apply_coverage_feedback((lead.lead_id,))
+
+    def finalize(self):
+        return replace(self.last_result, state=SessionState.COMPLETE, report={"summary": "done"})
+
+
+@pytest.mark.parametrize(("scans", "expected_attempts", "degraded"), [
+    (("pending", "complete"), 2, False),
+    (("pending", "pending"), 2, True),
+    (("pending", "read", "complete"), 3, False),
+    (("pending", "question", "complete"), 3, False),
+])
+def test_pending_scan_retries_same_specialist_until_stalled_or_finished(
+    tmp_path, scans, expected_attempts, degraded,
+):
+    sessions = []
+    observed = []
+
+    class ScanSession(_InvestigationResumeSession):
+        def resume_diff_scan(self):
+            observed.append(("retry", self.session_id))
+            return True
+
+        def explore(self):
+            phase = scans[self.calls] if self.calls < len(scans) else "complete"
+            self.calls += 1
+            observed.append((phase, self.session_id))
+            if phase == "question":
+                self._open_questions()
+            self.last_result = SessionResult(
+                self.session_id, SessionState.CHECKPOINT,
+                SessionCheckpoint(self.session_id, SessionState.CHECKPOINT),
+                BudgetUsage(model_turns=self.calls),
+                diff_scan={"status": "complete" if phase == "complete" else "pending",
+                           "progress": (0, 2 if phase == "read" else 1)},
+            )
+            return self.last_result
+
+        def apply_investigation_lead_feedback(self, _target, lead, _prior_work):
+            assert self.last_result.diff_scan["status"] == "complete"
+            observed.append(("assigned question", self.session_id))
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        session = ScanSession(assignment, evidence_store, obligations, expected_session_id)
+        sessions.append(session)
+        return session
+
+    inputs = _inputs(tmp_path)
+    result = _controller(tmp_path, session_factory=factory, negotiator=None).run(replace(
+        inputs, config=replace(inputs.config, max_followup_sessions=0),
+    ))
+
+    assert len(sessions) == 1
+    assert {session_id for _, session_id in observed} == {sessions[0].session_id}
+    assert sum(kind == "retry" for kind, _ in observed) == expected_attempts - 1
+    assert [kind for kind, _ in observed if kind in scans][:expected_attempts] == list(scans)
+    assert any("diff scan retry added no coverage" in entry["reason"]
+               for entry in result.artifact["degradation"]) == degraded
+    if "question" in scans:
+        assert [kind for kind, _ in observed].index("assigned question") > [
+            kind for kind, _ in observed
+        ].index("complete")
+
+
+def test_stalled_scan_hands_off_accepted_question_with_retained_diff(tmp_path):
+    from pr_reviewer.specialist_runtime.evidence import EvidenceProvenance
+
+    events = []
+    prior = []
+
+    class ScanSession(_InvestigationResumeSession):
+        def resume_diff_scan(self):
+            events.append("scan retry")
+            return True
+
+        def explore(self):
+            self.calls += 1
+            if self.calls == 1:
+                self._open_questions()
+                self.evidence_store.add_tool_result(
+                    session_id=self.session_id, tool="read_pr_diff",
+                    arguments={"path": self.changed_files[0]},
+                    result={"status": "ok", "content": "+dispatch(item)"},
+                    category="implementation",
+                    provenance=EvidenceProvenance(head_sha=inputs.head_sha),
+                )
+            self.last_result = SessionResult(
+                self.session_id, SessionState.CHECKPOINT,
+                SessionCheckpoint(self.session_id, SessionState.CHECKPOINT),
+                BudgetUsage(model_turns=self.calls),
+                diff_scan={"status": "pending", "progress": (0, 1),
+                           "next_diff_reads": [{"path": self.changed_files[0], "offset": 2}]},
+            )
+            return self.last_result
+
+    class DeepSession(_ResumeSession):
+        def apply_investigation_lead_feedback(self, _target, lead, prior_work):
+            events.append("focused handoff")
+            prior.append(prior_work)
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        cls = DeepSession if assignment.investigation_leads else ScanSession
+        return cls(assignment, evidence_store, obligations, expected_session_id)
+
+    inputs = _inputs(tmp_path)
+    result = _controller(tmp_path, session_factory=factory, negotiator=None).run(inputs)
+
+    assert events == ["scan retry", "focused handoff"]
+    assert prior[0]["evidence"][0]["excerpt"] == "+dispatch(item)"
+    assert list(prior[0]["unread_diff"]) == [{"path": "src/worker.py", "offset": 2}]
+    attempt, = result.artifact["investigations"]["attempts"]
+    assert attempt["assignment_id"] != attempt["prior_owner_assignment_id"]
+
+
 def test_negotiator_failure_uses_live_budget_fallback_resume(tmp_path):
     sessions = []
 
@@ -3765,7 +4147,7 @@ def test_negotiator_failure_uses_live_budget_fallback_resume(tmp_path):
         expected_session_id,
     ):
         del lease, snapshot, coverage
-        session = _ResumeSession(
+        session = _InvestigationResumeSession(
             assignment, evidence_store, obligations, expected_session_id,
         )
         sessions.append(session)
@@ -3978,10 +4360,12 @@ def test_batched_adjudication_runs_compact_dedup_without_reversing_decisions(tmp
         calls.append(request)
         if "critic_deduplication" in request.context:
             assert {c["candidate_id"] for c in request.context["candidates"]} == {"C0", "C1"}
-            assert "candidate_evidence" not in request.context
+            assert request.context["candidate_evidence"]["C1"][0]["evidence_id"] == evidence.id
             if dedup_fails:
                 raise RuntimeError("dedup unavailable")
-            return {"actions": [{"candidate_id": "C1", "action": "merge", "target_id": "C0"},
+            return {"actions": [{"candidate_id": "C1", "action": "merge", "target_id": "C0",
+                                 "merge_basis": {"same_fix": "Make the write idempotent.",
+                                                 "source_evidence_id": evidence.id, "target_evidence_id": evidence.id}},
                                 {"candidate_id": "C0", "action": "reject"},
                                 {"candidate_id": "C2", "action": "keep"}]}
         return {"actions": [{"candidate_id": c.candidate_id,
@@ -4551,8 +4935,9 @@ def test_critic_only_repairs_a_merge_when_it_has_a_feasible_target(tmp_path, cro
         assert any(item["kind"] == "critic_merge_repair_skipped" for item in result.artifact["events"])
 
 
-def test_critic_degradation_emits_one_verification_request_per_controller_root(
-    tmp_path,
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_critic_degradation_preserves_distinct_claims_sharing_one_symbol(
+    tmp_path, duplicate,
 ):
     evidence_store = EvidenceStore()
     evidence_ids = tuple(
@@ -4604,6 +4989,9 @@ def test_critic_degradation_emits_one_verification_request_per_controller_root(
             manual_validation="Exercise validate_budget at the context boundary.",
         ),
     )
+    if duplicate:
+        candidates = (candidates[0], replace(candidates[1], claim=candidates[0].claim,
+                                            causal_chain=candidates[0].causal_chain))
     inputs = replace(
         _inputs(tmp_path),
         topology={
@@ -4659,12 +5047,11 @@ def test_critic_degradation_emits_one_verification_request_per_controller_root(
         obligation_deriver=lambda *args, **kwargs: (obligation,),
     ).run(inputs)
 
-    assert len(critic_inputs) == 1
-    assert critic_inputs[0].candidate_id == "budget-line"
-    assert critic_inputs[0].contributor_candidate_ids == (
-        "budget-line",
-        "budget-path",
-    )
+    stats = result.artifact["candidate_statistics"]
+    assert stats["admitted"] == 2
+    assert stats["merged_before_critic"] == stats["merged"] == int(duplicate)
+    assert len(critic_inputs) == stats["submitted"] == 2 - int(duplicate)
+    assert {key for item in critic_inputs for key in item.contributor_candidate_ids} == {"budget-line", "budget-path"}
     root_dispositions = [
         item for item in result.artifact["candidate_dispositions"]
         if item["candidate_id"] in {"budget-line", "budget-path"}
@@ -4672,18 +5059,13 @@ def test_critic_degradation_emits_one_verification_request_per_controller_root(
     assert sum(
         item["action"] == "request_verification"
         for item in root_dispositions
-    ) == 1
-    assert any(
-        item["candidate_id"] == "budget-path"
-        and item["action"] == "merge"
-        and item["target_id"] == "budget-line"
-        for item in root_dispositions
-    )
+    ) == len(critic_inputs)
+    assert sum(item["action"] == "merge" for item in root_dispositions) == int(duplicate)
     assert len([
         note for note in result.notes
         if note.kind is ReviewNoteKind.VERIFICATION_REQUEST
         and "validate_budget" in note.markdown
-    ]) == 1
+    ]) == len(critic_inputs)
 
 
 def test_duplicate_candidate_ids_are_scoped_per_occurrence_for_adjudication(tmp_path):
@@ -5989,7 +6371,7 @@ def test_degraded_handoff_keeps_valid_model_prose_and_focus(
     )
 
 
-def test_followup_wave_can_replace_completed_initial_session_at_capacity(tmp_path):
+def test_spare_followup_capacity_does_not_create_investigations(tmp_path):
     inputs = _inputs(tmp_path)
     recipe = RecipePolicy(
         id="delivery",
@@ -6030,7 +6412,7 @@ def test_followup_wave_can_replace_completed_initial_session_at_capacity(tmp_pat
         negotiator=prematurely_record_unknown,
     ).run(inputs)
 
-    assert any(
+    assert not any(
         "-followup-" in item["id"]
         for item in result.artifact["assignments"]
     )
@@ -6072,15 +6454,15 @@ def test_failed_specialist_requests_retain_attempt_budget_without_event_replay(t
     result = _controller(tmp_path, session_factory=factory).run(_inputs(tmp_path))
     totals = result.artifact["budgets"]["totals"]
 
-    assert totals["specialist_model_requests"] == 2
-    assert totals["specialist_model_failed"] == 2
-    assert totals["model_turns"] == 2
-    assert len(result.artifact["budgets"]["sessions"]) == 2
+    assert totals["specialist_model_requests"] == 1
+    assert totals["specialist_model_failed"] == 1
+    assert totals["model_turns"] == 1
+    assert len(result.artifact["budgets"]["sessions"]) == 1
     assert len({
         event["payload"]["request_id"]
         for event in result.artifact["events"]
         if event["kind"] == "specialist_request_started"
-    }) == 2
+    }) == 1
 
 
 def test_recoverable_provider_history_failure_reuses_same_session_and_budget(
@@ -6177,9 +6559,9 @@ def test_hanging_specialist_gateway_is_bounded_and_accounted_in_artifact(tmp_pat
         ).run(inputs)
         totals = result.artifact["budgets"]["totals"]
 
-        assert totals["specialist_model_requests"] == 2
-        assert totals["specialist_model_timed_out"] == 2
-        assert totals["model_turns"] == 2
+        assert totals["specialist_model_requests"] == 1
+        assert totals["specialist_model_timed_out"] == 1
+        assert totals["model_turns"] == 1
         assert result.publishing_ready is False or result.verdict == "notice"
     finally:
         release.set()
@@ -7841,11 +8223,15 @@ def test_hostile_writer_and_observer_never_escape_terminal_result(tmp_path):
 
 
 @dataclass
-class _HangingHookSession(_ResumeSession):
+class _HangingHookSession(_InvestigationResumeSession):
     hook: str
     entered: object
     release: object
     finalized: object
+
+    def _open_questions(self):
+        if self.hook == "feedback":
+            super()._open_questions()
 
     def update_lease(self, lease):
         if self.hook == "update_lease" and lease.phase.value == "followup":

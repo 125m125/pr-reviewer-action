@@ -1,7 +1,17 @@
 [
   {
+    "host": "pandas.pydata.org",
+    "path_prefixes": ["/docs/reference/api/"]
+  },
+  {
+    "host": "docs.npmjs.com",
+    "path_prefixes": ["/cli/"]
+  },
+  {
     "host": "docs.github.com",
     "path_prefixes": [
+      "/en/actions/using-workflows/workflow-syntax-for-github-actions",
+      "/en/pages/getting-started-with-github-pages/using-custom-actions-for-deployment",
       "/en/rest/commits/commits",
       "/en/rest/pulls/pulls",
       "/en/rest/using-the-rest-api/using-pagination-in-the-rest-api"
@@ -22,6 +32,18 @@
   },
   {
     "host": "pkg.go.dev",
-    "path_prefixes": ["/github.com/cli/go-gh/v2@v2.13.0/pkg/api"]
+    "path_prefixes": ["/github.com/cli/go-gh/v2@v2.13.0/pkg/api", "/github.com/cli/go-gh/v2/pkg/api"]
+  },
+  {
+    "host": "kotlinlang.org",
+    "path_prefixes": ["/api/core/kotlin-stdlib/kotlin.concurrent/"]
+  },
+  {
+    "host": "playwright.dev",
+    "path_prefixes": ["/docs/api/class-download"]
+  },
+  {
+    "host": "code.claude.com",
+    "path_prefixes": ["/docs/en/sub-agents"]
   }
 ]

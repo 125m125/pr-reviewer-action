@@ -111,7 +111,13 @@ def test_boundary_followup_includes_lead_causal_path_outside_participant_scope(t
         investigation_leads={lead.lead_id: lead},
     )
     controller = ReviewController(artifact_output_root=tmp_path)
+    work = state.investigations.open(
+        "", question=lead.summary, next_action=lead.next_action,
+        affected_paths=lead.affected_paths, evidence_ids=lead.evidence_ids,
+        source_key=("lead", lead.lead_id),
+    )
     action = NegotiationAction(
+        investigation_id=work.investigation_id, action_revision=work.revision,
         kind="new_session", obligation_ids=(), lead_ids=(lead.lead_id,),
         expected_evidence=("repository",), estimated_turns=1,
         reason="Existing sessions cannot inspect the causal path.", expected_coverage_gain=1,
@@ -267,17 +273,26 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
     assert state.investigation_leads[lead_id].next_action == "Read a/legacy.py for identifier normalization."
     from pr_reviewer.specialist_runtime.negotiation import compact_negotiation_context
 
-    negotiation = controller._negotiation_state(
-        replace(state, session_results={}), SimpleNamespace(snapshot=state.coverage.snapshot()), 0,
-    )
-    lead_targets = [row for row in compact_negotiation_context(negotiation)["targets"]
-                    if row["handle"].startswith("L")]
+    def negotiation_context(started):
+        negotiation_state = replace(state, session_results={})
+        negotiation_state.investigations = state.investigations
+        return compact_negotiation_context(controller._negotiation_state(
+            negotiation_state, SimpleNamespace(snapshot=state.coverage.snapshot()), started,
+        ))
+
+    lead_targets = [row for row in negotiation_context(0)["targets"]
+                    if row["handle"].startswith("I")]
     assert "+ request_id = payload.id" in lead_targets[0]["boundary_change_scope"]
 
     state.investigation_leads[lead_id] = replace(
         state.investigation_leads[lead_id],
         status=InvestigationLeadStatus.RESOLVED_NO_ISSUE,
         resolution_reason="The legacy caller never receives the unnormalized ID.",
+    )
+    record = state.investigations.get(state.investigation_leads[lead_id].investigation_id)
+    state.investigations.update(
+        record.owner_assignment_id, record.investigation_id, record.revision,
+        status="answered", conclusion="The legacy caller never receives the unnormalized ID.",
     )
     reopened = replace(
         assessments[0], disposition=ObligationDisposition.PARTIALLY_COVERED,
@@ -294,11 +309,8 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
     assert "assessment remains incomplete" in failure.reason
     lead = state.investigation_leads[lead_id]
     assert lead.status is InvestigationLeadStatus.OPEN
-    negotiation = controller._negotiation_state(
-        replace(state, session_results={}), SimpleNamespace(snapshot=state.coverage.snapshot()), 1,
-    )
-    target = next(row for row in compact_negotiation_context(negotiation)["targets"]
-                  if row["handle"].startswith("L"))
+    target = next(row for row in negotiation_context(1)["targets"]
+                  if row["handle"].startswith("I"))
     assert "legacy caller never receives" in target["last_conclusion"]
     assert "a/types.py" in target["next_actions"][0]
     assert "normalization again" not in target["next_actions"][0]
@@ -310,11 +322,16 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
     partial = next(item for item in prior["assessments"] if item["obligation_id"] == reopened.obligation_id)
     assert partial["disposition"] == "partially_covered"
     assert partial["omitted_paths"] == ["a/types.py"]
-    assert not partial["next_actions"]
+    assert "next_actions" not in partial
 
     from pr_reviewer.specialist_runtime import controller as controller_module
     state.investigation_leads[lead_id] = replace(
         state.investigation_leads[lead_id], status=InvestigationLeadStatus.BLOCKED,
+    )
+    record = state.investigations.get(state.investigation_leads[lead_id].investigation_id)
+    state.investigations.update(
+        record.owner_assignment_id, record.investigation_id, record.revision,
+        status="blocked", conclusion="No new source was available.",
     )
     build_context = controller_module.build_boundary_context
 

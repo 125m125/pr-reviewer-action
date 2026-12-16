@@ -21,7 +21,10 @@ MODEL = "qwen4-35b-a3b"
 MODEL_URL = "http://host.docker.internal:8081/v1"
 SEARCH_URL = "http://host.docker.internal:8888/search"
 DEPENDENCIES = "dotnet/sdk,dotnet/runtime,dotnet/dotnet-docker,nodejs/node,ruby/ruby,wandb/wandb"
-FULL_RUN_DEPENDENCIES = "cli/go-gh,microsoft/winget-cli,contributor-assistant/github-action"
+FULL_RUN_DEPENDENCIES = (
+    "cli/go-gh,microsoft/winget-cli,contributor-assistant/github-action,npm/cli,actions/deploy-pages,"
+    "JetBrains/kotlin,devcontainers/images,laravel/framework,anthropics/claude-code,github/docs"
+)
 IMAGE = "pr-reviewer-action-reviewbench:local"
 DEFAULT_REVIEW_DEADLINE_MINUTES = 120
 

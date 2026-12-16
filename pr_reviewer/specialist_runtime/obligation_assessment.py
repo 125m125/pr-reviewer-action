@@ -434,7 +434,7 @@ class ObligationAssessmentLedger:
         disposition: str,
         reason: object,
         evidence_ids: Iterable[object],
-        next_actions: Iterable[object],
+        next_actions: Iterable[object] | None = None,
         evidence: EvidenceSnapshot,
         eligible: Callable[[EvidenceRecord, CoverageObligation], bool],
         assessed_paths: Iterable[object] = (),
@@ -456,7 +456,7 @@ class ObligationAssessmentLedger:
         retained_ids = tuple(dict.fromkeys(
             str(item).strip() for item in evidence_ids if str(item).strip()
         ))[:20]
-        actions = _actions(next_actions)
+        actions = _actions(next_actions or ())
         submitted_actions = actions
         records = {record.id: record for record in evidence.records}
         obligation = self._obligations[assessment.obligation_id]
@@ -529,7 +529,8 @@ class ObligationAssessmentLedger:
         )
         if requirement_actions:
             effective = ObligationDisposition.PARTIALLY_COVERED
-            actions = _actions((*actions, *requirement_actions))
+            if next_actions is not None:
+                actions = _actions((*actions, *requirement_actions))
         fingerprint = _fingerprint(actions)
         # Checkpoints record incremental state, not scheduler attempts. Even an
         # unchanged remaining action can accompany new evidence or path coverage.
@@ -612,7 +613,7 @@ class ObligationAssessmentLedger:
         elif (
             proposed is ObligationDisposition.PARTIALLY_COVERED
             and not resolved_omitted
-            and not submitted_actions
+            and next_actions is not None and not submitted_actions
         ):
             error = (
                 "partially_covered with no omitted paths requires a concrete "
@@ -661,9 +662,9 @@ class ObligationAssessmentLedger:
             for item in retained_ids
         ):
             error = "not_applicable requires changed-state evidence"
-        elif proposed is ObligationDisposition.UNRESOLVED and not actions:
+        elif proposed is ObligationDisposition.UNRESOLVED and next_actions is not None and not actions:
             error = "unresolved requires a concrete next action"
-        elif proposed is ObligationDisposition.UNRESOLVED and not made_progress and any(
+        elif proposed is ObligationDisposition.UNRESOLVED and next_actions is not None and not made_progress and any(
             item.accepted and item.action_fingerprint == fingerprint
             for item in assessment.attempts
         ):

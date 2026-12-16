@@ -178,7 +178,7 @@ def test_reconstruction_preserves_assessments_accepted_after_checkpoint(withdraw
     assert memory["assessment_version"] == (2 if withdraw else 1)
     assert memory["assessed_paths"] == ([] if withdraw else ["backend/a.py"])
     assert memory["evidence_ids"] == [evidence_id]
-    assert memory["next_actions"] == proposal["next_actions"]
+    assert "next_actions" not in memory
 
 
 def test_rebinding_keeps_handles_and_does_not_promote_partial_work():

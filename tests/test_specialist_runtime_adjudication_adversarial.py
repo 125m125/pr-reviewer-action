@@ -846,6 +846,10 @@ def test_explicit_critic_merge_combines_distinct_claims_under_same_causal_root()
                 "candidate_id": consequence.candidate_id,
                 "action": "merge",
                 "target_id": target.candidate_id,
+                "merge_basis": {
+                    "same_fix": "Deduplicate retried writes so only one persistence and audit event occurs.",
+                    "source_evidence_id": evidence_id, "target_evidence_id": evidence_id,
+                },
             },
         ),
         store,
@@ -910,7 +914,12 @@ def test_critic_can_merge_authorized_independently_worded_duplicate():
         (target, duplicate),
         (
             {"candidate_id": "candidate-a", "action": "keep"},
-            {"candidate_id": "candidate-b", "action": "merge", "target_id": "candidate-a"},
+            {"candidate_id": "candidate-b", "action": "merge", "target_id": "candidate-a",
+                "merge_basis": {
+                    "same_fix": "Deduplicate retried writes so only one persistence and audit event occurs.",
+                    "source_evidence_id": evidence_id, "target_evidence_id": evidence_id,
+                },
+            },
         ),
         store,
         obligations=_controller_obligations(),

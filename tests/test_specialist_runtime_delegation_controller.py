@@ -168,6 +168,7 @@ def test_existing_lead_path_schedules_delegation_with_live_global_lease(tmp_path
         expected_evidence=("backend",), estimated_turns=3,
         reason="Run the queued delegation.", expected_coverage_gain=1,
         lead_ids=(receipt["request_id"],),
+        investigation_id=receipt["investigation_id"], action_revision=1,
     )
 
     scheduled = controller._followup_assignments(state, (action,))
@@ -599,6 +600,7 @@ def test_single_worker_parent_gets_queued_receipt_before_child_runs(tmp_path):
     action = NegotiationAction(
         "new_session", (), ("backend",), 1, "Run child.", 1,
         lead_ids=(lead.lead_id,),
+        investigation_id=lead.investigation_id, action_revision=1,
     )
     followups = controller._followup_assignments(state, (action,))
     controller._run_wave(state, followups, RunPhase.FOLLOWUP)
@@ -648,6 +650,7 @@ def test_more_than_two_queued_delegations_can_be_selected(tmp_path):
         action = NegotiationAction(
             "new_session", (), ("backend",), 1, "Run child.", 1,
             lead_ids=(receipt["request_id"],),
+            investigation_id=receipt["investigation_id"], action_revision=1,
         )
         scheduled.extend(controller._followup_assignments(state, (action,)))
 
@@ -751,6 +754,7 @@ def test_boundary_gap_lead_is_sanitized_and_followup_owns_participants(tmp_path)
         expected_evidence=("repository",), estimated_turns=2,
         reason="Resolve boundary evidence.", expected_coverage_gain=1,
         lead_ids=(lead.lead_id,),
+        investigation_id=lead.investigation_id, action_revision=1,
     )
     followups = controller._followup_assignments(state, (action,))
     participant_ids = {

@@ -222,12 +222,16 @@ class SessionScheduler:
         return lease.active(now=now) and self.deadline.exploration_allowed(now=now)
 
     def _run_assignment(
-        self, assignment: object, lease: SessionLease,
+        self, assignment: object, lease: SessionLease, slots_remaining: int = 1,
     ) -> _CompletedSession | _FailedSession | _WorkerDeclined:
         # Factory construction belongs inside the worker so each worker owns all
         # mutable session state. Only the frozen wave snapshot crosses workers.
         if not self._can_launch(lease):
             return _WorkerDeclined()
+        if slots_remaining > 1:
+            # Compute this on worker start so early finishes benefit later assignments.
+            now = self.clock()
+            lease = SessionLease(lease.phase, now + lease.remaining(now=now) / slots_remaining)
         session = self.session_factory(assignment, lease, self.wave_snapshot)
         if not self._can_launch(lease):
             return _WorkerDeclined()
@@ -343,7 +347,9 @@ class SessionScheduler:
                 if not self._can_launch(lease):
                     cutoff_reached = True
                     break
-                future = executor.submit(self._run_assignment, assignment, lease)
+                slots = ((len(remaining) + self.concurrency - 1) // self.concurrency
+                         if normalized_phase is RunPhase.INITIAL else 1)
+                future = executor.submit(self._run_assignment, assignment, lease, slots)
                 active[future] = assignment
                 remaining.popleft()
                 self._emit("session_queued", {"assignment_id": assignment_id})

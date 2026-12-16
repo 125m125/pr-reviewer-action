@@ -11,6 +11,20 @@ from pr_reviewer.specialist_runtime.policy import (
 )
 
 
+def test_diff_scan_defaults_on_and_can_be_disabled_globally_or_per_component():
+    components = [
+        {"id": "api", "paths": ["api/**"]},
+        {"id": "docs", "paths": ["docs/**"], "diff_scan": False},
+    ]
+    policy = parse_review_policy({"version": 3, "components": components})
+    assert policy.diff_scan_for("api")
+    assert policy.diff_scan_for("")
+    assert not policy.diff_scan_for("docs")
+    disabled = parse_review_policy({"version": 3, "diff_scan": False, "components": components})
+    assert not disabled.diff_scan_for("api")
+    with pytest.raises(ValueError, match="diff_scan"):
+        parse_review_policy({"version": 3, "diff_scan": "false"})
+
 def test_v3_policy_parses_component_boundaries_and_precedence():
     policy = parse_review_policy({
         "version": 3,

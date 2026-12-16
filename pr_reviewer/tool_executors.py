@@ -82,6 +82,7 @@ def _bound_batched_diff_result(patches, max_bytes):
     compact = [{
         "path": item["path"],
         "status": item["status"],
+        **({"policy_blocked": True} if item.get("policy_blocked") else {}),
         "patch": item.get("patch", ""),
         "range": item.get("range"),
         "truncated": bool((item.get("range") or {}).get("truncated")),
@@ -875,6 +876,7 @@ def execute_tool_request(
                     patches.append({
                         "path": item,
                         "status": nested.get("status", "error"),
+                        "policy_blocked": nested_result.get("policy_blocked", False),
                         "patch": nested_result.get("patch", ""),
                         "range": nested_result.get("range"),
                         "error": nested_result.get("error"),
@@ -900,6 +902,9 @@ def execute_tool_request(
                 )
             resolved, err = _resolve_workspace_path(path, workspace_root)
             if err:
+                if err.startswith("Sensitive file blocked:"):
+                    tool_result.update(status="error", result={"error": err, "policy_blocked": True})
+                    return tool_result
                 raise ValueError(err)
             root = Path(workspace_root).resolve()
             normalized_path = resolved.relative_to(root).as_posix()

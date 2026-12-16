@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import sys
 import time
 from typing import Any, Mapping
+from types import MappingProxyType
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
@@ -169,7 +170,7 @@ def _retained_file_range(
     tool: str, result: Mapping[str, Any], *, truncated: bool,
 ) -> dict | None:
     """Keep executor coordinates, never derive file positions from source prose."""
-    if tool not in {"read_file", "read_remote_file"}:
+    if tool not in {"read_file", "read_remote_file", "read_pr_diff"}:
         return None
     payload = result.get("result", result)
     raw = payload.get("range") if isinstance(payload, Mapping) else None
@@ -177,7 +178,12 @@ def _retained_file_range(
         return None
     # Redaction/retention can change line structure. Do not advertise a mapping
     # unless each retained line still corresponds to the executor's file slice.
-    if truncated or raw.get("coordinates_unavailable"):
+    if truncated or raw.get("coordinates_unavailable") or raw.get("omitted_lines"):
+        return None
+    if tool == "read_pr_diff" and (
+        result.get("truncated") or payload.get("truncated")
+        or raw.get("returned_lines") != raw.get("lines")
+    ):
         return None
     return {key: value for key, value in raw.items()
             if key in {"offset", "lines", "total_lines", "next_offset", "has_more", "truncated"}
@@ -324,6 +330,8 @@ def canonical_evidence_key(
     }
     if truncated or _result_truncated(result):
         identity["truncated"] = True
+        if tool == "read_pr_diff":
+            identity["range"] = _retained_file_range(tool, result, truncated=truncated)
     selection = _retained_selection(tool, result, content)
     if selection is not None:
         identity['selection'] = selection
@@ -362,6 +370,33 @@ class EvidenceRecord:
     def is_usable_for_coverage(self) -> bool:
         return self.status in _SUCCESS_STATUSES
 
+    @property
+    def has_intact_excerpt(self) -> bool:
+        """A complete local excerpt may establish a fact visible inside it.
+
+        Keep truncated true for whole-source coverage and absence checks.
+        """
+        if not self.content.strip() or not self.is_usable_for_coverage:
+            return False
+        if not self.truncated:
+            return True
+        if self.tool == "read_pr_diff" and self.source_range:
+            page = self.source_range
+            start = page.get("offset")
+            count = page.get("lines")
+            return (type(start) is int and start > 0 and type(count) is int
+                    and count == len(self.content.splitlines())
+                    and page.get("has_more") is True and page.get("truncated") is True
+                    and page.get("next_offset") == start + count)
+        if self.tool in {"web_fetch", "web_fetch_search_result"} and self.selection:
+            selection = self.selection
+            return (selection.get("download_truncated") is False
+                    and selection.get("excerpted") is True and bool(selection.get("passages"))
+                    and not selection.get("limitations") and selection.get("omitted_matches") == 0
+                    and type(selection.get("matched_lines")) is int and selection["matched_lines"] > 0
+                    and selection["matched_lines"] == selection.get("returned_matches"))
+        return False
+
 
 @dataclass(frozen=True)
 class EvidenceCollection:
@@ -391,6 +426,7 @@ class EvidenceSnapshot:
     collections: tuple[EvidenceCollection, ...] = ()
     associations: tuple[EvidenceAssociation, ...] = ()
     max_content_bytes: int = 64 * 1024
+    added_lines: Mapping[str, frozenset[int]] | None = None
 
     @property
     def evidence_ids(self) -> tuple[str, ...]:
@@ -430,7 +466,9 @@ class EvidenceSnapshot:
 class EvidenceStore:
     """Mutable canonical store which creates immutable snapshots on demand."""
 
-    def __init__(self, *, max_content_bytes: int = 64 * 1024) -> None:
+    def __init__(self, *, max_content_bytes: int = 64 * 1024,
+                 added_lines: Mapping[str, frozenset[int]] | None = None) -> None:
+        self.added_lines = MappingProxyType(dict(added_lines)) if added_lines is not None else None
         if max_content_bytes <= 0:
             raise ValueError("max_content_bytes must be positive")
         self._max_content_bytes = max_content_bytes
@@ -452,7 +490,7 @@ class EvidenceStore:
         """Create an isolated mutable store seeded from one immutable snapshot."""
         if not isinstance(snapshot, EvidenceSnapshot):
             raise TypeError("snapshot must be an EvidenceSnapshot")
-        store = cls(max_content_bytes=(
+        store = cls(added_lines=snapshot.added_lines, max_content_bytes=(
             snapshot.max_content_bytes if max_content_bytes is None else max_content_bytes
         ))
         for record in snapshot.records:
@@ -863,4 +901,5 @@ class EvidenceStore:
                 for key in sorted(self._associations)
             ),
             max_content_bytes=self._max_content_bytes,
+            added_lines=self.added_lines,
         )

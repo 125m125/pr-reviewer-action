@@ -101,12 +101,16 @@ def test_controller_role_prompts_do_not_inherit_repository_review_instructions()
         assert "Tools are unavailable" in prompt
 
 
-def test_critic_requests_verification_only_for_one_concrete_missing_fact():
+def test_critic_preserves_concrete_uncertainty_and_requires_merge_basis():
     prompt = cli._ROLE_SYSTEM["critic"]
 
-    assert "plausible concrete defect consequence" in prompt
-    assert "exactly one clearly identified missing fact" in prompt
-    assert "vague or speculative concern" in prompt
+    assert "Prefer request_verification over reject" in prompt
+    assert "ask which fact would confirm or rule out the failure" in prompt
+    assert "verification_question naming the decisive missing fact" in prompt
+    assert "Reject disproved claims and vague speculation" in prompt
+    assert "For every merge include merge_basis" in prompt
+    assert "if unsure, keep the candidates separate" in prompt
+    assert "Report independently fixable defects separately" in cli._SPECIALIST_SYSTEM
 
 
 def test_planner_projection_declares_controller_owned_transform_permissions():
@@ -1398,7 +1402,7 @@ def test_git_changed_files_uses_merge_base_when_target_branch_advances(tmp_path)
         ["git", "checkout", "-q", "-b", "feature"], cwd=tmp_path, check=True,
         capture_output=True, text=True,
     )
-    (tmp_path / "feature.txt").write_text("feature\n", encoding="utf-8")
+    (tmp_path / "feature.txt").write_text("feature\fvalue\n+++ header-like text\n", encoding="utf-8")
     subprocess.run(
         ["git", "add", "feature.txt"], cwd=tmp_path, check=True,
         capture_output=True, text=True,
@@ -1432,6 +1436,7 @@ def test_git_changed_files_uses_merge_base_when_target_branch_advances(tmp_path)
     assert cli._git_changed_files(
         tmp_path, advanced_base_sha, head_sha,
     ) == ("feature.txt",)
+    assert cli._git_added_lines(tmp_path, advanced_base_sha, head_sha) == {"feature.txt": {1, 2}}
 
 
 def test_change_summarizer_context_limit_stops_oversized_request_before_transport(
@@ -2333,6 +2338,8 @@ def test_specialist_prompt_requires_exact_honest_changed_locations(
 
     assert "exact changed repository path or `path:line`" in prompt
     assert "omit the line rather than inferring" in prompt
+    assert "even when intent or real-world reachability is uncertain" in prompt
+    assert "precise missing fact in the candidate itself" in prompt
 
 
 def test_specialist_prompt_requires_authoritative_external_contract_evidence(

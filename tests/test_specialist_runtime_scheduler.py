@@ -251,6 +251,18 @@ def test_every_session_gets_same_wave_snapshot_and_phase_bounded_lease():
     assert [item[2] for item in received] == [5.0, 5.0]
 
 
+def test_serial_initial_specialists_share_remaining_phase_time():
+    leases = []
+
+    def factory(item, lease, snapshot):
+        leases.append(lease.deadline_at)
+        return FakeSession(session_result(item.id, evidence_ids=(), statuses=()))
+
+    SessionScheduler(deadline=deadline(), session_factory=factory, wave_snapshot=empty_snapshot(),
+                     clock=FakeClock(20.0)).run_wave((assignment("S1"), assignment("S2")), RunPhase.INITIAL)
+    assert leases == [45., 70.]
+
+
 def test_default_concurrency_is_one_and_does_not_share_mutable_session_state():
     active = 0
     max_active = 0

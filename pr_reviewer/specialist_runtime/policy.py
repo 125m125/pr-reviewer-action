@@ -17,7 +17,7 @@ from .types import BudgetLimits, PhaseShares
 _V3_TOP_LEVEL_KEYS = frozenset({
     "version", "components", "recipes", "coverage_rules", "sources",
     "generated_artifacts", "verdict_policy", "publishing", "exclude",
-    "ownership_precedence", "boundaries",
+    "ownership_precedence", "boundaries", "diff_scan",
 })
 _V1_TOP_LEVEL_KEYS = frozenset({
     "version", "components", "recipes", "generated_artifacts", "exclude",
@@ -28,7 +28,7 @@ _MATCH_KEYS = frozenset({
 _EXECUTION_MODES = frozenset({"integrated", "independent"})
 _COMPONENT_KEYS = frozenset({
     "id", "paths", "responsibilities", "related_components", "contracts",
-    "invariants",
+    "invariants", "diff_scan",
 })
 _RECIPE_KEYS = frozenset({
     "id", "title", "objective", "execution", "match", "lenses",
@@ -230,6 +230,14 @@ class ReviewPolicy:
         default_factory=lambda: MappingProxyType({"paths": (), "components": (), "lenses": (), "recipes": ()})
     )
 
+    diff_scan: bool = True
+
+    def diff_scan_for(self, component_id: str) -> bool:
+        return self.diff_scan and not any(
+            item["id"] == component_id and item.get("diff_scan") is False
+            for item in self.components
+        )
+
     @classmethod
     def minimal(cls, *, recipes: tuple[RecipePolicy, ...] = ()) -> "ReviewPolicy":
         return cls(recipes=recipes)
@@ -265,6 +273,7 @@ class ReviewPolicy:
             })
         return {
             "version": self.version,
+            **({"diff_scan": False} if not self.diff_scan else {}),
             "components": [_thaw(item) for item in self.components],
             "ownership_precedence": list(self.ownership_precedence),
             "boundaries": [
@@ -414,8 +423,12 @@ def _component_policy(raw: Mapping[str, Any]) -> Mapping[str, Any]:
         )
     if not raw.get("id"):
         raise ValueError("every specialist component requires an id")
+    scan = raw.get("diff_scan", True)
+    if not isinstance(scan, bool):
+        raise ValueError("component diff_scan must be a boolean")
     return MappingProxyType({
         "id": _slug(raw["id"]),
+        **({"diff_scan": False} if not scan else {}),
         "paths": _repository_paths(raw.get("paths", []), field_name="component paths"),
         "responsibilities": _strings(raw.get("responsibilities", []), field_name="responsibilities"),
         "related_components": tuple(
@@ -811,6 +824,9 @@ def _parse_v3_policy(data: Mapping[str, Any]) -> ReviewPolicy:
         raise ValueError(f"policy contains unknown top-level keys: {', '.join(sorted(unknown))}")
     if not (set(data) - {"version"}):
         raise ValueError("review policy must define at least one configuration section")
+    scan = data.get("diff_scan", True)
+    if not isinstance(scan, bool):
+        raise ValueError("policy diff_scan must be a boolean")
     components = tuple(
         _component_policy(item)
         for item in _entries(data.get("components"), field_name="components")
@@ -850,6 +866,7 @@ def _parse_v3_policy(data: Mapping[str, Any]) -> ReviewPolicy:
     if len(recipe_ids) != len(recipes):
         raise ValueError("recipe ids must be unique")
     return ReviewPolicy(
+        diff_scan=scan,
         components=components,
         ownership_precedence=precedence,
         boundaries=boundaries,
@@ -872,6 +889,7 @@ def _parse_v3_policy(data: Mapping[str, Any]) -> ReviewPolicy:
 
 def _policy_sections(policy: ReviewPolicy) -> dict[str, object]:
     return {
+        "diff_scan": policy.diff_scan,
         "components": policy.components,
         "ownership_precedence": policy.ownership_precedence,
         "boundaries": policy.boundaries,
@@ -952,6 +970,7 @@ def authorize_policy_change(
             # base component map prevents an automatic head-policy edit from
             # making a base recipe silently stop matching.
             components=base_policy.components,
+            diff_scan=base_policy.diff_scan,
             ownership_precedence=base_policy.ownership_precedence,
             boundaries=base_policy.boundaries,
             recipes=recipes,

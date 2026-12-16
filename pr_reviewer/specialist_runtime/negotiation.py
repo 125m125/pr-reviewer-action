@@ -162,6 +162,7 @@ class NegotiationState:
     new_session_tool_call_cap: int
     excluded_obligation_ids: tuple[str, ...] = ()
     investigation_leads: tuple[InvestigationLead, ...] = ()
+    investigations_only: bool = False
     changed_files: tuple[str, ...] | None = None
     source_access_requests: tuple[SourceAccessRequest | RepositoryAccessRequest, ...] = ()
     attempted_obligation_actions: frozenset[tuple[str, str]] = frozenset()
@@ -301,9 +302,9 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             checkpoints[owner.session_id]
             for owner in owners if owner.session_id in checkpoints
         )
-        next_actions = _next_actions(item, assessment, state)
+        next_actions = () if state.investigations_only else _next_actions(item, assessment, state)
         settled_question = assessment is not None and assessment.disposition in _QUESTION_DISPOSITIONS
-        has_novel_action = (
+        has_novel_action = not state.investigations_only and (
             assessment is None
             or (
                 (settled_question or assessment.disposition in {
@@ -650,8 +651,9 @@ def _negotiable_leads(state: NegotiationState) -> tuple[InvestigationLead, ...]:
                 InvestigationLeadStatus.OPEN,
                 InvestigationLeadStatus.SCHEDULED,
             }
-            and ((tracked := _lead_investigation(state, item.lead_id)) is None
-                 or (tracked.investigation_id in state.eligible_investigation_ids
+            and (((tracked := _lead_investigation(state, item.lead_id)) is None
+                  and (not state.investigations_only or item.kind == "review_thread"))
+                 or (tracked is not None and tracked.investigation_id in state.eligible_investigation_ids
                      and not any(
                          investigation_id == tracked.investigation_id and item.lead_id != lead_id
                          for lead_id, investigation_id in state.delegated_investigation_ids
@@ -782,8 +784,11 @@ def _obligation_investigations(state: NegotiationState, obligation_id: str) -> t
 def _lead_investigation(state: NegotiationState, lead_id: str) -> Investigation | None:
     delegated_id = next((investigation_id for key, investigation_id in state.delegated_investigation_ids
                          if key == lead_id), None)
+    lead = next((item for item in state.investigation_leads if item.lead_id == lead_id), None)
+    mapped_id = lead.investigation_id if lead else ""
     return next((item for item in state.investigations
-                 if item.investigation_id in {lead_id, delegated_id} or item.source_key == ("lead", lead_id)), None)
+                 if item.investigation_id in {lead_id, delegated_id, mapped_id}
+                 or item.source_key == ("lead", lead_id)), None)
 
 
 def _bind_investigation(action: NegotiationAction, state: NegotiationState) -> NegotiationAction:
@@ -1017,6 +1022,8 @@ def _parse_action(
     unknown_leads = sorted(set(lead_ids) - set(lead_by_id))
     if unknown_leads:
         errors.append(f"{label} contains unknown investigation leads: {', '.join(unknown_leads)}")
+    if state.investigations_only and kind != "record_unknown" and not lead_ids:
+        errors.append(f"{label} must select an existing investigation")
     pending = dict(state.pending_obligation_actions)
     blocked_source_ids = {request.obligation_id for request in state.source_access_requests}
     focused_assessments = {

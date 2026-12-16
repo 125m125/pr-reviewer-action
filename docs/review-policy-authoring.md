@@ -30,6 +30,36 @@ below before running the workflow. A small repository needs no boundaries or
 recipes initially. Add them when concrete ownership or compatibility questions
 justify them, not to enumerate every file.
 
+## Diff scan
+
+Initial specialists scan their assigned diff before starting deeper review. During the scan they can read diff pages, record or answer concrete investigations, and call `finish_scan`. A partial scan or a scan that opens no questions needs a short reason. The same specialist then continues with its full tool set.
+
+Initial specialists share the remaining phase time according to the number of queued assignments and available workers. The controller checks the scan budget between turns and reserves roughly half the session time, model turns and tool calls for deep review. A partial scan keeps its unread cursor. Paths explicitly blocked by the sensitive-file guard are recorded in `policy_blocked_paths` and stay uncovered. Transient errors remain retryable.
+
+If a scan pauses early, the controller first resumes that specialist with the scan tools and retained diff cursor. A retry that reads new ranges or advances an investigation can continue within the remaining budget. A stalled retry with unread ranges is recorded as degraded. Once all ranges have been delivered, a stalled specialist gets one turn with only `finish_scan`. If that turn produces no valid receipt, the controller records `controller_completed` and unlocks deep review in the same session. This records diff delivery only. The specialist still needs to verify and report suspected defects.
+
+During the scan, specialists can open and answer a question in one update. Scan checkpoints may leave untouched obligations pending, including when the session compacts. This grants no coverage credit. After the scan, normal obligation accounting resumes. The runtime keeps blocked or exhausted questions open until deep-review tools are available. A different specialist can take an actionable investigation with the relevant retained evidence.
+
+Both `finish_scan` and checkpoints accept up to eight pending changes in `investigation_updates`. Each uses the same arguments as `update_investigation`. The specialist can mark a conclusion as `no_defect`, `suspected_defect`, or `confirmed_defect`. Suspected and confirmed defects stay open for verification and reporting. An admitted candidate linked by `investigation_id` resolves that work. Normal attempt and review budgets still apply.
+
+Specialists submit supported defects through `report_candidate` during deep review or `new_candidates` at a checkpoint. Link applicable obligations using local handles. When a consulted investigation has no matching local obligation, the lead itself provides the link. A rejected candidate can also be retried with empty `related_targets` for the same claim and location if no obligation applies. Neither route grants coverage credit or relaxes evidence requirements.
+
+Specialists should report a supported conditional failure even if its real-world applicability is uncertain. They should name the missing fact in the candidate. A critic can request verification of that fact. A specialist dismissing a concrete concern should explain which evidence rules it out.
+
+During focused verification the specialist can submit one different finding uncovered by that check in `new_candidate`, even when dropping the original. It must cite newly collected evidence and pass normal admission. The critic assesses it independently. Any remaining verification request goes to the reviewer without another automated round.
+
+When a rejected draft still needs evidence after local repairs, the scheduler can assign its proof gap as an investigation. The specialist receives the rejected draft and diagnostic, and can resubmit it, explain why the claim is false, or record what remains unresolved. A malformed field alone does not trigger a research pass. Reworded retries of the same input path can share a research draft when the line, investigation, condition, evidence and consequences agree. This comparison never merges admitted candidates.
+
+A file-only candidate remains eligible for review. The specialist can supply a verified added line immediately with `repair_candidate_line` or later with `added_line` in an active checkpoint update. The controller checks the line against the complete local PR diff. Failed line repairs leave the candidate intact.
+
+A shared symbol, obligation or investigation can cover several defects. Before critic review, automatic consolidation requires the same normalized claim and causal chain within a group. For distinct reports, the critic must explain how a single fix addresses both and cite supporting evidence from each. If a concrete concern depends on an unresolved premise, keep it active and identify the missing fact for verification.
+
+The critic receives the retained text of cited sources when it fits. The controller splits findings into batches before shortening evidence for an oversized individual finding. If the critic supplies a specific `verification_question` and a follow-up slot is available, a fresh specialist can check that premise with the original assignment's read permissions. Each candidate gets at most one verification pass of up to five turns. The controller reserves at least half the remaining finalization time for other work. New evidence is required to dismiss the claim or send it back to the critic. Unresolved questions remain available for human review. The final duplicate check runs after reassessment.
+
+A paginated diff or a set of matched documentation passages can establish facts visible in the supplied text. The reviewer must still account for omitted content before drawing conclusions about the whole source. Interrupted downloads, missing matches and incomplete lines cannot serve as complete proof.
+
+Set `"diff_scan": false` at the top level to skip this phase for the entire review. Set the same field on a component to skip it for that component alone. The review-wide opt-out takes precedence. The scan uses the specialist's existing budget. The review artifact records the scan status and remaining diff paths.
+
 ## Owners and shared boundaries
 
 A component is an investigation owner, not a language. Two Java services can be

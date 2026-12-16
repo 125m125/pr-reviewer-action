@@ -485,6 +485,42 @@ def test_exported_canonical_key_sanitizes_non_url_source_before_hashing():
     assert first == second
     assert "supersecretvalue" not in first
     assert "anothersecretvalue" not in first
+def test_complete_diff_page_can_support_local_facts_without_implying_whole_file_coverage():
+    page = dict(offset=3, lines=2, returned_lines=2, next_offset=5, has_more=True, truncated=True)
+    store = EvidenceStore()
+
+    def retain(**changes):
+        return store.add_tool_result(
+            session_id="s", tool="read_pr_diff", arguments={"path": "a.py", "offset": 3},
+            result={"status": "ok", "result": {"patch": "+one\n+two\n", "range": {**page, **changes}}},
+        )
+
+    record = retain()
+    assert record.truncated and record.has_intact_excerpt
+    assert not retain(omitted_lines=[4]).has_intact_excerpt
+    assert not retain(coordinates_unavailable=True).has_intact_excerpt
+    assert not retain(next_offset=6).has_intact_excerpt
+    assert not retain(returned_lines=1).has_intact_excerpt
+    assert not replace(record, content="+one\n").has_intact_excerpt
+
+
+def test_complete_web_passages_are_distinct_from_interrupted_downloads_and_omissions():
+    def retain(**changes):
+        selection = dict(excerpted=True, download_truncated=False, limitations=[],
+                         matched_lines=1, returned_matches=1, omitted_matches=0,
+                         passages=[{"start_line": 1, "end_line": 1, "source_start_line": 4, "source_end_line": 4}])
+        return EvidenceStore().add_tool_result(
+            session_id="s", tool="web_fetch", arguments={"url": "https://example.com/doc"},
+            result={"status": "ok", "content": "quoted", "selection": {**selection, **changes}, "truncated": True},
+        )
+
+    assert retain().has_intact_excerpt and retain().truncated
+    assert not retain(download_truncated=True).has_intact_excerpt
+    assert not retain(omitted_matches=1).has_intact_excerpt
+    assert not retain(limitations=["response budget"]).has_intact_excerpt
+    assert not retain(passages=[]).has_intact_excerpt
+
+
 def test_web_selection_survives_evidence_round_trip_and_changes_identity():
     from dataclasses import asdict
     selection = {'document_hash': 'a' * 64, 'excerpted': True, 'download_truncated': False,

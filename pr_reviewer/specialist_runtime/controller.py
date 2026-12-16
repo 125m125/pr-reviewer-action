@@ -87,6 +87,7 @@ def _critic_anchor_excerpt(record, location: str, max_bytes: int = 1200) -> str 
     return ''.join(rows[left:right]).encode('utf-8')[:max_bytes].decode('utf-8', errors='ignore')
 from pr_reviewer.specialists import classify_file_roles, discover_component_roots
 from .adjudication import (
+    concise_finding_text,
     merge_accepted_findings,
     merge_evidence_options,
     merge_rejection,
@@ -185,6 +186,7 @@ from .web_evidence import (
     access_request_identity,
     search_warning_summary,
 )
+from pr_reviewer.stream_watchdog import repeated_tool_markup
 from pr_reviewer.transport import is_model_endpoint_unavailable
 
 
@@ -768,7 +770,7 @@ def _critic_response_diagnostics(value: object) -> dict[str, object]:
                 action_count += 1
                 extra_fields.update(
                     str(key) for key in row
-                    if key not in {"candidate_id", "action", "target_id", "review_thread"}
+                    if key not in {"candidate_id", "action", "target_id", "review_thread", "verification_question"}
                 )
     return {
         "response_digest": _digest(value),
@@ -830,6 +832,17 @@ def _critic_batch_wire_context(
     return projected, {handle: candidate_id for candidate_id, handle in handles.items()}
 
 
+def _verification_question(text: str, *, public: bool = False) -> str:
+    # Expanded evidence handles can otherwise consume the entire question budget.
+    clean = re.sub(r"\b(?:evidence:[0-9a-f]{64}|E-[A-Z0-9]{8})\b", "", text)
+    clean = " ".join(re.sub(r"\(\s*\)", "", clean).split())
+    if public:
+        before, separator, _ = clean.partition("?")
+        if separator:
+            clean = re.split(r"(?<=[.!])\s+", before)[-1] + "?"
+    return mask_runtime_text(clean, limit=500 if public else 2000).strip()
+
+
 def _partial_critic_result(
     value: object,
     candidates: Iterable[CandidateFinding],
@@ -860,6 +873,8 @@ def _partial_critic_result(
             "action": action,
             "target_id": target_id,
             **({"merge_basis": basis} if basis else {}),
+            **({"verification_question": _verification_question(row["verification_question"])}
+               if action == "request_verification" and isinstance(row.get("verification_question"), str) else {}),
             **({"review_thread": dict(row["review_thread"])} if isinstance(row.get("review_thread"), Mapping) else {}),
         })
     return tuple(rows), tuple(sorted(allowed - seen))
@@ -1052,6 +1067,8 @@ def _validated_critic_result(
             "action": action,
             "target_id": target_id,
             **({"merge_basis": basis} if basis else {}),
+            **({"verification_question": _verification_question(row["verification_question"])}
+               if action == "request_verification" and isinstance(row.get("verification_question"), str) else {}),
             **({"review_thread": dict(row["review_thread"])} if isinstance(row.get("review_thread"), Mapping) else {}),
         })
     if seen != allowed_ids:
@@ -1122,7 +1139,7 @@ _TEXTUAL_TOOL_MARKER_RE = re.compile(
 
 def _structured_repetition_reason(text: str) -> str | None:
     normalized = re.sub(r"\s+", " ", str(text or "")).strip().lower()
-    if len(_TEXTUAL_TOOL_MARKER_RE.findall(normalized)) >= 3:
+    if repeated_tool_markup(normalized):
         return "repeated-textual-tool-marker"
     paragraphs = [
         re.sub(r"\s+", " ", part).strip().lower()
@@ -1805,6 +1822,7 @@ class _RunState:
     assignment_sessions: dict[str, str] = field(default_factory=dict)
     session_generations: dict[str, int] = field(default_factory=dict)
     session_results: dict[tuple[str, str], object] = field(default_factory=dict)
+    research_drafts: dict[str, Mapping[str, object]] = field(default_factory=dict)
     session_result_revisions: dict[tuple[str, str], int] = field(default_factory=dict)
     session_result_sequence: int = 0
     failed_session_budgets: dict[str, BudgetUsage] = field(default_factory=dict)
@@ -1821,8 +1839,6 @@ class _RunState:
     source_requests: list[
         SourceAccessRequest | RepositoryAccessRequest
     ] = field(default_factory=list)
-    attempted_obligation_actions: set[tuple[str, str]] = field(default_factory=set)
-    pending_obligation_actions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     investigation_leads: dict[str, InvestigationLead] = field(default_factory=dict)
     review_thread_assessments: dict[str, Mapping[str, object]] = field(default_factory=dict)
     review_thread_associations: list[Mapping[str, object]] = field(default_factory=list)
@@ -1908,7 +1924,8 @@ class _IsolatedSessionHandle:
             # Settle pending accounting before the negotiator sees the stopped
             # session, not only at finalization when scheduling is already over.
             settle = getattr(self.session, "settle_for_scheduling", None)
-            if callable(settle) and not result.degraded:
+            if (callable(settle) and not result.degraded
+                    and (getattr(result, "diff_scan", None) or {}).get("status") != "pending"):
                 result = settle()
                 self._validate_result(result)
             self._validate_owned_outputs(result)
@@ -1916,6 +1933,10 @@ class _IsolatedSessionHandle:
             return result
         finally:
             self.exploration_done.set()
+
+    def resume_diff_scan(self) -> bool:
+        resume = getattr(self.session, "resume_diff_scan", None)
+        return bool(callable(resume) and resume())
 
     def wait_for_exploration(self, timeout: float) -> bool:
         """Wait for an abandoned exploration callback before reusing its state."""
@@ -1996,7 +2017,10 @@ class _IsolatedSessionHandle:
         callback(lease)
         self.lease = lease
 
-    def finalize(self) -> object:
+    def finalize(self, retired_drafts: tuple[str, ...] = ()) -> object:
+        retire = getattr(self.session, "retire_research_drafts", None)
+        if retired_drafts and callable(retire):
+            retire(retired_drafts)
         result = self.session.finalize()
         self._validate_result(result)
         self._validate_owned_outputs(result)
@@ -3252,40 +3276,6 @@ class ReviewController:
         state.session_result_sequence += 1
         state.session_results[key] = result
         state.session_result_revisions[key] = state.session_result_sequence
-        assignment = state.assignments[assignment_id]
-        owned_paths = set(assignment.owned_changed_paths or assignment.seed_paths)
-        changed_paths = set(state.inputs.changed_files)
-        obligations = {obligation.id: obligation for obligation in state.obligations}
-        investigation_snapshot = state.investigations.snapshot()
-        active_questions = {
-            obligation_id: item
-            for attempt in investigation_snapshot.attempts
-            if attempt.assignment_id == assignment_id and attempt.outcome == "executing"
-            for item in investigation_snapshot.investigations
-            if item.investigation_id == attempt.investigation_id and item.source_key[:1] == ("obligation",)
-            for obligation_id in item.obligation_ids
-        }
-        for assessment in getattr(result.checkpoint, "obligation_assessments", ()):
-            if not isinstance(assessment, ObligationAssessment) or assessment.next_actions_consumed:
-                continue
-            obligation_id = assessment.obligation_id
-            if obligation_id not in state.ownership[session_id].obligation_ids:
-                continue
-            obligation = obligations[obligation_id]
-            scope = tuple(sorted(owned_paths.intersection(changed_paths, obligation.scope)))
-            if not scope:
-                continue
-            active = active_questions.get(obligation_id)
-            if active and not set(assessment.evidence_ids).difference(active.evidence_ids):
-                # The selected question cannot create another attempt just by rewriting the legacy checkpoint.
-                continue
-            for action in assessment.next_actions:
-                state.investigations.open(
-                    assignment_id, question=action, next_action=action,
-                    affected_paths=scope, obligation_ids=(obligation_id,),
-                    evidence_ids=assessment.evidence_ids,
-                    source_key=("obligation", obligation_id, " ".join(action.casefold().split()), *scope),
-                )
 
     def _admit_global_specialist_budget(
         self, state: _RunState, kind: str, count: int,
@@ -3309,15 +3299,34 @@ class ReviewController:
         self, state: _RunState, handle: _IsolatedSessionHandle, raw: Mapping[str, object],
     ) -> Mapping[str, object]:
         owner = handle.assignment.id
+        current = None
+        fields: list[str] = []
+        code = "invalid_value"
+        ignored: list[str] = []
+        warnings = []
+        update_fields = {"investigation_id", "revision", "status", "conclusion", "next_action", "disposition",
+                         "evidence_ids", "boundary_crossings", "supporting_paths"}
+        open_fields = {"question", "next_action", "affected_paths", "path", "supporting_paths",
+                       "targets", "evidence_ids", "boundary_crossings", "status", "conclusion", "disposition"}
 
         def strings(field: str) -> tuple[str, ...]:
+            nonlocal fields
+            fields = [field]
             values = raw.get(field, [])
+            if field == "affected_paths":
+                values = raw.get(field, raw.get("path", []))
+            if field in {"affected_paths", "supporting_paths"} and isinstance(values, str):
+                values = [values]
             if (not isinstance(values, list) or len(values) > 16
                     or any(not isinstance(item, str) or not item or len(item) > 500 for item in values)):
                 raise ValueError(f"{field} must list up to 16 non-empty strings")
+            if field in {"affected_paths", "supporting_paths"}:
+                values = [item.strip().replace("\\", "/").removeprefix("./") for item in values]
             return tuple(dict.fromkeys(values))
 
         def description(field: str) -> str:
+            nonlocal fields
+            fields = [field]
             if field in raw and not isinstance(raw[field], str):
                 raise ValueError(f"{field} must be a string")
             return _mask_runtime_text(raw.get(field) or "")[:500].strip()
@@ -3325,6 +3334,7 @@ class ReviewController:
         with state.admission_lock:
             try:
                 session_id = handle.session_id
+                code = "inactive_lease"
                 if (state.sessions.get(session_id) is not handle
                         or state.assignment_sessions.get(owner) != session_id
                         or session_id in state.quarantined_session_ids
@@ -3332,48 +3342,103 @@ class ReviewController:
                         or not state.deadline.exploration_allowed(now=self.clock())):
                     raise ValueError("The investigation update needs an active specialist lease")
                 assignment = state.assignments[owner]
+                code = "invalid_value"
                 investigation_id = description("investigation_id")
                 status = description("status")
                 conclusion = description("conclusion")
                 next_action = description("next_action")
+                disposition = description("disposition")
+                if disposition:
+                    if disposition not in {"no_defect", "suspected_defect", "confirmed_defect"}:
+                        raise ValueError("Use no_defect, suspected_defect or confirmed_defect")
+                    if status in {"blocked", "exhausted"} or (
+                            disposition == "no_defect" and (status == "open" or (not conclusion and next_action))):
+                        warnings.append("Ignored the answer disposition for an unresolved question.")
+                        disposition = ""
+                    elif disposition == "no_defect":
+                        if not status:
+                            status = "answered"
+                    elif status in {"", "open", "answered"}:
+                        status = "open"
+                        next_action = next_action or (
+                            "Verify and submit this defect with report_candidate and its investigation_id, "
+                            "or explain why it is not a defect. " + (conclusion or description("question"))
+                        )[:500]
+                        warnings.append("Question remains open until the defect is reported or ruled out.")
                 evidence_ids = strings("evidence_ids")
                 supporting = strings("supporting_paths")
+                moved = ()
+                if not investigation_id:
+                    moved = tuple(path for path in supporting if path in state.inputs.changed_files)
+                    if moved:
+                        supporting = tuple(path for path in supporting if path not in moved)
+                        warnings.append("Changed supporting paths were included in affected_paths.")
                 is_supporting = getattr(handle.session, "_is_supporting_path", None)
                 if any(path in state.inputs.changed_files or not callable(is_supporting)
                        or not is_supporting(path) for path in supporting):
                     raise ValueError("Supporting paths must be readable unchanged repository paths")
-                current = None
                 source_key = ()
                 if investigation_id:
-                    if set(raw) - {"investigation_id", "revision", "status", "conclusion", "next_action",
-                                   "evidence_ids", "boundary_crossings", "supporting_paths"}:
-                        raise ValueError("An existing investigation accepts status, conclusion, next_action, evidence_ids, supporting_paths and boundary_crossings")
+                    ignored = sorted(set(raw).intersection({"question", "affected_paths", "path", "targets"}))
+                    fields = sorted(set(raw) - update_fields - set(ignored))
+                    if fields:
+                        code = "unknown_fields"
+                        raise ValueError("Remove unsupported fields and retry the update")
+                    code, fields = "unknown_investigation", ["investigation_id"]
                     current = state.investigations.get(investigation_id)
+                    code = "ownership"
                     if current.owner_assignment_id != owner:
                         raise ValueError("Only the investigation owner may update it")
                     delegation = state.delegated_investigations.get(investigation_id)
                     if delegation is not None and delegation[1].id == owner:
                         raise ValueError("The investigation is queued for delegation")
+                    code, fields = "missing_revision", ["revision"]
                     revision = raw.get("revision")
+                    if isinstance(revision, str) and re.fullmatch(r"[1-9][0-9]{0,8}", revision):
+                        revision = int(revision)
                     if type(revision) is not int or revision < 1:
                         raise ValueError("Use the revision from the investigation receipt")
                     if status in {"answered", "blocked", "exhausted"} and not conclusion:
+                        code, fields = "missing_conclusion", ["conclusion"]
                         raise ValueError("Give a concrete conclusion when answering or pausing a question")
                     if status and status not in {"open", "answered", "blocked", "exhausted"}:
+                        code, fields = "invalid_status", ["status"]
                         raise ValueError("Unknown investigation status")
                 else:
-                    if set(raw) - {"question", "next_action", "affected_paths", "supporting_paths",
-                                   "targets", "evidence_ids", "boundary_crossings"}:
+                    fields = sorted(set(raw) - open_fields)
+                    if fields:
+                        code = "unknown_fields"
                         raise ValueError("Open a new investigation with a question, affected paths and next action")
+                    if status not in {"", "open", "answered", "blocked", "exhausted"}:
+                        code, fields = "invalid_status", ["status"]
+                        raise ValueError("Open a question with status open, or answered with a conclusion")
+                    if status in {"answered", "blocked", "exhausted"} and not conclusion:
+                        code, fields = "missing_conclusion", ["conclusion"]
+                        raise ValueError("Supply the answer in conclusion or leave the question open")
                     question = description("question")
                     affected = strings("affected_paths")
+                    if "path" in raw and "affected_paths" in raw:
+                        path = description("path").replace("\\", "/").removeprefix("./")
+                        if path not in affected:
+                            code, fields = "duplicate_path_fields", ["path", "affected_paths"]
+                            raise ValueError("Include all changed paths in affected_paths and omit path")
+                    affected = tuple(dict.fromkeys((*affected, *moved)))
+                    if len(affected) > 16:
+                        code, fields = "invalid_value", ["affected_paths"]
+                        raise ValueError("Use up to 16 affected paths per investigation")
                     targets = strings("targets")
                     owned = set(assignment.owned_changed_paths or assignment.seed_paths)
-                    if not (question and next_action and affected):
-                        raise ValueError("A question, next action, and at least one affected path are required")
+                    needs_action = status in {"", "open"}
+                    if not (question and affected and (next_action or not needs_action)):
+                        code = "missing_open_fields"
+                        fields = [key for key, value in (("question", question), ("next_action", next_action or not needs_action),
+                                                        ("affected_paths", affected)) if not value]
+                        raise ValueError("Supply a question and a changed path. Open questions also need a next action.")
                     if not set(affected).issubset(owned.intersection(state.inputs.changed_files)):
+                        code, fields = "outside_scope", ["affected_paths"]
                         raise ValueError("Every affected path must be a changed path owned by this assignment")
                     if not set(targets).issubset(assignment.obligation_ids):
+                        code, fields = "unknown_targets", ["targets"]
                         raise ValueError("Use only obligation targets assigned to this specialist")
                     source_key = ("question", owner, " ".join(question.casefold().split()), *sorted(affected))
                     current = state.investigations.by_source(source_key)
@@ -3381,6 +3446,7 @@ class ReviewController:
                         return {"accepted": True, "investigation_id": current.investigation_id,
                                 "revision": current.revision, "status": current.status, "duplicate": True}
 
+                code, fields = "invalid_crossing", ["boundary_crossings"]
                 crossings = self._investigation_crossings(
                     state, assignment, current.affected_paths if current else affected,
                     raw.get("boundary_crossings", []),
@@ -3388,13 +3454,17 @@ class ReviewController:
 
                 if evidence_ids:
                     if current is not None and revision not in {current.revision, current.revision - 1}:
+                        code, fields = "stale_revision", ["revision"]
                         raise ValueError("Stale investigation revision")
+                    code, fields = "invalid_evidence", ["evidence_ids"]
                     evidence_ids = self._retain_investigation_evidence(state, handle.evidence.snapshot(), evidence_ids)
                 if current is not None:
+                    code, fields = "invalid_transition", ["status", "next_action"]
                     record = state.investigations.update(
                         owner, investigation_id, revision, status=status or None,
                         conclusion=conclusion or None, evidence_ids=evidence_ids,
-                        next_action=next_action if "next_action" in raw else None,
+                        next_action=next_action if "next_action" in raw or disposition else None,
+                        disposition=disposition or ("no_defect" if status == "answered" else None),
                         boundary_crossings=crossings,
                         supporting_paths=supporting,
                     )
@@ -3404,15 +3474,56 @@ class ReviewController:
                         supporting_paths=supporting, obligation_ids=targets, evidence_ids=evidence_ids,
                         source_key=source_key, boundary_crossings=crossings,
                     )
+                    if not needs_action or disposition or conclusion:
+                        record = state.investigations.update(
+                            owner, record.investigation_id, record.revision,
+                            status=status, conclusion=conclusion, disposition=disposition or None,
+                        )
             except ValueError as exc:
-                return {"accepted": False, "reason": _bounded_error(exc)}
+                if str(exc) == "Stale investigation revision":
+                    code, fields = "stale_revision", ["revision"]
+                state.journal.emit("investigation_update_rejected", {
+                    "session_id": handle.session_id, "code": code, "fields": fields,
+                })
+                reply = {"accepted": False, "reason": _bounded_error(exc), "code": code, "fields": fields}
+                if code == "invalid_evidence":
+                    eligible = tuple(
+                        item.id for item in handle.evidence.snapshot().records
+                        if item.is_usable_for_coverage and (
+                            not item.provenance.head_sha or item.provenance.head_sha == state.inputs.head_sha
+                        )
+                    )
+                    reply["invalid_evidence_ids"] = [
+                        _mask_runtime_text(item) for item in evidence_ids if item not in eligible
+                    ]
+                    reply["eligible_evidence_ids"] = list(eligible[-8:])
+                if current is not None and current.owner_assignment_id == owner:
+                    reply.update(investigation_id=current.investigation_id, revision=current.revision)
+                    if code != "ownership":
+                        retry = {key: value for key, value in raw.items()
+                                 if key in {"status", "conclusion", "next_action", "disposition"} and key not in fields
+                                 and isinstance(value, str)}
+                        reply["retry"] = {**retry, "investigation_id": current.investigation_id,
+                                          "revision": current.revision}
+                elif code in {"outside_scope", "missing_open_fields"}:
+                    examples = sorted(owned.intersection(state.inputs.changed_files))[:4]
+                    reply["eligible_paths"] = examples
+                    reply["retry"] = {"question": question or "<concrete question>", "affected_paths": examples[:1],
+                                      **({"status": "answered", "conclusion": conclusion} if status == "answered"
+                                         else {"next_action": next_action or "<next check>"})}
+                return reply
             if record is not current:
                 state.journal.emit("investigation_updated", {
                     "investigation_id": record.investigation_id, "revision": record.revision,
                     "status": record.status, "session_id": handle.session_id,
                 })
-            return {"accepted": True, "investigation_id": record.investigation_id,
-                    "revision": record.revision, "status": record.status, "duplicate": record is current}
+            receipt = {"accepted": True, "investigation_id": record.investigation_id,
+                       "revision": record.revision, "status": record.status, "duplicate": record is current}
+            if warnings:
+                receipt.update(warning=" ".join(warnings), affected_paths=list(record.affected_paths))
+            if ignored:
+                receipt.update(ignored_fields=ignored, warning="Existing question, affected paths, and targets are unchanged. Open a separate question for different scope.")
+            return receipt
 
     @staticmethod
     def _retain_investigation_evidence(
@@ -3733,6 +3844,7 @@ class ReviewController:
                     if item.collection_id in collection_ids
                 ),
                 max_content_bytes=evidence_snapshot.max_content_bytes,
+                added_lines=evidence_snapshot.added_lines,
             )
         local_evidence = EvidenceStore.from_snapshot(evidence_snapshot)
         local_coverage = CoverageLedger(state.obligations)
@@ -3791,6 +3903,8 @@ class ReviewController:
                     item for item in state.investigations.snapshot().investigations
                     if item.owner_assignment_id == assignment.id
                 ),
+                start_scan=(lease.phase is RunPhase.INITIAL and not assignment.investigation_leads
+                            and state.inputs.policy.diff_scan_for(assignment.owner_component_id)),
             )
         if lease.phase is RunPhase.FOLLOWUP and callable(getattr(
             session, "apply_investigation_lead_feedback", None,
@@ -3890,6 +4004,7 @@ class ReviewController:
                 item.session_result,
             )
             self._admit_investigation_lead_state(state, item.session_result)
+            self._schedule_rejected_drafts(state, assignment, item.session_result)
             self._admit_specialist_request_events(state, item.session_result)
             state.ownership[item.session_result.session_id] = self._ownership(
                 assignment, item.session_result.session_id, state,
@@ -3970,6 +4085,61 @@ class ReviewController:
                     "status": record.status,
                 })
         return result, wave_snapshot
+
+    def _resume_pending_diff_scans(
+        self, state: _RunState, reconciliation: CoverageReconciliation,
+    ) -> CoverageReconciliation:
+        """Give each paused scan its original session and tool scope first."""
+        pending = {
+            assignment_id for assignment_id, session_id in state.assignment_sessions.items()
+            if (getattr(state.session_results.get((assignment_id, session_id)), "diff_scan", None) or {}).get("status") == "pending"
+        }
+        while pending and state.deadline.exploration_allowed(now=self.clock()):
+            if min(self._remaining_global_budget(state)) <= 0:
+                break
+            before = {}
+            assignments = []
+            for assignment_id in sorted(pending):
+                session_id = state.assignment_sessions[assignment_id]
+                result = state.session_results[(assignment_id, session_id)]
+                succeeded, ready = self._session_hook(
+                    state, session_id, "resume_diff_scan", RunPhase.FOLLOWUP,
+                )
+                if not succeeded or not ready:
+                    continue
+                assignments.append(state.assignments[assignment_id])
+                before[assignment_id] = (
+                    tuple(result.diff_scan["progress"]),
+                    self._scan_investigation_progress(state, assignment_id),
+                )
+            if not assignments:
+                break
+            wave, snapshot = self._run_wave(state, assignments, RunPhase.FOLLOWUP)
+            reconciliation = self._reconcile(state, wave, snapshot)
+            pending.clear()
+            for item in wave.results:
+                scan = item.session_result.diff_scan or {}
+                if scan.get("status") != "pending":
+                    continue
+                prior_ranges, prior_questions = before[item.assignment_id]
+                questions = self._scan_investigation_progress(state, item.assignment_id)
+                if tuple(scan["progress"]) > prior_ranges or questions - prior_questions:
+                    pending.add(item.assignment_id)
+                else:
+                    self._degrade(
+                        state, f"specialist:{item.assignment_id}",
+                        "diff scan retry added no coverage or investigation progress",
+                    )
+        return reconciliation
+
+    @staticmethod
+    def _scan_investigation_progress(state: _RunState, assignment_id: str) -> frozenset[tuple]:
+        return frozenset(
+            (item.investigation_id, item.status, item.evidence_ids, item.supporting_paths,
+             item.boundary_crossings)
+            for item in state.investigations.snapshot().investigations
+            if item.owner_assignment_id == assignment_id
+        )
 
     def _admit_investigation_lead_state(
         self, state: _RunState, session_result: object,
@@ -4389,6 +4559,14 @@ class ReviewController:
             state.journal.emit("boundary_evaluation", {"boundary_id": boundary.id, "outcome": outcome.outcome, "reason": outcome.reason, "input_fingerprint": outcome.input_fingerprint})
             lead_id = f"boundary:{boundary.id}"
             old_lead = state.investigation_leads.get(lead_id)
+            tracked = (state.investigations.get(old_lead.investigation_id)
+                       if old_lead and old_lead.investigation_id else None)
+            if tracked is not None and (supported or outcome.followup_kind != "repository_evidence"):
+                state.investigations.update(
+                    tracked.owner_assignment_id, tracked.investigation_id, tracked.revision,
+                    status="answered" if supported else "blocked",
+                    conclusion=outcome.reason, evidence_ids=outcome.evidence_ids,
+                )
             if supported:
                 if old_lead is not None:
                     state.investigation_leads[lead_id] = replace(old_lead, status=InvestigationLeadStatus.RESOLVED_NO_ISSUE, resolution_reason=outcome.reason)
@@ -4443,6 +4621,29 @@ class ReviewController:
                     last_evidence_delta=old_lead.last_evidence_delta if old_lead else 0,
                     last_outcome=prior_outcome,
                 )
+                question = outcome.missing_fact or boundary.objective
+                key = ("lead", lead_id, " ".join(question.casefold().split()))
+                if tracked is not None and tracked.source_key != key and tracked.status == "open":
+                    state.investigations.update(
+                        tracked.owner_assignment_id, tracked.investigation_id, tracked.revision,
+                        status="blocked", conclusion="Superseded by a different boundary evidence gap.",
+                    )
+                tracked = state.investigations.open(
+                    "", question=question, next_action=next_action,
+                    affected_paths=tuple(
+                        path for path in state.investigation_leads[lead_id].affected_paths
+                        if path in state.inputs.changed_files
+                    ),
+                    evidence_ids=outcome.evidence_ids, source_key=key,
+                )
+                if set(outcome.evidence_ids) - set(tracked.evidence_ids):
+                    tracked = state.investigations.update(
+                        tracked.owner_assignment_id, tracked.investigation_id, tracked.revision,
+                        status="open", next_action=next_action, evidence_ids=outcome.evidence_ids,
+                    )
+                state.investigation_leads[lead_id] = replace(
+                    state.investigation_leads[lead_id], investigation_id=tracked.investigation_id,
+                )
 
     def _evaluate_tagged_boundary(
         self, state: _RunState, boundary: BoundaryPolicy, combined: CoverageObligation,
@@ -4473,6 +4674,13 @@ class ReviewController:
         state.coverage.record_boundary_result(combined.id, evidence_ids, supported=supported)
         legacy_id = f"boundary:{boundary.id}"
         old_lead = state.investigation_leads.get(legacy_id)
+        tracked = (state.investigations.get(old_lead.investigation_id)
+                   if old_lead and old_lead.investigation_id else None)
+        if tracked is not None:
+            state.investigations.update(
+                tracked.owner_assignment_id, tracked.investigation_id, tracked.revision,
+                status="answered" if supported else "blocked", conclusion=aggregate.reason,
+            )
         if old_lead is not None:
             state.investigation_leads[legacy_id] = replace(
                 old_lead, status=(InvestigationLeadStatus.RESOLVED_NO_ISSUE if supported
@@ -4577,14 +4785,69 @@ class ReviewController:
                        never_covered_obligation_ids=tuple(key for key in uncovered if key not in attempted))
 
     @staticmethod
+    def _schedule_rejected_drafts(state: _RunState, assignment: Assignment, result) -> None:
+        """Expose outstanding proof gaps after inline and checkpoint repairs have run."""
+        owned = set(assignment.owned_changed_paths or assignment.seed_paths)
+        drafts = getattr(result, "pending_candidate_drafts", ())
+        if not drafts:
+            return
+        snapshot = state.evidence.snapshot()
+        for entry in drafts:
+            draft = entry["draft"]
+            path = re.sub(r":\d+$", "", str(draft.get("affected_location", "")))
+            claim = mask_runtime_text(str(draft.get("claim") or ""), limit=380).strip()
+            if not claim or path not in owned or path not in state.inputs.changed_files:
+                continue
+            parent_id = str(draft.get("investigation_id") or "")
+            parent = next((record for record in state.investigations.snapshot().investigations
+                           if record.investigation_id == parent_id and record.owner_assignment_id == assignment.id
+                           and path in record.affected_paths), None)
+            if parent and parent.investigation_id in state.research_drafts:
+                continue  # A failed retry cannot recursively spawn more repairs.
+            key = ("candidate_draft", assignment.id, path, _digest(claim))
+            record = state.investigations.by_source(key)
+            if record is None:
+                record = state.investigations.open(
+                    assignment.id, question=f"Can retained or additional evidence establish this defect? {claim}",
+                    next_action="Verify the rejected draft and resubmit or explain the outcome. "
+                                + mask_runtime_text(str(entry["reason"]), limit=400),
+                    affected_paths=(path,), parent_investigation_id=parent.investigation_id if parent else None,
+                    obligation_ids=parent.obligation_ids if parent else (),
+                    evidence_ids=tuple(eid for eid in entry["evidence_ids"]
+                                       if (source := snapshot.get(eid)) and source.is_usable_for_coverage),
+                    source_key=key,
+                )
+                state.journal.emit("candidate_draft_queued", {
+                    "investigation_id": record.investigation_id, "assignment_id": assignment.id,
+                    "parent_investigation_id": record.parent_investigation_id,
+                })
+            if record.status == "open" and record.owner_assignment_id == assignment.id:
+                state.research_drafts[record.investigation_id] = {**entry, "origin_session_id": result.session_id}
+
+    @staticmethod
     def _project_investigation_leads(state: _RunState) -> None:
         snapshot = state.investigations.snapshot()
         for record in snapshot.investigations:
+            candidate_ids = tuple(dict.fromkeys(
+                item.candidate_id for item in state.candidate_occurrences.values()
+                if item.investigation_id == record.investigation_id
+                and item.collector_session_id == state.assignment_sessions.get(record.owner_assignment_id)
+            ))
+            if (candidate_ids and record.status == "open" and (
+                record.disposition in {"confirmed_defect", "suspected_defect"}
+                or record.investigation_id in state.research_drafts
+            )):
+                record = state.investigations.update(
+                    record.owner_assignment_id, record.investigation_id, record.revision, status="answered",
+                )
             delegation = state.delegated_investigations.get(record.investigation_id)
             obligation_action = record.source_key[:1] == ("obligation",) and delegation is None
             lead_id = (delegation[0] if delegation else record.source_key[1]
                        if record.source_key[:1] == ("lead",) else record.investigation_id)
             previous = state.investigation_leads.get(lead_id)
+            if (record.source_key[:1] == ("lead",) and len(record.source_key) == 3
+                    and previous and previous.investigation_id != record.investigation_id):
+                continue
             session_id = state.assignment_sessions.get(record.owner_assignment_id, "")
             attempts = tuple(item for item in snapshot.attempts if item.investigation_id == record.investigation_id)
             finished = next((item for item in reversed(attempts) if item.outcome != "executing"), None)
@@ -4596,6 +4859,8 @@ class ReviewController:
             }[record.status]
             if previous is not None and previous.status is InvestigationLeadStatus.RESOLVED_CANDIDATE:
                 status = previous.status
+            if candidate_ids:
+                status = InvestigationLeadStatus.RESOLVED_CANDIDATE
             if any(item.outcome == "executing" for item in attempts):
                 status = InvestigationLeadStatus.SCHEDULED
             base = previous or InvestigationLead(
@@ -4607,10 +4872,11 @@ class ReviewController:
                 base, affected_paths=record.affected_paths, supporting_paths=record.supporting_paths,
                 evidence_ids=record.evidence_ids, next_action=record.next_action,
                 status=status, resolution_reason=record.conclusion,
+                candidate_ids=candidate_ids or base.candidate_ids,
                 assigned_session_id=session_id or None, attempt_count=len(attempts),
                 investigation_id=record.investigation_id,
                 last_evidence_delta=finished.evidence_delta if finished else 0,
-                last_outcome=record.conclusion or (finished.outcome if finished else ""),
+                last_outcome=record.conclusion or (finished.outcome if finished else base.last_outcome),
             )
 
     @staticmethod
@@ -4720,14 +4986,15 @@ class ReviewController:
             result = state.session_results.get((ownership.assignment_id, session_id))
             if session is None or result is None:
                 continue
-            if getattr(session.session, "continuation_blocked", False):
+            scan_pending = (getattr(result, "diff_scan", None) or {}).get("status") == "pending"
+            continuation_blocked = getattr(session.session, "continuation_blocked", False)
+            if continuation_blocked:
                 # Keep its checkpoint/evidence in negotiation, but do not offer
                 # a lease that can only repeat a failed compaction checkpoint.
                 state.journal.emit("session_continuation_blocked", {
                     "session_id": session_id,
                     "reason": "compaction checkpoint was not usable for continuation",
                 })
-                continue
             ledger = getattr(session, "budget", None)
             if isinstance(ledger, BudgetLedger):
                 remaining_turns = ledger.remaining_model_turns()
@@ -4742,8 +5009,8 @@ class ReviewController:
             assignment = state.assignments[ownership.assignment_id]
             resources.append(SessionResources(
                 session_id=session_id,
-                remaining_model_turns=remaining_turns,
-                remaining_tool_calls=remaining_tools,
+                remaining_model_turns=0 if scan_pending or continuation_blocked else remaining_turns,
+                remaining_tool_calls=0 if scan_pending or continuation_blocked else remaining_tools,
                 lease_remaining_sec=session.lease.remaining(now=self.clock()),
                 retained_evidence_count=sum(
                     record.is_usable_for_coverage
@@ -4812,9 +5079,8 @@ class ReviewController:
             for lead in state.investigation_leads.values()
         )
         return NegotiationState(
+            investigations_only=True,
             source_access_requests=tuple(state.source_requests),
-            attempted_obligation_actions=frozenset(state.attempted_obligation_actions),
-            pending_obligation_actions=tuple(state.pending_obligation_actions.items()),
             obligations=state.obligations,
             coverage=reconciliation.snapshot,
             assignments=tuple(state.assignments[key] for key in sorted(state.assignments)),
@@ -4967,11 +5233,7 @@ class ReviewController:
                 if (
                     len(actions) == 1
                     and actions[0].kind == "record_unknown"
-                    and any(
-                        item.id in actions[0].obligation_ids
-                        and item.risk_tier in {"high", "critical"}
-                        for item in negotiation_state.obligations
-                    )
+                    and bool(actions[0].obligation_ids)
                 ):
                     alternative = fallback_next_action(negotiation_state)
                     if alternative.kind != "record_unknown":
@@ -5162,6 +5424,14 @@ class ReviewController:
             if any(relevant(path) for path in item.scope)
         )
         evidence_ids = list(lead.evidence_ids[:12])
+        if not evidence_ids and lead.origin_session_id:
+            evidence_ids.extend(
+                item.id for item in state.evidence.snapshot().records
+                if item.collector_session_id == lead.origin_session_id
+                and item.tool == "read_pr_diff" and item.source_path in lead.affected_paths
+                and item.is_usable_for_coverage
+            )
+            evidence_ids = evidence_ids[:8]
         candidates = []
         active_by_session = {
             session_id: set(result.checkpoint.candidate_finding_ids)
@@ -5209,10 +5479,6 @@ class ReviewController:
                 "disposition": assessment.disposition.value,
                 "reason": mask_runtime_text(assessment.reason, limit=600),
                 "evidence_ids": list(assessment.evidence_ids[:8]),
-                "next_actions": [
-                    mask_runtime_text(item, limit=300) for item in assessment.next_actions[:3]
-                    if not assessment.next_actions_consumed
-                ],
                 **({
                     "assessed_paths": list(assessment.assessed_paths[:20]),
                     "omitted_paths": list(assessment.omitted_paths[:20]),
@@ -5232,10 +5498,20 @@ class ReviewController:
         retained_ids = {record.id for record in sources}
         for item in (*candidates, *assessments):
             item["evidence_ids"] = [value for value in item["evidence_ids"] if value in retained_ids]
+        origin = state.ownership.get(lead.origin_session_id)
+        origin_result = state.session_results.get((origin.assignment_id, origin.session_id)) if origin else None
+        scan = getattr(origin_result, "diff_scan", None) or {}
+        unread_diff = [
+            item for item in scan.get("next_diff_reads", ())
+            if item.get("path") in lead.affected_paths
+        ]
         return {
+            "investigation_question": mask_runtime_text(lead.summary, limit=1000),
+            **({"rejected_draft": state.research_drafts[lead.investigation_id]}
+               if lead.investigation_id in state.research_drafts else {}),
+            **({"unread_diff": unread_diff} if unread_diff else {}),
             "missing_question": mask_runtime_text(lead.next_action, limit=1000),
-            **({"prior_hypothesis_resolution": lead.last_outcome}
-               if boundary_id and lead.last_outcome else {}),
+            **({"prior_hypothesis_resolution": lead.last_outcome} if lead.last_outcome else {}),
             "semantics": (
                 "Prior candidates and assessment explanations are unverified claims, not facts or coverage proof. "
                 "You may contradict them. Answer only the missing question; do not restart the whole "
@@ -5261,7 +5537,13 @@ class ReviewController:
 
         def claim(action: NegotiationAction, assignment: Assignment) -> tuple[bool, InvestigationAttempt | None]:
             if not action.investigation_id:
-                return True, None
+                return (
+                    bool(action.lead_ids and all(
+                        state.investigation_leads[lead_id].kind == "review_thread"
+                        for lead_id in action.lead_ids
+                    )),
+                    None,
+                )
             try:
                 attempt = self._claim_investigation(state, action, assignment)
             except ValueError as exc:
@@ -5538,7 +5820,7 @@ class ReviewController:
                         )),
                     )
                 else:
-                    tracked_targets = tracked.obligation_ids if lead.kind == "obligation_action" and tracked else ()
+                    tracked_targets = tracked.obligation_ids if tracked else ()
                     assignment = Assignment(
                         id=fresh_assignment_id("investigation-lead-followup"),
                         title="Investigation lead follow-up",
@@ -5846,6 +6128,44 @@ class ReviewController:
             self._degrade(state, "critic", request_id + ": " + _bounded_error(exc))
             return tuple(self._conservative_critic(candidates)["decisions"]), {c.candidate_id for c in candidates}
 
+    def _expand_critic_evidence(self, context, retained, limit):
+        """Size each finding with its cited sources before grouping findings.
+
+        The original short excerpts remain available for deduplication and
+        as a fallback for individual findings too large for one request.
+        """
+        expanded = dict(context["candidate_evidence"])
+        for candidate in context["candidates"]:
+            key = candidate.candidate_id
+            rows = expanded[key]
+            if not any(row["excerpt_truncated"] for row in rows):
+                continue
+            single = self._critic_context_slice(context, (candidate,))
+            single.update(review_threads=(), closed_thread_objections=())
+            # Prefer complete sources. If one finding alone exceeds the
+            # budget, keep its smaller sources whole and bound the largest.
+            cap = max(row["retained_bytes"] for row in rows)
+            while cap > 0:
+                excerpts = []
+                for row in rows:
+                    record = retained[row["evidence_id"]]
+                    if row["retained_bytes"] <= cap:
+                        excerpts.append({**row, "content_excerpt": record.content,
+                                         "excerpt_selection": "full retained source", "excerpt_truncated": False})
+                    elif cap > 1200 and row["excerpt_selection"] == "source prefix":
+                        text = record.content.encode("utf-8")[:cap].decode("utf-8", errors="ignore")
+                        excerpts.append({**row, "content_excerpt": text})
+                    else:
+                        excerpts.append(row)
+                single["candidate_evidence"] = {key: tuple(excerpts)}
+                if self._critic_context_bytes(single) <= limit:
+                    expanded[key] = tuple(excerpts)
+                    break
+                if cap <= 1200:
+                    break
+                cap //= 2
+        return {**context, "candidate_evidence": expanded}
+
     def _run_critic_batches(self, state, context):
         limit = getattr(self.critic, "max_context_bytes", None) or 160_000
         output_tokens = _role_output_tokens(self.critic, state.inputs.config.session_limits.output_tokens)
@@ -5859,7 +6179,7 @@ class ReviewController:
 
         batches, current = [], []
         # Optional objections must not split an otherwise valid batch.
-        sizing_context = {**context, "closed_thread_objections": ()}
+        sizing_context = {**context, "closed_thread_objections": (), "review_threads": ()}
         for candidate in context["candidates"]:
             proposed = (*current, candidate)
             if current and not fits(proposed, self._critic_context_slice(sizing_context, proposed)):
@@ -5905,7 +6225,7 @@ class ReviewController:
                 "instruction": (
                     "These findings already passed substantive review and deterministic validation. "
                     "Only identify duplicates addressed by one concrete fix. Return merge actions with candidate_id and target_id. "
-                    "For cross-file merges also return merge_basis with same_fix, source_evidence_id, and target_evidence_id. "
+                    "For every merge return merge_basis with same_fix, source_evidence_id, and target_evidence_id. "
                     "Return an empty actions array if none are duplicates. Do not reject, downgrade, "
                     "promote, rewrite, or re-evaluate findings. Omit unchanged findings. "
                     "When uncertain, leave both findings unchanged."
@@ -5919,14 +6239,14 @@ class ReviewController:
                 "user_visible_consequence": item.user_visible_consequence,
             } for item in state.review.accepted),
         }
-        if len({item.affected_file for item in state.review.accepted}) > 1:
-            context["candidate_evidence"] = {
-                item.candidate_id: tuple({
-                    **{key: excerpt[key] for key in ("evidence_id", "path", "tool", "truncated")},
-                    "content_excerpt": excerpt["content_excerpt"][:400],
-                } for excerpt in critic_context["candidate_evidence"].get(item.candidate_id, ())[:4])
-                for item in state.review.accepted
-            }
+        context["candidate_evidence"] = {
+            item.candidate_id: tuple({
+                **{key: excerpt[key] for key in ("evidence_id", "path", "tool", "truncated", "intact_excerpt")},
+                "content_excerpt": excerpt["content_excerpt"][:400],
+            } for excerpt in critic_context["candidate_evidence"].get(item.candidate_id, ())[:4]
+              if excerpt["evidence_id"] in item.supporting_evidence_ids)
+            for item in state.review.accepted
+        }
         size = self._critic_context_bytes(context)
         limit = getattr(self.critic, "max_context_bytes", None) or 160_000
         # ponytail: one compact dedup pass; leave duplicates rather than launch
@@ -5959,6 +6279,243 @@ class ReviewController:
             state.journal.emit("critic_deduplication_failed", {
                 "reason": _bounded_error(exc), "accepted_findings_preserved": True,
             })
+
+    @staticmethod
+    def _critic_excerpt(record, candidate, delegated_excerpts):
+        selected = next((item for item in delegated_excerpts
+            if item.get("source_evidence_id") == record.id
+            and isinstance(item.get("text"), str) and item["text"].strip()
+            and item["text"] in record.content), None)
+        anchored = _critic_anchor_excerpt(record, candidate.affected_location)
+        excerpt = (anchored if anchored is not None else selected["text"] if selected else record.content).encode("utf-8")[:1200].decode(
+            "utf-8", errors="ignore")
+        return {
+            "evidence_id": record.id,
+            "path": record.source_path,
+            "category": record.category,
+            "tool": record.tool,
+            "status": record.status,
+            "content_hash": record.content_hash,
+            "content_excerpt": excerpt,
+            "truncated": record.truncated,
+            "intact_excerpt": record.has_intact_excerpt,
+            "excerpt_truncated": len(excerpt.encode("utf-8")) < len(record.content.encode("utf-8")),
+            "retained_bytes": len(record.content.encode("utf-8")),
+            "excerpt_selection": "finding anchor" if anchored is not None else "validated delegated excerpt" if selected else "source prefix",
+            "excerpt_locator": candidate.affected_location if anchored is not None else selected.get("locator") if selected else None,
+            "redacted": record.redacted,
+            "contradicts": record.contradicts,
+        }
+
+    def _verification_research(self, state, candidate, question, cutoff, discoveries):
+        """Schedule one bounded read-only investigation after the collectors have closed."""
+        original = state.sessions.get(candidate.collector_session_id)
+        now = self.clock()
+        turns, tools = self._remaining_global_budget(state)
+        config = state.inputs.config
+        followups = len(set(state.assignments) - {item.id for item in state.plan.assignments})
+        if (followups >= config.max_followup_sessions
+                or len(state.assignments) >= config.max_sessions + config.max_followup_sessions):
+            return None
+        if (not isinstance(original, _IsolatedSessionHandle) or turns < 2 or not tools
+                or candidate.collector_session_id in state.quarantined_session_ids or cutoff <= now):
+            return None
+        path = candidate.affected_location.split(":", 1)[0]
+        if path not in state.inputs.changed_files:
+            return None
+        key = ("critic_verification", candidate.candidate_id)
+        if state.investigations.by_source(key):
+            return None
+        owner = original.assignment
+        assignment = replace(
+            owner, id="verify-" + _digest(key)[:16], title="Verify one candidate premise",
+            objective=question, investigation_leads=(),
+            model_turn_limit=min(5, turns, owner.model_turn_limit or config.session_limits.model_turns),
+            tool_call_limit=min(tools, owner.tool_call_limit or config.session_limits.tool_calls),
+        )
+        if assignment.id in state.assignments:
+            return None
+        record = state.investigations.open(
+            owner.id, question=question, affected_paths=(path,), next_action=question,
+            obligation_ids=candidate.related_obligation_ids, evidence_ids=candidate.supporting_evidence_ids,
+            parent_investigation_id=candidate.investigation_id or None, source_key=key,
+        )
+        state.assignments[assignment.id] = assignment
+        attempt = state.investigations.claim(record.investigation_id, record.revision, assignment.id)
+        record = state.investigations.get(record.investigation_id)
+        session_id = self._session_identity(state, assignment)
+        lease = SessionLease(RunPhase.FINALIZATION, cutoff)
+        outcome, conclusion, citations = "keep_verification", "Verification remains unresolved.", ()
+        state.journal.emit("candidate_verification_started", {
+            "candidate_id": candidate.candidate_id, "investigation_id": record.investigation_id,
+            "session_id": session_id, "question": question,
+        })
+        try:
+            snapshot = WaveSnapshot(state.evidence.snapshot(), state.coverage.snapshot())
+            handle = self._create_isolated_session(state, assignment, lease, snapshot, session_id, None)
+            verify = getattr(handle.session, "verify_candidate", None)
+            if not callable(verify):
+                return None
+            result, decision = CALLBACK_POOL.run(
+                lambda: verify(candidate, question), timeout_sec=lease.remaining(now=self.clock()),
+                name="candidate-verification",
+            )
+            if not lease.active(now=self.clock()):
+                return None
+            handle._validate_result(result)
+            handle._validate_owned_outputs(result)
+            self._retain_session_result(state, assignment.id, session_id, result)
+            self._admit_specialist_request_events(state, result)
+            state.source_requests.extend(handle.source_access_requests)
+            # A disproved premise can expose a different failure. Its evidence
+            # and critic decision are independent of the original disposition.
+            local = handle.evidence.snapshot()
+            collected = {item.evidence_id for item in local.collections if item.session_id == session_id}
+            for finding in handle.candidate_findings[:1]:
+                ids = tuple(dict.fromkeys((*finding.supporting_evidence_ids, *finding.contradicting_evidence_ids)))
+                if (finding.candidate_id in state.candidates or finding.claim == candidate.claim
+                        or finding.affected_location.split(":", 1)[0] not in state.inputs.changed_files
+                        or not set(finding.supporting_evidence_ids).intersection(collected)
+                        or not set(finding.related_obligation_ids) <= set(assignment.obligation_ids)):
+                    continue
+                try:
+                    retained_ids = self._retain_investigation_evidence(state, local, ids)
+                except ValueError as exc:
+                    state.journal.emit("verification_candidate_skipped", {
+                        "candidate_id": finding.candidate_id, "reason": _bounded_error(exc),
+                    })
+                    continue
+                if set(retained_ids) == set(ids):
+                    discoveries.append(finding)
+                    state.journal.emit("verification_candidate_found", {
+                        "candidate_id": finding.candidate_id, "investigation_id": record.investigation_id,
+                    })
+            choice = decision.get("outcome")
+            reason = decision.get("conclusion")
+            ids = decision.get("evidence_ids")
+            if not isinstance(reason, str) or not reason.strip():
+                return None
+            conclusion = mask_runtime_text(reason, limit=500)
+            if (choice not in ("resubmit", "drop") or not isinstance(ids, list)
+                    or not 1 <= len(ids) <= 8 or not all(isinstance(item, str) for item in ids)):
+                return None
+            prior = set((*candidate.supporting_evidence_ids, *candidate.contradicting_evidence_ids))
+            new_ids = tuple(dict.fromkeys(item for item in ids if item not in prior))
+            if not new_ids or any(
+                not (source := local.get(eid)) or source.tool == "web_search"
+                or not source.has_intact_excerpt or not source.is_usable_for_coverage
+                or (source.collector_session_id != session_id and eid not in collected)
+                for eid in new_ids
+            ):
+                return None
+            citations = self._retain_investigation_evidence(state, local, new_ids)
+            if not set(citations).difference(prior):
+                return None
+            outcome = choice
+            return outcome, citations, conclusion
+        except CallbackTimedOut:
+            # Late results stay in the isolated store and cannot affect the original candidate.
+            state.quarantined_session_ids.add(session_id)
+            raise
+        finally:
+            state.investigations.update(
+                assignment.id, record.investigation_id, record.revision,
+                status="blocked" if outcome == "keep_verification" else "answered",
+                conclusion=conclusion, evidence_ids=citations,
+            )
+            state.investigations.finish(attempt, completed=True)
+            state.journal.emit("candidate_verification_completed", {
+                "candidate_id": candidate.candidate_id, "investigation_id": record.investigation_id,
+                "outcome": outcome, "evidence_ids": citations,
+            })
+
+    def _verify_critic_requests(self, state, context, critic_result):
+        """Only explicit questions get a pass. Never recurse on the second critic decision."""
+        candidates = {item.candidate_id: item for item in context["candidates"]}
+        rows = list(_critic_rows(critic_result))
+        now = self.clock()
+        # Leave at least half the remaining finalization window for adjudication and publication.
+        cutoff = now + state.deadline.remaining(now=now) / 2
+        revised = False
+        discoveries = []
+        for index, row in enumerate(rows):
+            question = row.get("verification_question")
+            if row["action"] != "request_verification" or not question:
+                continue
+            key = row["candidate_id"]
+            candidate = candidates[key]
+            try:
+                result = self._verification_research(state, candidate, question, cutoff, discoveries)
+                if not result:
+                    continue
+                outcome, citations, conclusion = result
+                if outcome == "drop":
+                    rows[index] = {"candidate_id": key, "action": "reject"}
+                    continue
+                updated = replace(candidate, supporting_evidence_ids=tuple(dict.fromkeys(
+                    (*candidate.supporting_evidence_ids, *citations),
+                )))
+                single = self._critic_context_slice(context, (updated,))
+                single["verification"] = {"question": question, "specialist_assessment": conclusion,
+                                          "instruction": "Recheck the original claim against the new citations."}
+                retained = {item.id: item for item in state.evidence.snapshot().records}
+                extra = tuple(self._critic_excerpt(retained[eid], updated, ()) for eid in citations)
+                single["candidate_evidence"][key] = (*single["candidate_evidence"][key], *extra)
+                limit = getattr(self.critic, "max_context_bytes", None) or 160_000
+                single = self._expand_critic_evidence(single, retained, limit)
+                if self._critic_context_bytes(single) > limit or self.clock() >= cutoff:
+                    continue
+                response = self._model_request(
+                    state, role="critic", request_id=f"critic:verification:{index + 1}",
+                    phase=RunPhase.FINALIZATION, component=self.critic, method="adjudicate",
+                    context=single, timeout_cap=cutoff - self.clock(), max_attempts=1,
+                )
+                decisions, missing = _partial_critic_result(response, (updated,))
+                if missing or decisions[0]["action"] not in {"keep", "reject"}:
+                    continue
+                rows[index] = self._disclosed_thread_rows(state, decisions, single)[0]
+                candidates[key] = updated
+                state.candidates[key] = updated
+                context["candidate_evidence"][key] = single["candidate_evidence"][key]
+                revised = True
+            except Exception as exc:
+                state.journal.emit("candidate_verification_failed", {
+                    "candidate_id": key, "reason": _bounded_error(exc),
+                })
+        # Process after the original requests so new questions cannot recurse.
+        for finding in discoveries:
+            key = finding.candidate_id
+            if key in candidates:
+                continue
+            retained = {item.id: item for item in state.evidence.snapshot().records}
+            context["candidate_evidence"][key] = tuple(
+                self._critic_excerpt(retained[eid], finding, ())
+                for eid in (*finding.supporting_evidence_ids, *finding.contradicting_evidence_ids)
+            )
+            context["candidate_assessments"][key] = ()
+            candidates[key] = state.candidates[key] = finding
+            rows.append({"candidate_id": key, "action": "request_verification"})
+            revised = True
+            try:
+                single = self._critic_context_slice(context, (finding,))
+                limit = getattr(self.critic, "max_context_bytes", None) or 160_000
+                single = self._expand_critic_evidence(single, retained, limit)
+                if self._critic_context_bytes(single) > limit or self.clock() >= cutoff:
+                    continue
+                response = self._model_request(
+                    state, role="critic", request_id=f"critic:discovery:{len(rows)}",
+                    phase=RunPhase.FINALIZATION, component=self.critic, method="adjudicate",
+                    context=single, timeout_cap=cutoff - self.clock(), max_attempts=1,
+                )
+                decisions, missing = _partial_critic_result(response, (finding,))
+                if not missing and decisions[0]["action"] in {"keep", "reject", "request_verification"}:
+                    rows[-1] = self._disclosed_thread_rows(state, decisions, single)[0]
+            except Exception as exc:
+                state.journal.emit("verification_candidate_critic_failed", {
+                    "candidate_id": key, "reason": _bounded_error(exc),
+                })
+        context["candidates"] = tuple(candidates.values())
+        return context["candidates"], {"actions": rows}, revised
 
     def _adjudicate(self, state: _RunState, candidates: tuple[CandidateFinding, ...]) -> None:
         obligation_map = {item.id: item for item in state.obligations}
@@ -6017,29 +6574,7 @@ class ReviewController:
                         record = retained.get(evidence_id)
                         if record is None:
                             continue
-                        selected = next((item for item in delegated_excerpts
-                            if item.get("source_evidence_id") == evidence_id
-                            and isinstance(item.get("text"), str) and item["text"].strip()
-                            and item["text"] in record.content), None)
-                        anchored = _critic_anchor_excerpt(record, candidate.affected_location)
-                        excerpt = (anchored if anchored is not None else selected["text"] if selected else record.content).encode("utf-8")[:1200].decode(
-                            "utf-8", errors="ignore")
-                        excerpts.append({
-                            "evidence_id": record.id,
-                            "path": record.source_path,
-                            "category": record.category,
-                            "tool": record.tool,
-                            "status": record.status,
-                            "content_hash": record.content_hash,
-                            "content_excerpt": excerpt,
-                            "truncated": record.truncated,
-                            "excerpt_truncated": len(excerpt.encode("utf-8")) < len(record.content.encode("utf-8")),
-                            "retained_bytes": len(record.content.encode("utf-8")),
-                            "excerpt_selection": "finding anchor" if anchored is not None else "validated delegated excerpt" if selected else "source prefix",
-                            "excerpt_locator": candidate.affected_location if anchored is not None else selected.get("locator") if selected else None,
-                            "redacted": record.redacted,
-                            "contradicts": record.contradicts,
-                        })
+                        excerpts.append(self._critic_excerpt(record, candidate, delegated_excerpts))
                     candidate_evidence[candidate.candidate_id] = tuple(excerpts)
                 critic_context = {
                     "candidates": candidates,
@@ -6073,7 +6608,9 @@ class ReviewController:
                     ),
                 }
                 critic_result, fallback_candidate_ids, critic_batch_count = self._run_critic_batches(
-                    state, critic_context,
+                    state, self._expand_critic_evidence(
+                        critic_context, retained, getattr(self.critic, "max_context_bytes", None) or 160_000,
+                    ),
                 )
             except Exception as exc:
                 if not any(
@@ -6083,6 +6620,10 @@ class ReviewController:
                     self._degrade(state, "critic", _bounded_error(exc))
                 critic_result = self._conservative_critic(candidates)
                 fallback_candidate_ids.update(item.candidate_id for item in candidates)
+        if critic_context is not None and any(row.get("verification_question") for row in _critic_rows(critic_result)):
+            candidates, critic_result, reassessed = self._verify_critic_requests(state, critic_context, critic_result)
+            if reassessed:
+                critic_batch_count = max(2, critic_batch_count)
         try:
             state.review = adjudicate_candidates(
                 candidates, critic_result, state.evidence,
@@ -6105,8 +6646,9 @@ class ReviewController:
                 original_by_id = {
                     item["candidate_id"]: item for item in original_rows
                 }
-                records = {item.id: item for item in state.evidence.snapshot().records}
-                added_lines = _added_diff_lines_by_path(records.values())
+                snapshot = state.evidence.snapshot()
+                records = {item.id: item for item in snapshot.records}
+                added_lines = _added_diff_lines_by_path(records.values(), snapshot)
                 accepted = {item.candidate_id: item for item in state.review.accepted}
                 for candidate_id, rejected in rejected_by_id.items():
                     source = accepted[candidate_id]
@@ -6116,7 +6658,7 @@ class ReviewController:
                         and (
                             merge_rejection(source, target, added_lines, records, {}) is None
                             or (target.candidate_id == rejected.target_id
-                                and source.affected_file != target.affected_file
+                                and rejected.merge_rejection != "same-file-lacks-shared-root-evidence-or-confirmed-line"
                                 and merge_evidence_options(source, records)
                                 and merge_evidence_options(target, records))
                         )
@@ -6173,7 +6715,7 @@ class ReviewController:
                                 "instruction": (
                                     "The requested merges were not deterministically "
                                     "compatible. For each listed source, return keep or merge "
-                                    "into a target listed for that source. For a cross-file "
+                                    "into a target listed for that source. For every "
                                     "merge use merge_basis to connect the two findings."
                                 ),
                             },
@@ -6252,6 +6794,13 @@ class ReviewController:
                     item, reason=fallback_reason(item.candidate_id, item.reason),
                 ) for item in state.review.dispositions),
             )
+        questions = {row["candidate_id"]: row["verification_question"]
+                     for row in _critic_rows(critic_result) if row.get("verification_question")}
+        if questions:
+            state.review = replace(state.review, verification_requests=tuple(
+                replace(item, question=_verification_question(questions.get(item.candidate.candidate_id, ""), public=True))
+                for item in state.review.verification_requests
+            ))
         if critic_batch_count > 1:
             self._deduplicate_critic_batches(state, critic_context)
         snapshots = {item["target"]: item for item in state.inputs.review_threads}
@@ -7000,7 +7549,7 @@ class ReviewController:
             if not guidance:
                 raise ValueError("guidance remediation requires guidance")
             return FindingRemediation(
-                kind="guidance", guidance=_mask_runtime_text(guidance)[:1000],
+                kind="guidance", guidance=concise_finding_text(_mask_runtime_text(guidance)),
             )
         if kind != "exact":
             raise ValueError("remediation kind must be exact, guidance, or skip")
@@ -7533,6 +8082,7 @@ class ReviewController:
                 return ObligationStatus(recipe_states[item.recipe_id]).value
             return statuses[item.id].value
 
+        early_merges = sum(item.get("action") == "merge" for item in state.collision_dispositions)
         unique_sessions: dict[str, object] = {}
         for result in state.session_results.values():
             unique_sessions[result.session_id] = result
@@ -7569,6 +8119,7 @@ class ReviewController:
                     [_json_value(item) for item in getattr(result, "tool_activity", ())]
                     if result else []
                 ),
+                **({"diff_scan": _json_value(result.diff_scan)} if getattr(result, "diff_scan", None) else {}),
             })
         tool_activity: dict[str, dict[str, object]] = {}
         for session in sessions:
@@ -7682,14 +8233,15 @@ class ReviewController:
                     (getattr(result, "candidate_admission_statistics", None) or {}).get(key, 0)
                     for result in unique_sessions.values()
                 ) for key in ("proposal_attempts", "admission_rejected_attempts", "admission_passed_attempts")},
-                "admitted": len(state.candidates),
+                "admitted": len(state.candidates) + early_merges,
+                "merged_before_critic": early_merges,
                 "submitted": len(state.candidates),
                 "critic_decisions": len(state.critic_actions),
                 "critic_actions": dict(sorted(Counter(
                     state.critic_actions.values()
                 ).items())),
                 "accepted": len(state.review.accepted),
-                "merged": sum(
+                "merged": early_merges + sum(
                     item.action == "merge" for item in state.review.dispositions
                 ),
                 "verification": len(state.review.verification_requests),
@@ -8482,14 +9034,15 @@ class ReviewController:
 
             self._complete_phase(state)
             self._transition(state, "followup")
-            self._queue_review_threads(state)
-            reconciliation = self._refresh_boundary_coverage(state, reconciliation)
             followup_lease = state.deadline.lease_for(RunPhase.FOLLOWUP)
             for session_id in sorted(state.sessions):
                 self._session_hook(
                     state, session_id, "update_lease", RunPhase.FOLLOWUP,
                     followup_lease,
                 )
+            reconciliation = self._resume_pending_diff_scans(state, reconciliation)
+            self._queue_review_threads(state)
+            reconciliation = self._refresh_boundary_coverage(state, reconciliation)
             # Negotiation is deliberately one-action-at-a-time.  Recompute the
             # authoritative state after each bounded wave so the next proposal
             # cannot rely on stale obligations, leases, or coverage gains.
@@ -8531,14 +9084,6 @@ class ReviewController:
                     for action in actions if followups and action.question
                     for obligation_id in action.obligation_ids
                 }
-                for action in (item for item in actions if not item.investigation_id) if followups else ():
-                    for obligation_id in action.obligation_ids if action.question else ():
-                        question = action.question.casefold()
-                        state.attempted_obligation_actions.add((obligation_id, question))
-                        if action.pending_actions is not None:
-                            state.pending_obligation_actions[obligation_id] = tuple(
-                                item for item in action.pending_actions if item.casefold() != question
-                            )
                 previous_versions = {
                     (session_id, assessment.obligation_id): assessment.assessment_version
                     for (_, session_id), result in state.session_results.items()
@@ -8658,7 +9203,6 @@ class ReviewController:
                         for obligation_id in action.obligation_ids
                         if obligation_id in before_uncovered
                         and obligation_id in next_reconciliation.uncovered_obligation_ids
-                        and obligation_id not in state.pending_obligation_actions
                     }
                     unproductive_obligation_ids.update(retired)
                     retired_leads = {
@@ -8742,8 +9286,13 @@ class ReviewController:
                 )
                 if not updated:
                     continue
+                retired_drafts = tuple(
+                    entry["lead"] for investigation_id, entry in state.research_drafts.items()
+                    if entry["origin_session_id"] == key
+                    and state.investigations.get(investigation_id).status == "answered"
+                )
                 succeeded, result = self._session_hook(
-                    state, key, "finalize", RunPhase.FINALIZATION,
+                    state, key, "finalize", RunPhase.FINALIZATION, retired_drafts,
                 )
                 if succeeded and result is not None:
                     state.evidence.merge_completed_snapshot(

@@ -12,6 +12,7 @@ import math
 import re
 import time
 from dataclasses import asdict, dataclass, is_dataclass, replace
+from difflib import SequenceMatcher
 from enum import Enum
 from pathlib import PurePosixPath
 from typing import Any, Callable, Mapping
@@ -23,7 +24,10 @@ from pr_reviewer.conversation import (
 from pr_reviewer.tool_loop import decode_native_tool_arguments, native_tool_request_key
 from pr_reviewer.transport import ModelRequestError
 
-from .adjudication import candidate_authorization_reason, obligation_contract_selectors
+from .adjudication import (
+    _path as _candidate_path, candidate_authorization_reason,
+    normalize_candidate_severity, obligation_contract_selectors,
+)
 from .budget import BudgetExhausted, BudgetLedger, SessionLease
 from .callbacks import (
     CALLBACK_POOL,
@@ -178,10 +182,14 @@ _CONSEQUENCE_SUPPORT_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_LOCATION_HINT = (
+    "Prefer exact changed path:line using a relevant added line on the new side of the diff. "
+    "If no line is defensible, submit the full candidate with the file path alone. Never guess."
+)
 _CANDIDATE_DRAFT_PROPERTIES: dict[str, Any] = {
     "claim": {"type": "string"},
-    "affected_location": {"type": "string"},
-    "causal_chain": {"type": "string"},
+    "affected_location": {"type": "string", "description": _LOCATION_HINT},
+    "causal_chain": {"type": "string", "description": "Explain cause and effect in two or three short sentences. Keep evidence IDs in citation fields."},
     "severity": {
         "type": "string",
         "enum": ["minor", "major", "blocker"],
@@ -199,7 +207,7 @@ _CANDIDATE_DRAFT_PROPERTIES: dict[str, Any] = {
     },
     "related_targets": {
         "type": "array", "items": {"type": "string"},
-        "description": "Assigned obligation handles such as O1. Use [] for a lead-only assignment with no obligations.",
+        "description": "Use relevant assigned handles such as O1. Use [] for a lead without matching obligations or a repair when no target applies.",
     },
     "consequence_support": _CONSEQUENCE_SUPPORT_SCHEMA,
     "user_visible_consequence": {"type": "string"},
@@ -349,10 +357,9 @@ _OBLIGATION_LOCAL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                 ),
             },
             "evidence_ids": {"type": "array", "items": {"type": "string"}},
-            "next_actions": {"type": "array", "items": {"type": "string"}},
             "defect_assessment": _DEFECT_ASSESSMENT_SCHEMA,
         }, "required": [
-            "target", "disposition", "reason", "evidence_ids", "next_actions",
+            "target", "disposition", "reason", "evidence_ids",
             "assessed_paths", "omitted_paths", "defect_assessment",
         ], "additionalProperties": False},
     },
@@ -369,11 +376,19 @@ _OBLIGATION_LOCAL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "parameters": _CANDIDATE_DRAFT_SCHEMA,
     },
     {
+        "name": "repair_candidate_line",
+        "description": "Optional. Add a verified changed line to an active file-only candidate. Never guess.",
+        "parameters": {"type": "object", "properties": {
+            "target": {"type": "string", "description": "C# handle from report_candidate"},
+            "added_line": {"type": "integer", "minimum": 1},
+        }, "required": ["target", "added_line"], "additionalProperties": False},
+    },
+    {
         "name": "withdraw_candidate",
         "description": (
             "Withdraw one candidate reported by this session after later "
-            "evidence disproves it or a necessary premise remains unsupported; proving the "
-            "opposite is not required. Silence never withdraws a candidate. Only if a "
+            "evidence disproves it. Keep a concrete candidate active when a premise needs "
+            "verification and record the missing fact. Silence never withdraws a candidate. Only if a "
             "concrete unanswered question warrants separate investigation outside this "
             "assignment, optionally use report_investigation_lead separately. Do not "
             "create leads for disproven claims, duplicates, or merely to preserve a "
@@ -491,9 +506,13 @@ _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
     "name": "update_investigation",
     "description": (
         "Keep a concrete review question across checkpoints or hand it to the scheduler. "
-        "Open with question, affected_paths and next_action. Use targets to link any assigned obligations. "
-        "Update using the I# and revision from the last receipt. To answer or block a "
-        "question, supply status, conclusion, and any retained evidence_ids. "
+        'Open with {"question":"How are retries handled?","path":"path/from/diff",'
+        '"next_action":"Check the caller on timeout."}. Use targets to link assigned obligations when relevant. '
+        'Update with {"investigation_id":"I1","revision":1,"status":"answered","conclusion":"Observed behavior"}. '
+        'You can also open and answer at once with question, path, status "answered" and conclusion. '
+        "Use the latest receipt's ID and current revision, never increment it yourself. "
+        "For open questions give next_action. For answers give conclusion. Send only fields that changed. "
+        "Include retained evidence IDs when they support the answer. "
         "To list your questions, call with just list_after (empty for the first page)."
     ),
     "parameters": {
@@ -504,6 +523,7 @@ _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
             "revision": {"type": "integer"},
             "list_after": {"type": "string"},
             "question": {"type": "string"},
+            "path": {"type": "string", "description": "One affected changed path when opening a question."},
             "affected_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
             "supporting_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
             "targets": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
@@ -519,6 +539,10 @@ _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
             "next_action": {"type": "string"},
             "status": {"type": "string", "enum": ["open", "answered", "blocked", "exhausted"]},
             "conclusion": {"type": "string"},
+            "disposition": {
+                "type": "string", "enum": ["no_defect", "suspected_defect", "confirmed_defect"],
+                "description": "Classify an answer. Suspected or confirmed defects stay open for verification or report_candidate.",
+            },
         },
     },
 }
@@ -526,9 +550,31 @@ _INVESTIGATION_GUIDANCE = (
     "Scan the assigned diff for changed behavior and connections before committing to a deep dive. "
     "Use update_investigation for concrete questions that need to survive a checkpoint or handoff. "
     "Usually pursue one question at a time and link shared evidence where it applies. "
-    "Quick answers and report_candidate can proceed directly during the scan. "
+    "For answers indicating a defect, set disposition to suspected_defect or confirmed_defect. "
+    "To dismiss a concrete concern as no_defect, explain what evidence rules out the failure. "
+    "Intent, unfinished work, documentation or passing tests alone may leave the scenario open. "
+    "If the premise is unverified, name the missing fact and next check or blocker. "
+    "Report supported findings with their investigation_id when deep-review tools are available. "
     "Use propose_obligation_resolution separately for coverage."
 )
+_FINISH_SCAN_SCHEMA: dict[str, Any] = {
+    "name": "finish_scan",
+    "description": (
+        "Finish the diff scan and unlock deep-review tools in this session. Use complete after reading "
+        "the full assigned diff. Use partial if any assigned diff remains unread. Give a brief reason "
+        "for a partial scan. Record remaining questions in investigation_updates, not just in the reason. "
+        "With zero questions, explain why no further investigation is warranted."
+    ),
+    "parameters": {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "status": {"type": "string", "enum": ["complete", "partial"]},
+            "reason": {"type": "string"},
+        },
+        "required": ["status"],
+    },
+}
+_SCAN_TOOLS = frozenset({"read_pr_diff", "update_investigation", "finish_scan"})
 _OBLIGATION_LOCAL_TOOL_NAMES = frozenset(
     str(item["name"]) for item in _OBLIGATION_LOCAL_TOOL_SCHEMAS
 ) | {"request_delegation", "update_investigation"}
@@ -607,7 +653,7 @@ _CHECKPOINT_SCHEMA: dict[str, Any] = {
                     "candidate_id": {"type": "string", "maxLength": 128},
                     "root_cause_fingerprint": {"type": "string", "maxLength": 128},
                     "claim": {"type": "string", "maxLength": 300},
-                    "affected_location": {"type": "string", "maxLength": 256},
+                    "affected_location": {"type": "string", "maxLength": 256, "description": _LOCATION_HINT},
                     "causal_chain": {"type": "string", "maxLength": 600},
                     "severity": {
                         "type": "string",
@@ -654,10 +700,6 @@ _CHECKPOINT_SCHEMA: dict[str, Any] = {
             "type": "array", "maxItems": 20,
             "items": {"type": "string", "maxLength": 500},
         },
-        "proposed_next_actions": {
-            "type": "array", "maxItems": 12,
-            "items": {"type": "string", "maxLength": 500},
-        },
         "obligation_updates": {
             "type": "array", "maxItems": 40,
             "items": {
@@ -681,12 +723,10 @@ _CHECKPOINT_SCHEMA: dict[str, Any] = {
                         "items": {"type": "string", "maxLength": 500}},
                     "evidence_ids": {"type": "array", "maxItems": 20,
                         "items": {"type": "string", "maxLength": 256}},
-                    "next_actions": {"type": "array", "maxItems": 8,
-                        "items": {"type": "string", "maxLength": 300}},
                 },
                 "required": [
                     "target", "disposition", "reason", "assessed_paths",
-                    "omitted_paths", "evidence_ids", "next_actions",
+                    "omitted_paths", "evidence_ids",
                 ],
                 "additionalProperties": False,
             },
@@ -694,7 +734,7 @@ _CHECKPOINT_SCHEMA: dict[str, Any] = {
     },
     "required": [
         "unresolved", "obligation_updates", "candidate_updates",
-        "new_candidates", "unknowns", "proposed_next_actions",
+        "new_candidates", "unknowns",
     ],
     "additionalProperties": False,
 }
@@ -713,12 +753,29 @@ _CHECKPOINT_SCHEMA["properties"]["candidate_updates"] = {
                 "type": "array", "maxItems": 12,
                 "items": {"type": "string", "maxLength": 256},
             },
+            "added_line": {
+                "type": "integer", "minimum": 1,
+                "description": "Optional same-file anchor repair for an active candidate with no valid line.",
+            },
             "superseded_by": {"type": "string", "maxLength": 128},
         },
         "required": ["candidate_id", "status"],
         "additionalProperties": False,
     },
 }
+_CHECKPOINT_SCHEMA["properties"]["investigation_updates"] = {
+    "type": "array", "maxItems": 8,
+    "description": "Unsubmitted investigation changes only. Use the same arguments as update_investigation.",
+    "items": {
+        **_INVESTIGATION_TOOL_SCHEMA["parameters"],
+        "properties": {key: value for key, value in _INVESTIGATION_TOOL_SCHEMA["parameters"]["properties"].items()
+                       if key != "list_after"},
+    },
+}
+_FINISH_SCAN_SCHEMA["parameters"]["properties"]["investigation_updates"] = (
+    _CHECKPOINT_SCHEMA["properties"]["investigation_updates"]
+)
+
 _COMPACTING_CHECKPOINT_SCHEMA: dict[str, Any] = {
     **_CHECKPOINT_SCHEMA,
     "properties": {
@@ -734,7 +791,7 @@ _COMPACTING_CHECKPOINT_SCHEMA: dict[str, Any] = {
     },
     "required": [
         "unresolved", "obligation_updates", "candidate_updates",
-        "new_candidates", "unknowns", "proposed_next_actions",
+        "new_candidates", "unknowns",
         "working_summary", "completed_steps",
     ],
 }
@@ -776,11 +833,13 @@ _CHECKPOINT_LIFECYCLE_INSTRUCTIONS = {
     ),
     CheckpointDisposition.PAUSE: (
         "Immediate compaction after validation: no. "
-        "After validation, pause for controller evaluation."
+        "After validation, pause for controller evaluation. You may not resume. "
+        "Submit every supported, unreported defect in new_candidates now."
     ),
     CheckpointDisposition.FINALIZE: (
         "Immediate compaction after validation: no. "
-        "After validation, finalize without resuming the specialist session."
+        "After validation, finalize without resuming the specialist session. "
+        "Submit every supported, unreported defect in new_candidates now."
     ),
 }
 _CHECKPOINT_CUMULATIVE_INSTRUCTION = (
@@ -825,8 +884,8 @@ _OBLIGATION_PROTOCOL_INSTRUCTION = (
     "Once behavior and evidence are established, choose a disposition. Reconsider "
     "it when new evidence changes the assessment, not merely because a different "
     "intention is conceivable. Report a supported candidate promptly; revise or "
-    "withdraw it if later evidence disproves it. For a concrete concern missing "
-    "a decisive fact, record a focused investigation lead naming that fact and "
+    "withdraw it if later evidence disproves it. Report supported conditional failures explicitly. "
+    "If evidence cannot yet establish even a conditional failure, record a focused investigation naming the missing fact and "
     "how to check it. A merely hypothetical concern is a limitation, not a reason "
     "to invent a candidate or repeatedly revisit the same question. "
     "Unchanged sources may explain a contract without proving changed behavior. "
@@ -857,18 +916,13 @@ _CHECKPOINT_RECORDING_INSTRUCTION = (
     "controller targets below."
 )
 _CHECKPOINT_RETENTION_INSTRUCTION = (
-    " Every still-pending "
-    "obligation target must "
-    "appear either in obligation_updates or unresolved. Follow the current "
-    "pending_obligations list: a controller-selected follow-up needs a new outcome "
-    "even if an earlier unresolved disposition was accepted. Do not repeat "
-    "unchanged accepted targets outside that list. "
-    "Empty candidate_updates and new_candidates arrays are valid and mean no "
+    " Empty candidate_updates and new_candidates arrays are valid and mean no "
     "candidate state changed. Existing candidates remain active unless explicitly "
     "updated with status withdrawn or superseded; omission never withdraws one. "
-    "Withdraw candidates whose necessary premise remains unsupported, not only claims "
-    "proven false; describe the reason explicitly instead of leaving a contradictory "
-    "qualification solely in working_summary. "
+    "Withdraw disproved claims with a reason. Keep a concrete, evidence-backed candidate active "
+    "when a premise needs verification. Name the candidate and the missing fact in unknowns. "
+    'For a missing or invalid line, if verified, use {"candidate_id":"C1","status":"active","added_line":42}. '
+    "Otherwise leave the candidate active without a line. "
     "Use compact candidate_updates entries such as "
     "{\"candidate_id\":\"C1\",\"status\":\"withdrawn\",\"reason\":\"...\"}. "
     "Use the controller C# handles from the latest authoritative receipt for "
@@ -878,10 +932,12 @@ _CHECKPOINT_RETENTION_INSTRUCTION = (
     "controller assigns handles. A supplied original candidate_id remains valid "
     "within the same checkpoint. "
     "Keep checkpoints compact: emit at most 8 new candidates, with one concise "
-    "sentence per claim/causal_chain/consequence/manual_validation field; keep "
-    "claim under 300 characters, causal_chain under 600 characters, and "
-    "consequence/manual_validation under 300 characters. Use the structured "
-    "consequence_support object advertised by the schema. "
+    "sentence per claim, causal_chain, user_visible_consequence and manual_validation. "
+    "Keep causal_chain under 600 characters and the other three under 300 each. "
+    "Include affected_location, supporting_evidence_ids, related_targets and severity "
+    "(minor, major or blocker). Use consequence_support.kind and put its proof fields "
+    "directly inside consequence_support, e.g. "
+    '{"kind":"affected_consumer","producer_evidence_id":"E-...","consumer_evidence_id":"E-..."}. '
     "Use only exact "
     "short retained evidence handles exactly as shown in successful tool results in "
     "evidence_ids and supporting_evidence_ids; repository paths are not evidence IDs."
@@ -905,7 +961,7 @@ def _checkpoint_shape_instruction(schema: dict[str, Any]) -> str:
     properties = schema.get("properties", {})
     fields = [(name, properties[name]) for name in (
         "working_summary", "completed_steps", "hypotheses", "unknowns",
-        "proposed_next_actions", "new_candidates", "obligation_updates",
+        "new_candidates", "obligation_updates",
     ) if name in properties] + [
         ("obligation_updates." + key, value)
         for key, value in properties.get("obligation_updates", {}).get("items", {}).get("properties", {}).items()
@@ -926,7 +982,7 @@ def _checkpoint_shape_instruction(schema: dict[str, Any]) -> str:
         " JSON shape starts with " + json.dumps(example) + "."
         " Field limits: " + "; ".join(bounds) + "."
         " Working memory replaces the previous memory: summarize cumulative conclusions,"
-        " completed work and only current private next steps; do not append a diary."
+        " completed work and remaining uncertainty. Use investigation_updates for actionable work."
         " Update arrays are deltas: one update per target; empty update arrays mean no change."
         " Assessed path state is (previous assessed_paths + new assessed_paths) minus explicit omitted_paths."
         " Omitted evidence is not proof of coverage. An unresolved or partially_covered update may"
@@ -1095,6 +1151,7 @@ class _CandidateRetentionSignal:
     """Bounded candidate declarations observed across checkpoint attempts."""
 
     candidate_ids: tuple[str, ...] = ()
+    missing_claims: tuple[tuple[str, str], ...] = ()
     unidentified_shapes: int = 0
     omitted_candidate_ids: int = 0
 
@@ -1102,6 +1159,7 @@ class _CandidateRetentionSignal:
     def is_material(self) -> bool:
         return bool(
             self.candidate_ids
+            or self.missing_claims
             or self.unidentified_shapes
             or self.omitted_candidate_ids
         )
@@ -1111,8 +1169,10 @@ class _CandidateRetentionSignal:
             *self.candidate_ids,
             *other.candidate_ids,
         )))
+        incomplete = tuple(dict.fromkeys((*self.missing_claims, *other.missing_claims)))
         return _CandidateRetentionSignal(
             candidate_ids=combined_ids[:_MAX_CHECKPOINT_CANDIDATE_IDS],
+            missing_claims=incomplete[:_MAX_CHECKPOINT_CANDIDATE_IDS],
             unidentified_shapes=min(
                 _MAX_CHECKPOINT_CANDIDATE_IDS,
                 max(self.unidentified_shapes, other.unidentified_shapes),
@@ -1123,9 +1183,35 @@ class _CandidateRetentionSignal:
                     self.omitted_candidate_ids,
                     other.omitted_candidate_ids,
                     len(combined_ids) - _MAX_CHECKPOINT_CANDIDATE_IDS,
+                    len(incomplete) - _MAX_CHECKPOINT_CANDIDATE_IDS,
                 ),
             ),
         )
+
+
+def _same_draft_retry(previous: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    """Match reworded research drafts only. Never merge admitted findings by similarity."""
+    location = str(current.get("affected_location") or "")
+    if (location != previous.get("affected_location") or not re.search(r":\d+$", location)
+            or previous.get("root_cause_fingerprint") != current.get("root_cause_fingerprint")
+            or previous.get("investigation_id") != current.get("investigation_id")):
+        return False
+    before, after = previous.get("consequence_support"), current.get("consequence_support")
+    if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+        return False
+    if (before.get("kind") != "reachable_input_path" or after.get("kind") != before["kind"]
+            or not before.get("condition") or before["condition"] != after.get("condition")):
+        return False
+
+    def similar(left: object, right: object) -> bool:
+        return (isinstance(left, str) and isinstance(right, str) and bool(left.strip())
+                and max(len(left), len(right)) <= 800
+                and SequenceMatcher(None, left, right, autojunk=False).ratio() >= 0.9)
+
+    claim = str(current.get("claim") or "").partition(". ")[0]
+    return (len(claim) >= 60 and similar(str(previous.get("claim") or "").partition(". ")[0], claim)
+            and similar(before.get("input"), after.get("input"))
+            and similar(previous.get("user_visible_consequence"), current.get("user_visible_consequence")))
 
 
 def _candidate_retention_id(value: Mapping[str, Any]) -> str:
@@ -1137,9 +1223,62 @@ def _candidate_retention_id(value: Mapping[str, Any]) -> str:
     )
 
 
+def _recover_checkpoint_drafts(text: str) -> dict[str, Any] | None:
+    """Isolate one complete draft array without trusting broken memory or lifecycle updates."""
+    if not isinstance(text, str) or not re.search(r'"unresolved"\s*:\s*\[', text):
+        return None
+    keys = list(re.finditer(r'"(new_candidates|candidate_updates)"\s*:', text))
+    if (len(keys) > 2 or sum(key[1] == "new_candidates" for key in keys) != 1
+            or len(keys) != len(re.findall(r"new_candidates|candidate_updates", text, re.I))):
+        return None
+    drafts = None
+    for key in keys:
+        fragment = text[key.end():].lstrip()
+        try:
+            data, end = json.JSONDecoder().raw_decode(fragment)
+        except json.JSONDecodeError:
+            return None
+        if fragment[end:].lstrip()[:1] not in (",", "}", ""):
+            return None
+        if key[1] == "new_candidates":
+            if (not isinstance(data, list) or not 1 <= len(data) <= 8
+                    or not all(isinstance(d, dict) for d in data)):
+                return None
+            drafts = data
+        elif data != []:
+            return None
+    return {"new_candidates": drafts}
+
+
+def _checkpoint_payload(text: str) -> dict[str, Any] | None:
+    """Use the same candidate identities for retention accounting and admission."""
+    raw = _json_object(text)
+    if raw and not isinstance(raw.get("unresolved"), list) and isinstance(raw.get("checkpoint"), dict):
+        raw = raw["checkpoint"]
+    if raw and any(key in raw for key in ("unresolved", "candidate_updates", "new_candidates")):
+        return raw
+    # A recovered draft array has no envelope. It cannot acknowledge a failed
+    # admission, change coverage or replace checkpoint memory.
+    return _recover_checkpoint_drafts(text) or raw
+
+
+def _claim_repair_key(value: Mapping[str, Any]) -> str:
+    """Match only drafts with the same precise location, proof and evidence."""
+    location = value.get("affected_location")
+    proof = value.get("consequence_support")
+    evidence = value.get("supporting_evidence_ids")
+    if (not isinstance(location, str) or not re.search(r":\d+$", location)
+            or not isinstance(proof, dict) or not proof.get("kind")
+            or not isinstance(evidence, list) or not evidence
+            or not all(isinstance(item, str) and item for item in evidence)):
+        return ""
+    return _candidate_retention_id({"location": location, "proof": proof, "evidence": sorted(evidence),
+                                    "investigation": value.get("investigation_id")})
+
+
 def _candidate_retention_signal(text: str) -> _CandidateRetentionSignal:
     """Retain only bounded structured IDs/counts, never candidate prose."""
-    raw = _json_object(text)
+    raw = _checkpoint_payload(text)
     lowered_text = text.casefold() if isinstance(text, str) else ""
     has_candidate_key = any(
         key in lowered_text for key in (
@@ -1172,6 +1311,7 @@ def _candidate_retention_signal(text: str) -> _CandidateRetentionSignal:
             ),
         )
     candidate_ids: list[str] = []
+    missing_claims = []
     unidentified_shapes = 0
     omitted_candidate_ids = 0
     raw_new_candidates = raw.get("new_candidates")
@@ -1184,7 +1324,10 @@ def _candidate_retention_signal(text: str) -> _CandidateRetentionSignal:
                 if candidate_id:
                     candidate_ids.append(candidate_id)
                     if not str(value.get("claim") or "").strip():
-                        unidentified_shapes += 1
+                        if repair_key := _claim_repair_key(value):
+                            missing_claims.append((candidate_id, repair_key))
+                        else:
+                            unidentified_shapes += 1
                 else:
                     unidentified_shapes += 1
             else:
@@ -1219,6 +1362,7 @@ def _candidate_retention_signal(text: str) -> _CandidateRetentionSignal:
         )
     return _CandidateRetentionSignal(
         candidate_ids=tuple(bounded_ids[:_MAX_CHECKPOINT_CANDIDATE_IDS]),
+        missing_claims=tuple(missing_claims),
         unidentified_shapes=min(
             unidentified_shapes, _MAX_CHECKPOINT_CANDIDATE_IDS,
         ),
@@ -1240,6 +1384,7 @@ def _candidate_retention_lost(
     admitted.update(accounted_candidate_ids)
     return bool(
         set(signal.candidate_ids) - admitted
+        or signal.missing_claims
         or signal.unidentified_shapes
         or signal.omitted_candidate_ids
     )
@@ -1520,7 +1665,9 @@ class SessionResult:
     candidate_admission_statistics: Mapping[str, int] | None = None
     delegated_excerpts: tuple[Mapping[str, object], ...] = ()
     candidate_rejections: tuple[Mapping[str, object], ...] = ()
+    pending_candidate_drafts: tuple[Mapping[str, object], ...] = ()
     delegated_assessments: tuple[Mapping[str, object], ...] = ()
+    diff_scan: Mapping[str, object] | None = None
 
 
 class SpecialistSession:
@@ -1682,7 +1829,15 @@ class SpecialistSession:
             self._investigation_leads[lead.lead_id] = lead
             self._investigation_lead_targets[target] = lead.lead_id
             self._assigned_investigation_lead_ids.add(lead.lead_id)
+        self._selected_investigation_lead_id = (
+            next(iter(self._assigned_investigation_lead_ids))
+            if len(self._assigned_investigation_lead_ids) == 1 else ""
+        )
+        self._investigation_receipts: dict[str, int] = {}
         self._defect_leads: list[dict[str, object]] = []
+        # Keep the full payload out of routine checkpoints and the critic prompt.
+        self._rejected_drafts: dict[str, dict[str, object]] = {}
+        self._selected_draft = ""
         self._next_defect_lead = 1
         self._defect_synthesis_diagnostic: dict[str, object] = {
             "attempted": False, "status": "not_needed",
@@ -1741,6 +1896,14 @@ class SpecialistSession:
         self._review_thread_followup = False
         self._investigation_handler = None
         self._investigation_view = None
+        self._scan_paths: tuple[str, ...] = ()
+        self._scan_windows: dict[tuple[str, int], set[tuple[int, int, bool]]] = {}
+        self._scan_blocked: set[str] = set()
+        self._scan_cutoff: float | None = None
+        self._initial_checkpoint_at: float | None = None
+        self._scan_turn_reserve = self._scan_tool_reserve = 0
+        self._scan_outcome: dict[str, object] = {}
+        self._finish_scan_only = False
         self._historical_evidence_ids: set[str] = set()
         self._last_context_admission: dict[str, object] = {}
         self._admission_calibration = {
@@ -1892,6 +2055,10 @@ class SpecialistSession:
         if self._investigation_view is not None:
             payload["investigation_guidance"] = _INVESTIGATION_GUIDANCE
             payload["investigations"] = self._investigation_memory()
+        if self._scan_pending():
+            payload["diff_scan"] = self._scan_context()
+        elif self._scan_outcome:
+            payload["diff_scan"] = dict(self._scan_outcome)
         if self._lead_only_followup():
             payload["investigation_lead_completion"] = self._lead_only_completion_instruction()
         if include_followup_reminder and (reminder := self._external_source_reminder()):
@@ -1935,6 +2102,7 @@ class SpecialistSession:
         self._review_threads.set_queue(threads)
         current_candidates = _assignment_json_value(current_candidates)
         self._review_thread_followup = True
+        self._selected_investigation_lead_id = ""
         self._followup_assessment_versions = {}
         self.state = SessionState.COVERAGE_EVALUATION
         self.budget.reset_no_progress_streak("historical review thread feedback")
@@ -2005,6 +2173,7 @@ class SpecialistSession:
     def bind_investigation_handler(
         self, handler: Callable[[Mapping[str, object]], Mapping[str, object]],
         view: Callable[[], tuple[Investigation, ...]],
+        *, start_scan: bool = False,
     ) -> None:
         if not self.conversation.tool_schemas or self._review_thread_followup:
             return
@@ -2012,13 +2181,173 @@ class SpecialistSession:
         self._investigation_view = view
         if not any(item.get("name") == "update_investigation" for item in self.conversation.tool_schemas):
             self.conversation.tool_schemas.append(copy.deepcopy(_INVESTIGATION_TOOL_SCHEMA))
-        if len(self.conversation.events) == 1 and self.conversation.events[0].get("kind") == "user":
+        if start_scan and any(item.get("name") == "read_pr_diff" for item in self.conversation.tool_schemas):
+            now = self.clock()
+            self._scan_cutoff = now + self.lease.remaining(now=now) / 2
+            self._scan_turn_reserve = self.budget.remaining_model_turns() // 2
+            self._scan_tool_reserve = self.budget.remaining_tool_calls() // 2
+            owned = getattr(self.assignment, "owned_changed_paths", ()) or self.changed_files
+            self._scan_paths = tuple(
+                path for path in owned if path in self.changed_files
+                and (self._pr_changed_files is None or path in self._pr_changed_files)
+            )
+        if self.conversation.events and self.conversation.events[0].get("kind") == "user":
             content = self.conversation.events[0].get("content", "")
             if content.startswith("Immutable specialist assignment:\n"):
-                self.conversation.events[0]["content"] = self._assignment_prompt(
-                    include_followup_reminder=self.lease.phase is RunPhase.FOLLOWUP
-                    and not getattr(self.assignment, "investigation_leads", ()),
-                )
+                payload = json.loads(content.split("\n", 1)[1])
+                payload["investigation_guidance"] = _INVESTIGATION_GUIDANCE
+                payload["investigations"] = self._investigation_memory()
+                if self._scan_pending():
+                    payload["diff_scan"] = self._scan_context()
+                self.conversation.events[0]["content"] = "Immutable specialist assignment:\n" + json.dumps(payload, sort_keys=True)
+
+    def _scan_pending(self) -> bool:
+        return bool(self._scan_paths and not self._scan_outcome)
+
+    def _reserve_deep_review(self) -> None:
+        if not self._scan_pending() or self._finish_scan_only or self._scan_cutoff is None:
+            return
+        remaining = self._scan_remaining()
+        if self._scan_blocked and not remaining:
+            reason = "All accessible ranges delivered. Policy blocked the remaining paths."
+        elif (self.clock() >= self._scan_cutoff
+              or self.budget.remaining_model_turns() <= self._scan_turn_reserve
+              or self.budget.remaining_tool_calls() <= self._scan_tool_reserve):
+            reason = "Scan budget reached. Use the remaining time for deep review."
+        else:
+            return
+        questions = self._investigation_view() if self._investigation_view else ()
+        self._scan_outcome = {
+            "status": "partial", "reason": reason, "controller_completed": True,
+            "remaining_path_count": len(remaining) + len(self._scan_blocked),
+            "policy_blocked_paths": sorted(self._scan_blocked), "next_diff_reads": remaining[:12],
+            "investigation_ids": [item.investigation_id for item in questions],
+        }
+        self.conversation.add_user(
+            reason + " The scan ended partial. Review the most consequential changes now. "
+            "Read further accessible diff ranges as needed. Do not retry policy blocks. "
+            + self._DEEP_REVIEW_GUIDANCE + "\n" + json.dumps(self._scan_outcome)
+        )
+
+    def resume_diff_scan(self) -> bool:
+        """Continue the current scan from retained diff coverage."""
+        if (not self._scan_pending() or self.continuation_blocked
+                or self.budget.remaining_model_turns() <= _CHECKPOINT_TURN_RESERVE
+                or self.budget.remaining_tool_calls() <= 0):
+            return False
+        self.budget.reset_no_progress_streak("resume pending diff scan")
+        if not self._scan_remaining() and not self._scan_blocked:
+            self._finish_scan_only = True
+            self.conversation.add_user(
+                "All assigned diff ranges have been delivered. Call finish_scan alone now with "
+                "status complete. Include a short reason if you recorded no questions. "
+                "Continue investigating with the full tools on the next turn."
+            )
+            return True
+        self.conversation.add_user(
+            "Resume your diff scan at the unread ranges below. Keep the existing investigations. "
+            "Record new concrete questions or material updates, then call finish_scan.\n"
+            + json.dumps(self._scan_context())
+        )
+        return True
+
+    def _scan_remaining(self) -> list[dict[str, object]]:
+        remaining = []
+        for path in self._scan_paths:
+            if path in self._scan_blocked:
+                continue
+            complete = False
+            for (window_path, _context_lines), windows in self._scan_windows.items():
+                if window_path != path:
+                    continue
+                offset = 1
+                for start, end, terminal in sorted(windows):
+                    if start > offset:
+                        break
+                    offset = max(offset, end)
+                    if terminal:
+                        complete = True
+                        break
+            if not complete:
+                # The offset is measured in lines of the unified diff with the default context.
+                default = self._scan_windows.get((path, 3), ())
+                offset = 1
+                for start, end, _terminal in sorted(default):
+                    if start > offset:
+                        break
+                    offset = max(offset, end)
+                remaining.append({"path": path, "offset": offset})
+        return remaining
+
+    def _scan_progress(self) -> tuple[int, int]:
+        complete_paths = len(self._scan_paths) - len(self._scan_remaining()) - len(self._scan_blocked)
+        covered_lines = 0
+        for windows in self._scan_windows.values():
+            end = 0
+            for start, stop, _terminal in sorted(windows):
+                covered_lines += max(0, stop - max(start, end))
+                end = max(end, stop)
+        return complete_paths, covered_lines
+
+    def _scan_context(self) -> dict[str, object]:
+        remaining = self._scan_remaining()
+        return {
+            "instruction": (
+                "Scan your assigned diff in bounded pages using the suggested offsets with default context. "
+                "Use update_investigation to open concrete "
+                "questions with a changed path and next check. If the diff itself answers an open question, "
+                "record the answer with update_investigation. Keep checks needing source, tests or external "
+                "documentation open. Scan tool restrictions are temporary. Call finish_scan to unlock deeper reads. "
+                "Prioritize behavior changes and open questions as you go. The controller reserves half the "
+                "available time, turns and tools for deeper review and may end the scan early. "
+                "Do not retry policy_blocked_paths. Their coverage stays incomplete. "
+                "If the full scan would consume the budget needed for deep review, report partial and explain why."
+            ),
+            "remaining_path_count": len(remaining) + len(self._scan_blocked), "next_diff_reads": remaining[:12],
+            "policy_blocked_paths": sorted(self._scan_blocked),
+        }
+
+    _DEEP_REVIEW_GUIDANCE = (
+        "Deep-review tools are available now. Revisit open questions using relevant unchanged source, "
+        "callers, tests, manifests or permitted documentation. Try the relevant tool before declaring "
+        "a source unavailable. Verify suspected defects from the scan, including answered questions, "
+        "and submit each supported defect with report_candidate. An investigation answer alone does "
+        "not submit a finding."
+    )
+
+    def _finish_scan(self, call_id: str, arguments: Mapping[str, Any]) -> bool:
+        status = arguments.get("status")
+        reason = _bounded_text(arguments.get("reason"), max_length=400)
+        remaining = self._scan_remaining()
+        questions = self._investigation_view() if self._investigation_view else ()
+        receipt: dict[str, object] = {"accepted": False}
+        if not self._scan_pending():
+            receipt.update(code="scan_unavailable", reason="This session has no pending diff scan.")
+        elif set(arguments) - {"status", "reason", "investigation_updates"} or status not in ("complete", "partial"):
+            receipt.update(code="invalid_scan_result", reason="Use status complete or partial, with an optional reason.")
+        elif status == "complete" and remaining:
+            receipt.update(code="unread_diff", reason="Read the remaining diff or report partial with a reason.",
+                           remaining_path_count=len(remaining), next_diff_reads=remaining[:12])
+        elif (status == "partial" or not (questions or arguments.get("investigation_updates"))) and not reason:
+            receipt.update(code="scan_reason_required", reason="Explain why the scan is partial or why no questions warrant investigation.")
+        else:
+            updates = self._investigation_batch(arguments.get("investigation_updates", []))
+            if updates:
+                receipt["investigation_receipts"] = updates
+            if any(not entry.get("accepted") for entry in updates):
+                receipt.update(code="invalid_updates", reason="Retry only rejected updates, then finish the scan.")
+            else:
+                questions = self._investigation_view() if self._investigation_view else ()
+                self._scan_outcome = {
+                    "status": "partial" if self._scan_blocked else status,
+                    "reason": reason or ("Policy blocked part of the diff." if self._scan_blocked else ""),
+                    "remaining_path_count": len(remaining) + len(self._scan_blocked),
+                    "policy_blocked_paths": sorted(self._scan_blocked),
+                    "next_diff_reads": remaining[:12], "investigation_ids": [item.investigation_id for item in questions],
+                }
+                receipt.update(accepted=True, **self._scan_outcome, next=self._DEEP_REVIEW_GUIDANCE)
+        self._add_tool_result(call_id, receipt, committed_receipt=receipt if receipt["accepted"] else None)
+        return receipt["accepted"] is True
 
     def _investigation_memory(self, *, after: str | None = None) -> list[dict[str, object]]:
         if self._investigation_view is None:
@@ -2037,6 +2366,7 @@ class SpecialistSession:
             {
                 "investigation_id": record.investigation_id, "revision": record.revision,
                 "question": record.question[:240], "status": record.status,
+                **({"disposition": record.disposition} if record.disposition else {}),
                 "next_action": record.next_action[:240], "conclusion": record.conclusion[:240],
                 "evidence_ids": record.evidence_ids[-4:],
                 "affected_paths": tuple(path[:240] for path in record.affected_paths[:4]),
@@ -2058,7 +2388,33 @@ class SpecialistSession:
                 "accepted": True, "investigations": self._investigation_memory(after=arguments["list_after"]),
             })
             return False
+        result = self._apply_investigation_update(arguments)
+        self._add_tool_result(call_id, result, committed_receipt=result if result.get("accepted") else None)
+        return result.get("accepted") is True and not result.get("duplicate", False)
+
+    def _investigation_batch(self, entries: object) -> list[Mapping[str, object]]:
+        if not isinstance(entries, list) or len(entries) > 8:
+            return [{"accepted": False, "code": "invalid_batch", "reason": "Submit up to eight investigation updates."}]
+        return [
+            self._apply_investigation_update(entry)
+            if isinstance(entry, Mapping) and "list_after" not in entry
+            else {"accepted": False, "code": "invalid_update", "reason": "Use an update argument object."}
+            for entry in entries
+        ]
+
+    def _apply_investigation_update(self, arguments: Mapping[str, Any]) -> Mapping[str, object]:
+        if self._investigation_handler is None or self._review_thread_followup:
+            return {"accepted": False, "code": "unavailable", "reason": "Investigations are unavailable for this assignment."}
         request = dict(arguments)
+        known = self._investigation_receipts.get(str(request.get("investigation_id", "")))
+        supplied = request.get("revision")
+        # Use the session's last receipt, never silently rebase a stale write
+        # onto another worker's revision. The ledger still checks ownership and CAS.
+        inferred = known is not None and (
+            supplied is None or supplied == str(known + 1) or type(supplied) is int and supplied == known + 1
+        )
+        if inferred:
+            request["revision"] = known
         if isinstance(request.get("targets"), list):
             request["targets"] = [
                 (self.obligation_assessments.obligation_id(target) or target) if isinstance(target, str) else target
@@ -2069,13 +2425,34 @@ class SpecialistSession:
             request["evidence_ids"] = [
                 _resolve_retained_evidence_id(item, retained) or item for item in request["evidence_ids"]
             ]
+        defer_closure = self._scan_pending() and request.get("status") in ("blocked", "exhausted")
+        if defer_closure:
+            request["status"] = "open"
+            if not request.get("disposition"):
+                request.pop("conclusion", None)
+            if not request.get("next_action"):
+                request.pop("next_action", None)
         result = self._investigation_handler(request)
-        self._add_tool_result(call_id, result)
+        if result.get("investigation_id") and type(result.get("revision")) is int:
+            self._investigation_receipts[str(result["investigation_id"])] = result["revision"]
+        if inferred and result.get("accepted"):
+            result = {**result, "warning": (
+                f"{result.get('warning', '')} Used current revision {known} from your last receipt."
+            ).strip()}
+        if defer_closure and result.get("accepted"):
+            warning = (
+                "Scan tools are temporary. Keep the question open until finish_scan, "
+                "then try the relevant deep-review tools before closing it."
+            )
+            result = {**result, "warning": f"{result.get('warning', '')} {warning}".strip()}
         if result.get("accepted") and result.get("status") in {"answered", "blocked", "exhausted"}:
             investigation_id = result.get("investigation_id")
             for lead_id in self._assigned_investigation_lead_ids:
                 lead = self._investigation_leads[lead_id]
                 if lead.investigation_id == investigation_id:
+                    if (self._selected_draft and lead_id == self._selected_investigation_lead_id
+                            and result["status"] == "answered" and request.get("disposition") == "no_defect"):
+                        self._defect_leads = [item for item in self._defect_leads if item["lead"] != self._selected_draft]
                     self._investigation_lead_resolutions[lead_id] = LeadResolution(
                         lead_id,
                         InvestigationLeadStatus.RESOLVED_NO_ISSUE if result["status"] == "answered"
@@ -2083,7 +2460,7 @@ class SpecialistSession:
                         _bounded_text(request.get("conclusion"), max_length=500),
                         _tool_string_list(request.get("evidence_ids")),
                     )
-        return result.get("accepted") is True and not result.get("duplicate", False)
+        return result
 
     def bind_delegation_request_handler(
         self, handler: Callable[[Mapping[str, object]], Mapping[str, object]],
@@ -2193,8 +2570,12 @@ class SpecialistSession:
         )
 
     def _accounted_candidate_ids(self) -> tuple[str, ...]:
+        # Checkpoint updates use session-local handles, while the lifecycle
+        # ledger uses canonical IDs. Only acknowledge handles with known state.
         return tuple(dict.fromkeys((
             *self._candidate_statuses,
+            *(target for target, canonical in self._candidate_targets.items()
+              if canonical in self._candidate_statuses),
             *sorted(self._rejected_candidate_ids),
         )))
 
@@ -2248,6 +2629,8 @@ class SpecialistSession:
         if (DELEGATE_TOOL_SUMMARY_NAME in advertised
                 and advertised.intersection({"web_fetch", "web_fetch_search_result", "read_remote_file"})):
             routes.append("prefer delegate_tool_summary for a narrow question about a large page or file")
+        if advertised.intersection({"web_search", "gh_api"}):
+            routes.append("after a path returns 404, use permitted search or directory discovery instead of guessing variants")
         return (
             " If you are reconsidering the same external behavior without new evidence, "
             "prefer a focused lookup in an authorized source: " + "; ".join(routes) + ". "
@@ -2282,7 +2665,6 @@ class SpecialistSession:
                     "invariants": list(obligation.recipe_invariants),
                     "assessed_paths": list(assessment.assessed_paths),
                     "omitted_paths": list(assessment.omitted_paths),
-                    "next_actions": list(assessment.next_actions),
                     "assessment_version": assessment.assessment_version,
                 })
             else:
@@ -2298,6 +2680,11 @@ class SpecialistSession:
         if self._review_threads.threads:
             contract += " Review-thread state: " + json.dumps(self._review_threads.state())
             contract += " Optional review_thread_assessments uses the assess_review_thread argument shape; do not repeat accepted assessments."
+        if self._scan_pending():
+            return contract + (
+                " During the diff scan, leave untouched obligations pending. Record scan progress, "
+                "questions and any actual decisions. Complete obligation accounting after the scan."
+            )
         if not pending and not partial:
             return contract + (
                 " No obligations are pending; return empty obligation_updates "
@@ -2305,10 +2692,9 @@ class SpecialistSession:
             )
         if not pending:
             return contract + (
-                " Accepted partial work remains schedulable. Do not repeat the full "
+                " Do not repeat the full "
                 "path inventory or create one update per file. Emit an obligation update "
-                "only for new group-level assessment progress; otherwise list a partial "
-                "target in unresolved only when a concrete next action remains."
+                "only for new group-level assessment progress. Record actionable questions separately as investigations."
             )
         example_target = str(pending[0]["target"])
         return contract + (
@@ -2327,7 +2713,6 @@ class SpecialistSession:
                 "assessed_paths": [],
                 "omitted_paths": [],
                 "evidence_ids": [],
-                "next_actions": [],
             }, separators=(",", ":"))
             + "."
         )
@@ -2340,7 +2725,6 @@ class SpecialistSession:
                 "disposition": assessment.disposition.value,
                 "reason": assessment.reason,
                 "evidence_ids": list(assessment.evidence_ids),
-                "next_actions": list(assessment.next_actions),
                 "assessed_paths": list(assessment.assessed_paths),
                 "omitted_paths": list(assessment.omitted_paths),
                 "assessment_version": assessment.assessment_version,
@@ -2644,6 +3028,11 @@ class SpecialistSession:
             + self._active_candidate_register()
             + "\n"
             + self._checkpoint_obligation_contract()
+            + (" Record all remaining actionable questions and pending changes in investigation_updates, "
+               "including work mentioned only in your summary. "
+               "Use the same arguments as update_investigation. Open with question, path and next_action. "
+               "Include conclusion for answered, blocked or exhausted. Previously acknowledged changes are retained."
+               if self._investigation_handler is not None else "")
             + _CHECKPOINT_WORKING_MEMORY_INSTRUCTION
             + _CHECKPOINT_RETENTION_INSTRUCTION
             + _checkpoint_shape_instruction(
@@ -2684,9 +3073,16 @@ class SpecialistSession:
         allow_fallbacks: bool = True,
         thinking_budget_tokens: int | None = None,
     ) -> ModelTurnRequest:
+        conversation = self.conversation if conversation is None else conversation
+        if tools_enabled and self._scan_pending():
+            conversation = replace(conversation, tool_schemas=[
+                *(item for item in conversation.tool_schemas
+                  if not self._finish_scan_only and item.get("name") in _SCAN_TOOLS),
+                _FINISH_SCAN_SCHEMA,
+            ])
         return ModelTurnRequest(
             role="specialist",
-            conversation=self.conversation if conversation is None else conversation,
+            conversation=conversation,
             max_tokens=max_tokens,
             response_schema=schema,
             tools_enabled=tools_enabled,
@@ -3130,7 +3526,7 @@ class SpecialistSession:
         """Compact at a validated boundary and keep the same specialist active."""
         if reason in {"no-progress-guard", "malformed-textual-tool-call"}:
             result = self.request_checkpoint(reason, disposition=CheckpointDisposition.PAUSE)
-            if not result.degraded:
+            if not result.degraded and not self._scan_pending():
                 self._settle_pending_obligations(reason)
             return self._snapshot(degraded=result.degraded)
         result = self.request_checkpoint(
@@ -3202,6 +3598,10 @@ class SpecialistSession:
         self.state = SessionState.EXPLORING
         tool_less_continuation_used = False
         request_purpose = "exploration"
+        candidate_repair_used = False
+        if self.lease.phase is RunPhase.INITIAL and self._initial_checkpoint_at is None:
+            reserve = min(90.0, self.lease.remaining(now=self.clock()) / 10)
+            self._initial_checkpoint_at = self.lease.deadline_at - reserve
         while True:
             if self.conversation.approx_tokens() > self.max_context_tokens:
                 return self._checkpoint_and_resume("context-pressure")
@@ -3214,6 +3614,10 @@ class SpecialistSession:
             remaining_output_tokens = self.budget.remaining_output_tokens()
             if remaining_output_tokens is not None and remaining_output_tokens <= 0:
                 raise BudgetExhausted("output token limit exhausted")
+            self._reserve_deep_review()
+            if (self.lease.phase is RunPhase.INITIAL and self._initial_checkpoint_at is not None
+                    and self.clock() >= self._initial_checkpoint_at):
+                return self.request_checkpoint("initial-time-reserve")
             if self._checkpoint_pressure_due():
                 return self._checkpoint_and_resume("context-pressure")
             if self.budget.remaining_model_turns() <= _CHECKPOINT_TURN_RESERVE:
@@ -3236,7 +3640,8 @@ class SpecialistSession:
                 assistant_ended = False
             try:
                 turn = self._request(
-                    tools_enabled=True, schema=None, purpose=request_purpose,
+                    tools_enabled=True, schema=None,
+                    purpose="diff-scan" if self._scan_pending() else request_purpose,
                 )
             except BudgetExhausted as exc:
                 if "model context limit" not in str(exc):
@@ -3276,6 +3681,21 @@ class SpecialistSession:
                 content=turn.content,
                 calls=turn.tool_calls,
             )
+            if self._finish_scan_only:
+                if turn.tool_calls:
+                    self._execute_calls(turn.tool_calls)
+                self._finish_scan_only = False
+                if self._scan_pending() and not self._scan_remaining():
+                    questions = self._investigation_view() if self._investigation_view else ()
+                    self._scan_outcome = {
+                        "status": "complete", "controller_completed": True,
+                        "reason": "All ranges delivered. The dedicated finish_scan turn ended without a valid receipt.",
+                        "remaining_path_count": 0, "next_diff_reads": [],
+                        "investigation_ids": [item.investigation_id for item in questions],
+                    }
+                    self.conversation.add_user("Controller completed diff delivery. " + self._DEEP_REVIEW_GUIDANCE)
+                self.budget.reset_no_progress_streak("diff scan recovery")
+                continue
             if not turn.tool_calls:
                 if turn.stream_watchdog_triggered:
                     # This is a detected repetition loop, not an output-limit
@@ -3284,6 +3704,12 @@ class SpecialistSession:
                     return self.request_checkpoint(
                         f"stream-watchdog-{turn.stream_watchdog_reason or 'repetition'}",
                     )
+                if self._scan_pending():
+                    if self.budget.record_no_progress() >= self.max_no_progress_streak:
+                        return self.request_checkpoint("diff-scan-incomplete")
+                    self.conversation.add_user("Continue the pending diff scan using the advertised tools. "
+                                               "Call finish_scan to begin the deep review.")
+                    continue
                 textual_tool_reason = _textual_tool_call_reason(turn.content)
                 if textual_tool_reason is not None:
                     self.budget.record_tool_rejection(textual_tool_reason)
@@ -3409,9 +3835,24 @@ class SpecialistSession:
             if progressed:
                 self.budget.reset_no_progress_streak("new retained evidence")
                 tool_less_continuation_used = False
+                candidate_repair_used = False
             else:
                 streak = self.budget.record_no_progress()
                 if streak >= self.max_no_progress_streak:
+                    if (not candidate_repair_used and not self._scan_pending()
+                            and self.budget.remaining_tool_calls() > 0
+                            and self.budget.remaining_model_turns() > _CHECKPOINT_TURN_RESERVE
+                            and any(call.get("name") == "report_candidate" and
+                                    self._tool_activity_outcomes.get(str(call.get("id"))) == "rejected"
+                                    for call in turn.tool_calls)):
+                        candidate_repair_used = True
+                        self.conversation.add_user(
+                            "Before pausing, retry the rejected report_candidate only if you can fix the failed check. "
+                            "If proof is still missing, retrieve it or leave the draft for investigation. "
+                            "Keep the claim and location if still accurate. If no obligation applies, "
+                            "use related_targets: [] for the same claim and location. Do not invent missing proof."
+                        )
+                        continue
                     return self._checkpoint_and_resume("no-progress-guard")
 
     def _recover_from_provider_context_limit(
@@ -3559,7 +4000,7 @@ class SpecialistSession:
         self._obligation_local_tool_calls += 1
         if name == "request_delegation":
             return self._execute_delegation_request(call_id, arguments)
-        if name in {"report_candidate", "withdraw_candidate"}:
+        if name in {"report_candidate", "withdraw_candidate", "repair_candidate_line"}:
             return self._execute_candidate_tool(call_id, name, arguments)
         if name in {"report_investigation_lead", "resolve_investigation_lead"}:
             return self._execute_investigation_lead_tool(call_id, name, arguments)
@@ -3574,7 +4015,6 @@ class SpecialistSession:
                     "disposition": assessment.disposition.value,
                     "last_conclusion": assessment.reason,
                     "evidence_ids": list(assessment.evidence_ids),
-                    "next_actions": list(assessment.next_actions),
                     "assessed_paths": list(assessment.assessed_paths),
                     "omitted_paths": list(assessment.omitted_paths),
                     "assessment_version": assessment.assessment_version,
@@ -3614,7 +4054,6 @@ class SpecialistSession:
                     disposition=disposition,
                     reason=arguments.get("reason"),
                     evidence_ids=evidence_ids,
-                    next_actions=_tool_string_list(arguments.get("next_actions")),
                     assessed_paths=_tool_string_list(arguments.get("assessed_paths")),
                     omitted_paths=_tool_string_list(arguments.get("omitted_paths")),
                     evidence=self.evidence_store.snapshot(),
@@ -3638,7 +4077,6 @@ class SpecialistSession:
                         "assessed_paths": list(current.assessed_paths),
                         "omitted_paths": list(current.omitted_paths),
                         "assessment_version": current.assessment_version,
-                        "next_actions": list(current.next_actions),
                     })
                 accepted = result.accepted
                 if accepted:
@@ -3958,9 +4396,35 @@ class SpecialistSession:
             },
         }, progressed)
 
+    def _repair_candidate_line(self, candidate: CandidateFinding, line: object) -> CandidateFinding:
+        path, current, _ = _candidate_path(candidate.affected_location)
+        added = self.evidence_store.added_lines
+        if (type(line) is int and added is not None and path in added
+                and current not in added[path] and line in added[path]):
+            return replace(candidate, affected_location=f"{path}:{line}")
+        return candidate
+
     def _execute_candidate_tool(
         self, call_id: str, name: str, arguments: Mapping[str, Any],
     ) -> bool:
+        if name == "repair_candidate_line":
+            target = str(arguments.get("target") or "").strip()
+            candidate_id = self._candidate_targets.get(target)
+            original = next((item for item in self.candidate_findings if item.candidate_id == candidate_id), None)
+            repaired = self._repair_candidate_line(original, arguments.get("added_line")) if original else None
+            if repaired is original:
+                self._add_tool_result(call_id, {
+                    "accepted": False, "target": target,
+                    "reason": "No change. Use an active C# missing an anchor and a verified added line in that file.",
+                })
+                return False
+            self.candidate_findings = tuple(
+                repaired if item is original else item for item in self.candidate_findings
+            )
+            receipt = {"accepted": True, "target": target, "affected_location": repaired.affected_location}
+            self._add_tool_result(call_id, receipt, committed_receipt=receipt)
+            self._snapshot()
+            return True
         if name == "withdraw_candidate":
             target = str(arguments.get("target") or "").strip()
             candidate_id = self._candidate_targets.get(target)
@@ -4022,18 +4486,6 @@ class SpecialistSession:
         retained = {
             record.id: record for record in self.evidence_store.snapshot().records
         }
-        related_obligations: list[str] = []
-        for target in _tool_string_list(arguments.get("related_targets")):
-            try:
-                related_obligations.append(
-                    self.obligation_assessments.obligation_id(target)
-                )
-            except KeyError:
-                return self._candidate_rejection(
-                    arguments,
-                    f"unknown obligation target: {target}",
-                    retained,
-                ), False
         next_target = f"C{len(self._candidate_targets) + 1}"
         digest = hashlib.sha256(
             f"{self.session_id}\0{next_target}".encode("utf-8")
@@ -4046,9 +4498,9 @@ class SpecialistSession:
                  + str(arguments.get("claim") or "")).encode("utf-8")
             ).hexdigest(),
             **dict(arguments),
-            "related_obligation_ids": related_obligations,
         }
-        value.pop("related_targets", None)
+        if "related_targets" in arguments:
+            value["related_targets"] = _tool_string_list(arguments["related_targets"])
         candidate, rejection_reason = self._candidate_from_checkpoint(
             value,
             retained=retained,
@@ -4058,6 +4510,7 @@ class SpecialistSession:
             return self._candidate_rejection(
                 arguments, rejection_reason, retained,
             ), False
+        self._resolve_missing_claim(arguments)
         self.candidate_findings = (*self.candidate_findings, candidate)
         self._retire_rejected_candidate_leads(candidate)
         self._candidate_statuses[candidate_id] = "active"
@@ -4069,8 +4522,8 @@ class SpecialistSession:
                 item.candidate_id for item in self.candidate_findings
             ),
         )
-        if len(self._assigned_investigation_lead_ids) == 1:
-            lead_id = next(iter(self._assigned_investigation_lead_ids))
+        lead_id = candidate.investigation_lead_id
+        if lead_id in self._assigned_investigation_lead_ids:
             self._investigation_lead_resolutions[lead_id] = LeadResolution(
                 lead_id=lead_id,
                 status=InvestigationLeadStatus.RESOLVED_CANDIDATE,
@@ -4078,7 +4531,15 @@ class SpecialistSession:
                 evidence_ids=candidate.supporting_evidence_ids,
                 candidate_ids=(candidate.candidate_id,),
             )
-        return ({"accepted": True, "target": next_target}, True)
+        receipt: dict[str, object] = {"accepted": True, "target": next_target}
+        path, line, _ = _candidate_path(candidate.affected_location)
+        added = self.evidence_store.added_lines
+        if added is not None and added.get(path) and line not in added[path]:
+            receipt["anchor_hint"] = (
+                f"Full candidate retained. If verified, call repair_candidate_line now with target {next_target} "
+                "and added_line, or supply added_line in an active checkpoint update. Otherwise leave it active."
+            )
+        return receipt, True
 
     def _candidate_rejection(
         self,
@@ -4145,17 +4606,28 @@ class SpecialistSession:
                 if record.tool == "ci_test_results" else {})}
             for evidence_id in ordered_ids
             if (record := retained[evidence_id]).is_usable_for_coverage
-            and record.content.strip() and not record.truncated
+            and record.has_intact_excerpt
         ][:12]
         hints = self._candidate_repair_hints(reason)
+        if lead and self._rejected_drafts[lead].get("repeated_check"):
+            hints.insert(0, (
+                "The same proof check failed again. Change the evidence or fix the specific field before "
+                "retrying. Verify the disputed premise against its source. For truncated proof, narrow the "
+                "read until the excerpt is complete. If still uncertain, leave the draft and record the "
+                "missing fact in an investigation. Do not retry unchanged."
+            ))
+        targets = [target for item in self._assigned_obligation_ids()
+                   if (target := self.obligation_assessments.canonical_target(item))]
+        if lead:
+            hints.append("If none applies, retry the same claim and location with related_targets: [].")
         for value in preferred:
             evidence_id = _resolve_retained_evidence_id(value, retained)
             if evidence_id is not None:
                 record = retained[evidence_id]
-                if record.truncated or not record.content.strip():
+                if not record.has_intact_excerpt:
                     hints.append(
                         f"{record.id} is {'truncated' if record.truncated else 'empty'}: "
-                        "retrieve complete evidence for any essential premise it was meant to establish. "
+                        "retrieve a narrower complete excerpt for the essential premise before resubmitting. "
                         "Remove it from consequence-proof citations only if the remaining evidence "
                         "independently establishes that premise; removing a citation does not resolve "
                         "uncertainty about runtime or external-contract behavior. Otherwise retain "
@@ -4174,6 +4646,7 @@ class SpecialistSession:
             "reason": reason,
             **({"failed_check": failed_check} if failed_check else {}),
             "repair_hints": hints,
+            "eligible_targets": targets,
             "acceptable_evidence": acceptable_evidence,
             "lead": lead,
         }
@@ -4729,6 +5202,7 @@ class SpecialistSession:
 
     def _execute_calls(self, calls: tuple[dict[str, Any], ...]) -> bool:
         progressed = False
+        scanning = self._scan_pending()
         for call in calls:
             call_id = str(call.get("id") or "")
             name = str(call.get("name") or "")
@@ -4743,10 +5217,18 @@ class SpecialistSession:
         for call in calls:
             call_id = str(call.get("id") or "")
             name = str(call.get("name") or "")
+            if self._finish_scan_only and name != "finish_scan":
+                self._add_tool_result(call_id, {"accepted": False, "code": "finish_scan_only",
+                                                "reason": "Only finish_scan is available this turn."})
+                continue
+            if scanning and name not in _SCAN_TOOLS:
+                self._add_tool_result(call_id, {"accepted": False, "code": "scan_pending",
+                                                "reason": "Call finish_scan before using deep-review tools."})
+                continue
             if self._review_thread_followup and not self._review_threads.has_pending:
                 self._add_tool_result(call_id, {"status": "rejected", "reason": "review_thread_batch_complete"})
                 continue
-            if name not in {"assess_review_thread", "report_candidate"} and (
+            if name not in {"assess_review_thread", "report_candidate", "repair_candidate_line"} and (
                 self._tool_calls_deferred_for_checkpoint or self._checkpoint_pressure_due(
                     reserve_tool_result=True, reserve_response=False,
                 )
@@ -4762,6 +5244,17 @@ class SpecialistSession:
             except (json.JSONDecodeError, ValueError, TypeError) as exc:
                 self.budget.record_tool_rejection("invalid tool arguments")
                 self._add_tool_result(call_id, {"error": str(exc)}, is_error=True)
+                continue
+            if name == "finish_scan":
+                if len(calls) != 1:
+                    self._add_tool_result(call_id, {"accepted": False, "code": "finish_scan_needs_own_call",
+                                                    "reason": "Read the results of the other calls, then call finish_scan on its own."})
+                    continue
+                try:
+                    self._reserve_tool_calls(1)
+                    progressed = self._finish_scan(call_id, arguments) or progressed
+                except BudgetExhausted as exc:
+                    self._add_tool_result(call_id, {"accepted": False, "code": "tool_budget", "reason": str(exc)})
                 continue
             if name == "assess_review_thread":
                 result = self._review_threads.assess(arguments, self.evidence_store)
@@ -5056,6 +5549,10 @@ class SpecialistSession:
                 model_purpose=model_purpose,
             )
             payload = result.get("result")
+            if name == "read_pr_diff" and self._scan_pending() and isinstance(payload, Mapping):
+                # Only trust executor policy decisions, never text in a patch or transient failures.
+                if is_error and payload.get("policy_blocked") is True and arguments.get("path") in self._scan_paths:
+                    self._scan_blocked.add(arguments["path"])
             batch_patches = (
                 payload.get("patches")
                 if name == "read_pr_diff"
@@ -5071,6 +5568,9 @@ class SpecialistSession:
                     if not isinstance(patch_item, Mapping):
                         continue
                     path = str(patch_item.get("path", "")).strip()
+                    if (self._scan_pending() and path in self._scan_paths and path in arguments["paths"]
+                            and patch_item.get("status") == "error" and patch_item.get("policy_blocked") is True):
+                        self._scan_blocked.add(path)
                     slice_result = {
                         "status": patch_item.get("status", "error"),
                         "result": {
@@ -5718,6 +6218,8 @@ class SpecialistSession:
                         )
                         + "."
                     )
+                if checkpoint is None and self.candidate_findings:
+                    repair_instruction += " Already retained. Do not duplicate these in new_candidates. " + self._active_candidate_register()
                 self.conversation.add_user(repair_instruction)
             repair_event_count = len(self._request_events)
             try:
@@ -6073,6 +6575,7 @@ class SpecialistSession:
             )
             assignment_complete = (
                 not self.obligation_assessments.open_targets()
+                and not self._scan_pending()
                 and not any(self._assessment_needs_followup_outcome(item)
                             for item in self.obligation_assessments.assessments())
                 and not (self._investigation_view and any(
@@ -6118,6 +6621,7 @@ class SpecialistSession:
                 str(item) for item in self.obligation_assessments.assessments()
             ],
             "evidence_ids": sorted(checkpoint.evidence_ids),
+            "diff_scan": self._scan_progress() if self._scan_pending() else self._scan_outcome,
             "investigations": [
                 (item.investigation_id, item.status, item.evidence_ids, item.boundary_crossings)
                 for item in (self._investigation_view() if self._investigation_view else ())
@@ -6129,6 +6633,17 @@ class SpecialistSession:
         return hashlib.sha256(json.dumps(
             payload, sort_keys=True, separators=(",", ":"), default=str,
         ).encode("utf-8")).hexdigest()
+
+    def _resolve_missing_claim(self, value: Mapping[str, Any]) -> None:
+        """Only an admitted correction settles one unambiguous incomplete draft."""
+        signal = self._candidate_retention_signal
+        if not signal.missing_claims or not (key := _claim_repair_key(value)):
+            return
+        matches = [pair for pair in signal.missing_claims if pair[1] == key]
+        if len(matches) == 1 and matches[0][0] in self._rejected_candidate_ids:
+            self._candidate_retention_signal = replace(
+                signal, missing_claims=tuple(pair for pair in signal.missing_claims if pair != matches[0]),
+            )
 
     def _retain_checkpoint_candidates(
         self, raw: Mapping[str, Any], retained: Mapping[str, EvidenceRecord],
@@ -6199,6 +6714,7 @@ class SpecialistSession:
                 ))
                 self._rejected_candidate_ids.add(candidate.candidate_id)
                 continue
+            self._resolve_missing_claim(value)
             candidates[candidate.candidate_id] = candidate
             self._retire_rejected_candidate_leads(candidate)
             candidate_statuses[candidate.candidate_id] = "active"
@@ -6221,13 +6737,7 @@ class SpecialistSession:
         self._last_checkpoint_evidence_receipts = ()
         rejections: list[_CheckpointChangeRejection] = []
         evidence_receipts: list[dict[str, object]] = []
-        raw = _json_object(text)
-        if (
-            isinstance(raw, Mapping)
-            and not isinstance(raw.get("unresolved"), list)
-            and isinstance(raw.get("checkpoint"), Mapping)
-        ):
-            raw = raw["checkpoint"]
+        raw = _checkpoint_payload(text)
         if raw is None:
             return None
         retained = {record.id: record for record in self.evidence_store.snapshot().records}
@@ -6313,7 +6823,6 @@ class SpecialistSession:
             normalized_update.pop("notes", None)
             normalized_update.pop("conclusion", None)
             normalized_update.setdefault("evidence_ids", [])
-            normalized_update.setdefault("next_actions", [])
             normalized_update.setdefault("assessed_paths", [])
             normalized_update.setdefault("omitted_paths", [])
             target_label = str(normalized_update.get("target") or "<missing>")
@@ -6374,6 +6883,10 @@ class SpecialistSession:
             key=lambda value: int(value[1:]) if value[1:].isdigit() else value,
         )
         modern_checkpoint = "obligation_updates" in raw
+        if self._scan_pending():
+            required = {item.target for item in self.obligation_assessments.assessments()
+                        if self._assessment_needs_followup_outcome(item)}
+            missing_targets = [target for target in missing_targets if target in required]
         if modern_checkpoint and require_complete_pending and missing_targets:
             self._last_checkpoint_validation_error = (
                 "Missing obligation decisions: " + ", ".join(missing_targets)
@@ -6381,39 +6894,7 @@ class SpecialistSession:
                 "include controller-selected follow-up outcomes, not unchanged accepted targets."
             )
             return None
-        proposed_next_actions = (
-            _bounded_strings(
-                raw.get("proposed_next_actions"), max_items=12, max_length=500,
-            )
-            if "proposed_next_actions" in raw
-            else previous.proposed_next_actions
-        )
-        unresolved_action_labels = {
-            value.strip().casefold() for value in (
-                *unresolved,
-                *unresolved_targets,
-                *self._current_gaps,
-                *(
-                    self.obligation_assessments.obligation_id(target)
-                    for target in unresolved_targets
-                ),
-            ) if value.strip()
-        }
-        concrete_next_actions = tuple(
-            action for action in proposed_next_actions
-            if action.strip().casefold() not in unresolved_action_labels
-            and len(action.split()) >= 2
-        )
-        # Updates carry their own next actions and pass normal admission below.
-        # An overlapping marker must not overwrite retained state if that fails.
         unchanged_unresolved_targets = unresolved_targets - declared_update_targets
-        if allowed_obligation_targets is None and unchanged_unresolved_targets and not concrete_next_actions:
-            self._last_checkpoint_validation_error = (
-                "Unresolved obligations require at least one concrete "
-                "proposed_next_actions entry describing the next repository "
-                "or evidence check; obligation IDs alone are not actions."
-            )
-            return None
         # In a focused correction, unresolved declines the proposed update;
         # it must not downgrade an existing accepted assessment or coverage.
         for target in unchanged_unresolved_targets if allowed_obligation_targets is None else ():
@@ -6501,9 +6982,12 @@ class SpecialistSession:
                 continue
             accepted_candidate_updates.append((update, candidate_id, status))
 
-        for _update, candidate_id, status in accepted_candidate_updates:
+        for update, candidate_id, status in accepted_candidate_updates:
             if status != "active":
                 candidates.pop(candidate_id, None)
+            elif candidate_id in candidates and type(update.get("added_line")) is int:
+                # Best effort only. A bad anchor must never invalidate a supported claim.
+                candidates[candidate_id] = self._repair_candidate_line(candidates[candidate_id], update["added_line"])
             candidate_statuses[candidate_id] = status
             self._rejected_candidate_ids.discard(candidate_id)
 
@@ -6519,7 +7003,6 @@ class SpecialistSession:
                 disposition=str(update.get("disposition") or ""),
                 reason=update.get("reason"),
                 evidence_ids=resolved_evidence_ids,
-                next_actions=_strings(update.get("next_actions")),
                 assessed_paths=_strings(update.get("assessed_paths")),
                 omitted_paths=_strings(update.get("omitted_paths")),
                 evidence=self.evidence_store.snapshot(),
@@ -6547,6 +7030,10 @@ class SpecialistSession:
         self._current_gaps = self._derive_current_gaps()
         self._last_checkpoint_rejections = tuple(rejections)
         self._last_checkpoint_evidence_receipts = tuple(evidence_receipts)
+        if "investigation_updates" in raw and allowed_obligation_targets is None:
+            receipts = self._investigation_batch(raw["investigation_updates"])
+            if receipts:
+                self.conversation.add_user("Checkpoint investigation receipts: " + json.dumps(receipts, sort_keys=True))
         evidence_ids = list(dict.fromkeys(evidence_ids))
         return SessionCheckpoint(
             session_id=self.session_id,
@@ -6573,7 +7060,6 @@ class SpecialistSession:
                 else previous.invariants_evaluated
             ),
             unknowns=self._checkpoint_unknowns(raw.get("unknowns", previous.unknowns)),
-            proposed_next_actions=(proposed_next_actions or self._current_gaps),
             obligation_assessments=(
                 ()
                 if self._legacy_obligation_authority_used
@@ -6604,6 +7090,11 @@ class SpecialistSession:
                 "consequence_support.object",
                 "provide consequence_support as a structured object",
             )
+        nested = value.get("affected_consumer")
+        if (value.get("kind") == "affected_consumer" and isinstance(nested, Mapping)
+                and set(value) == {"kind", "affected_consumer"}
+                and set(nested) == {"producer_evidence_id", "consumer_evidence_id"}):
+            value = {"kind": "affected_consumer", **nested}
         allowed = set(_CONSEQUENCE_SUPPORT_SCHEMA["properties"])
         unsupported = sorted(set(value) - allowed)
         if unsupported:
@@ -6763,6 +7254,12 @@ class SpecialistSession:
     ) -> tuple[CandidateFinding | None, str]:
         if not isinstance(value, Mapping):
             return None, "candidate must be an object"
+        # Keep the original draft identity used by checkpoint retention even
+        # when accepting the field name shown by earlier checkpoint prompts.
+        candidate_id = _candidate_retention_id(value)
+        if "user_visible_consequence" not in value and isinstance(value.get("consequence"), str):
+            value = dict(value)
+            value["user_visible_consequence"] = value.pop("consequence")
         allowed = {
             "candidate_id", "root_cause_fingerprint", "claim",
             "affected_location", "causal_chain", "severity", "category",
@@ -6774,18 +7271,18 @@ class SpecialistSession:
         if unsupported:
             return None, "unsupported candidate fields: " + ", ".join(unsupported)
         investigation_id = str(value.get("investigation_id") or "").strip()
-        if investigation_id and (
-            self._investigation_view is None
-            or not any(item.investigation_id == investigation_id for item in self._investigation_view())
-        ):
+        investigation = None
+        if investigation_id and self._investigation_view:
+            investigation = next((item for item in self._investigation_view()
+                                  if item.investigation_id == investigation_id), None)
+        if investigation_id and investigation is None:
             return None, "investigation_id must name an investigation owned by this assignment"
-        candidate_id = _candidate_retention_id(value)
         claim = str(value.get("claim") or "").strip()
         affected_location = str(value.get("affected_location") or "").strip()
         causal_chain = str(value.get("causal_chain") or "").strip()
         consequence = str(value.get("user_visible_consequence") or "").strip()
         validation = str(value.get("manual_validation") or "").strip()
-        severity = str(value.get("severity") or "").strip().lower()
+        severity = normalize_candidate_severity(value["severity"]) if value.get("severity") else ""
         required = {
             "candidate_id": candidate_id,
             "claim": claim,
@@ -6843,9 +7340,20 @@ class SpecialistSession:
         if "related_targets" in value and "related_obligation_ids" in value:
             return None, "use only related_targets, not both obligation linkage fields"
         raw_obligations = _strings(value.get("related_targets", value.get("related_obligation_ids")))
-        lead_id = ""
-        if self._lead_only_followup() and len(self._assigned_investigation_lead_ids) == 1:
-            lead_id = next(iter(self._assigned_investigation_lead_ids))
+        if not raw_obligations and investigation and len(investigation.obligation_ids) == 1:
+            if investigation.obligation_ids[0] in assigned:
+                raw_obligations = investigation.obligation_ids
+        lead_id = self._selected_investigation_lead_id
+        if lead_id:
+            linked = self._investigation_leads[lead_id].investigation_id
+            if investigation_id and investigation_id != linked:
+                lead_id = ""
+            elif linked and not investigation_id:
+                investigation_id = linked
+        if not raw_obligations and not lead_id and value.get("related_targets") in ([], ()):
+            lead_id = next((str(item["lead"]) for item in self._defect_leads
+                            if item.get("rejected_claim") == claim
+                            and item.get("rejected_location") == affected_location), "")
         if not raw_obligations and not lead_id:
             return None, "candidate has no related obligation targets"
         obligations: list[str] = []
@@ -6915,12 +7423,12 @@ class SpecialistSession:
                     authorization_reason, self._candidate_repair_hints(authorization_reason),
                 )
             incomplete = [item for item in (*supporting, *contradicting)
-                          if retained[item].truncated or not retained[item].content.strip()]
+                          if not retained[item].has_intact_excerpt]
             if incomplete:
                 return None, self._proof_rejection(
                     "consequence_support.evidence_completeness",
                     "replace empty or truncated proof evidence with a complete bounded excerpt: "
-                    + ", ".join(incomplete),
+                    + ", ".join(incomplete) + ". Narrow the query or line range and cite the new evidence ID.",
                 )
             hints_by_kind = {
                 "reachable_input_path": "cite retained evidence from affected_location's changed file; "
@@ -6980,7 +7488,7 @@ class SpecialistSession:
         if text == "candidate must be an object":
             return ["submit one JSON object with the advertised candidate fields, not text or an array"]
         if text == "candidate has no related obligation targets":
-            return ["include at least one assigned O# target in related_targets"]
+            return ["use relevant handles from eligible_targets in related_targets"]
         if text.startswith("candidate references unavailable"):
             return ["use exact evidence IDs returned by the tools"]
         if text.startswith(("unknown related obligation target:", "unknown obligation target:")):
@@ -7114,6 +7622,8 @@ class SpecialistSession:
         self._defect_leads = [
             lead for lead in self._defect_leads
             if (lead.get("rejected_claim"), lead.get("rejected_location")) != identity
+            and not (self._selected_draft and lead.get("lead") == self._selected_draft
+                     and candidate.investigation_lead_id == self._selected_investigation_lead_id)
         ]
 
     def _retain_rejected_candidate_lead(
@@ -7138,9 +7648,25 @@ class SpecialistSession:
             if (resolved := _resolve_retained_evidence_id(value, retained)) is not None
         ))[:8]
         identity = hashlib.sha256(
-            (claim + "\0" + location + "\0" + reason).encode("utf-8", "replace")
+            (str(arguments.get("claim") or "").strip() + "\0" + str(arguments.get("affected_location") or "").strip()).encode("utf-8", "replace")
         ).hexdigest()[:12]
         lead = f"L-candidate-{identity}"
+        previous = self._rejected_drafts.get(lead)
+        if not previous and len(evidence_ids) >= 2:
+            previous = next((entry for entry in reversed(self._rejected_drafts.values())
+                             if len(set(evidence_ids).intersection(entry["evidence_ids"])) >= 2
+                             and _same_draft_retry(entry["draft"], arguments)), None)
+        # Keep the latest full payload and its exact identity for obligation repairs.
+        prior_lead = previous["lead"] if previous else lead
+        check = reason.partition("; failed_check=")[2].partition(";")[0]
+        repeated = bool(previous and (previous["reason"] == reason or (
+            check and check == previous["reason"].partition("; failed_check=")[2].partition(";")[0]
+        )))
+        # Different diagnostics on successive repairs still describe one draft.
+        self._defect_leads = [
+            item for item in self._defect_leads
+            if item.get("lead") != prior_lead
+        ]
         if not any(str(item.get("lead") or "") == lead for item in self._defect_leads):
             self._defect_leads.append({
                 "lead": lead,
@@ -7155,7 +7681,34 @@ class SpecialistSession:
                 "evidence_ids": list(evidence_ids),
             })
             del self._defect_leads[:-8]
+        self._rejected_drafts[lead] = {
+            "lead": lead, "draft": copy.deepcopy(dict(arguments)), "reason": reason,
+            "evidence_ids": evidence_ids, "repeated_check": repeated,
+        }
+        active = {item["lead"] for item in self._defect_leads}
+        self._rejected_drafts = {key: item for key, item in self._rejected_drafts.items() if key in active}
         return lead
+
+    def retire_research_drafts(self, leads: tuple[str, ...]) -> None:
+        """A different specialist may have resolved a draft before final synthesis."""
+        self._defect_leads = [entry for entry in self._defect_leads if entry["lead"] not in leads]
+        for lead in leads:
+            self._rejected_drafts.pop(lead, None)
+
+    def _pending_research_drafts(self) -> tuple[Mapping[str, object], ...]:
+        pending = []
+        for lead in self._defect_leads:
+            entry = self._rejected_drafts.get(lead["lead"])
+            if not entry:
+                continue
+            reason = str(entry["reason"])
+            if (reason.startswith(("candidate has no retained supporting evidence", "discovery-only-evidence",
+                                   "candidate references unavailable", "unusable-retained-evidence"))
+                    or "failed_check=consequence_support.evidence_completeness" in reason
+                    or "cite evidence from a successful, non-empty tool result" in reason
+                    or ".authorization;" in reason):
+                pending.append(copy.deepcopy(entry))
+        return tuple(pending)
 
     def _derive_current_gaps(self) -> tuple[str, ...]:
         statuses = self.coverage.obligation_statuses()
@@ -7191,10 +7744,6 @@ class SpecialistSession:
             **{
                 **checkpoint.__dict__,
                 "unknowns": unknowns,
-                "proposed_next_actions": tuple(dict.fromkeys((
-                    *checkpoint.proposed_next_actions,
-                    _CANDIDATE_RETENTION_UNKNOWN,
-                ))),
             }
         )
 
@@ -7239,10 +7788,6 @@ class SpecialistSession:
                 previous.invariants_evaluated if previous is not None else ()
             ),
             unknowns=self._checkpoint_unknowns(previous.unknowns if previous is not None else ()),
-            proposed_next_actions=(
-                previous.proposed_next_actions
-                if previous is not None else self._current_gaps
-            ),
             obligation_assessments=self.obligation_assessments.assessments(),
         )
         return (
@@ -7258,6 +7803,8 @@ class SpecialistSession:
         if self._final_result is not None:
             return
         self._leave_review_thread_followup()
+        self._selected_investigation_lead_id = ""
+        self._selected_draft = ""
         normalized = _strings(gaps)
         self._followup_explored = False
         self._followup_assessment_versions = {
@@ -7267,16 +7814,7 @@ class SpecialistSession:
         }
         self.state = SessionState.COVERAGE_EVALUATION
         if normalized:
-            next_actions = tuple(
-                action
-                for target in self.obligation_assessments.handles()
-                if self.obligation_assessments.obligation_id(target) in normalized
-                if not self.obligation_assessments.assessment(target).next_actions_consumed
-                for action in self.obligation_assessments.assessment(target).next_actions
-            )
-            if question:
-                next_actions = (question,)
-            source_reminder = self._external_source_reminder() if next_actions else ""
+            source_reminder = self._external_source_reminder() if question else ""
             question_rule = (
                 "Work on one concrete unanswered question from the selected scope. "
                 "Record the answer before investigating anything else: once evidence answers "
@@ -7300,8 +7838,8 @@ class SpecialistSession:
                 " Continue only the latest controller-selected gaps: "
                 + json.dumps([target for value in normalized
                               if (target := self.obligation_assessments.canonical_target(value))])
-                + ". Selected actions: " + json.dumps(next_actions)
-                + " Tools remain enabled: first investigate the selected unfinished actions, "
+                + (". Selected investigation: " + question if question else ".")
+                + " Tools remain enabled: first investigate within the selected scope, "
                 "then record the outcome with propose_obligation_resolution "
                 "(or obligation_updates in the requested checkpoint). If the answer is already "
                 "known, use retained evidence without rereading completed work. Then stop issuing tools; the controller will "
@@ -7311,17 +7849,11 @@ class SpecialistSession:
                 + source_reminder
             )
             self.conversation.add_user(
-                "Coverage feedback. The previous checkpoint proposed_next_actions "
-                "have expired; continue the same investigation only for these "
+                "Coverage feedback. Continue only for these "
                 "controller-selected gaps: "
                 + json.dumps([target for value in normalized
                               if (target := self.obligation_assessments.canonical_target(value))])
-                + (
-                    ". Complete one of these controller-accepted novel actions: "
-                    + json.dumps(next_actions)
-                    if next_actions else
-                    ". No novel action was accepted; conclude rather than repeat reads."
-                )
+                + (". Selected investigation: " + question if question else ".")
                 + " Tools remain enabled: first investigate, then call propose_obligation_resolution "
                 "for the selected target to record the outcome. If the answer is already known, "
                 "record it using retained evidence without repeating reads. Report only genuinely "
@@ -7333,7 +7865,6 @@ class SpecialistSession:
                 + question_rule
                 + source_reminder
             )
-            self.obligation_assessments.consume_next_actions(normalized)
             self.budget.reset_no_progress_streak("material controller feedback")
             for obligation_id in normalized:
                 if obligation_id in self._assigned_obligation_ids():
@@ -7355,6 +7886,9 @@ class SpecialistSession:
         self._investigation_leads[lead.lead_id] = lead
         self._investigation_lead_targets[normalized_target] = lead.lead_id
         self._assigned_investigation_lead_ids.add(lead.lead_id)
+        self._selected_investigation_lead_id = lead.lead_id
+        repair = (prior_work or {}).get("rejected_draft")
+        self._selected_draft = str(repair["lead"]) if repair else ""
         if prior_work:
             for item in prior_work.get("evidence", ()):
                 evidence_id = str(item.get("evidence_id") or "")
@@ -7380,15 +7914,35 @@ class SpecialistSession:
         completion = (
             self._lead_only_completion_instruction()
             if self._lead_only_followup() else
-            "Report a proven defect with report_candidate, or close the lead with "
+            "Report a supported defect with report_candidate, or close the lead with "
             "resolve_investigation_lead. Once resolved, stop without tool calls so "
             "the controller can checkpoint."
         )
+        record = next((
+            item for item in (self._investigation_view() if self._investigation_view else ())
+            if item.investigation_id == lead.investigation_id
+        ), None)
+        targets = tuple(
+            target for obligation_id in (record.obligation_ids if record else ())
+            if (target := self.obligation_assessments.canonical_target(obligation_id))
+        )
         if lead.investigation_id:
+            if record:
+                self._investigation_receipts[lead.investigation_id] = record.revision
+            revision = f", revision {record.revision}" if record else ""
             completion = (
-                f"Use update_investigation on {lead.investigation_id} to record evidence, a new next action, or a conclusion. "
-                "Report any proven defect with report_candidate and link it to this investigation. "
+                f"Use update_investigation on {lead.investigation_id}{revision} to record evidence, a new next action, or a conclusion. "
+                "Report supported failures with report_candidate, state any uncertain condition and link this investigation. "
                 "Once the question is answered or blocked, return control to the scheduler."
+                + (" Record coverage separately for these linked obligation targets if warranted: "
+                   + ", ".join(targets) + "." if targets else
+                   " This lead has no matching local obligation. Use related_targets: [] for its findings.")
+            )
+        if repair:
+            completion += (
+                " The rejected draft is an unverified hypothesis. Research the failed premise. "
+                "Resubmit with report_candidate and the selected investigation ID if supported, "
+                "answer with disposition no_defect and a reason if disproved, or record the blocker."
             )
         self._continuation_scope = (
             " Continue only the controller-selected lead " + normalized_target
@@ -7408,6 +7962,8 @@ class SpecialistSession:
             + json.dumps({
                 "target": normalized_target,
                 **({"investigation_id": lead.investigation_id} if lead.investigation_id else {}),
+                **({"revision": record.revision} if record else {}),
+                **({"targets": targets} if targets else {}),
                 "summary": lead.summary,
                 "affected_paths": list(lead.affected_paths),
                 **({"supporting_paths": list(lead.supporting_paths)} if lead.supporting_paths else {}),
@@ -7648,7 +8204,6 @@ class SpecialistSession:
 
         if prune_before:
             historical = copy.deepcopy(previous.memory)
-            historical.pop("proposed_next_actions", None)
             working.insert(1, {
                 "kind": "user",
                 "historical_checkpoint": True,
@@ -7729,16 +8284,13 @@ class SpecialistSession:
                 **asdict(stats),
                 "removed_old_events": removed_old_events,
             },
-            "proposed_next_actions": list(
-                self.latest_checkpoint.proposed_next_actions
-            ),
         }
         projected.events.append({
             "kind": "user",
             "content": (
                 "Validated checkpoint epoch compacted. Tool access is re-enabled "
-                "for exploration. " + self._current_continuation_scope() + " Use the "
-                "proposed next actions only within the selected task; use read_compacted_evidence only for "
+                "for exploration. " + self._current_continuation_scope() + " Continue "
+                "open investigations only within the selected task; use read_compacted_evidence only for "
                 "catalogued IDs:\n"
                 + json.dumps(continuation, sort_keys=True)
             ),
@@ -7936,7 +8488,7 @@ class SpecialistSession:
             "content": (
                 "Tool access is re-enabled for exploration. "
                 + (self._current_continuation_scope() or "Continue the same specialist assignment.")
-                + " Use proposed next actions only within the selected task. "
+                + " Continue open investigations only within the selected task. "
                 "Treat the cumulative checkpoint as continuation memory and use only "
                 "the bounded compacted-evidence catalogue for retrieval. "
                 "Repeat pending_tool_requests within the selected task using ordinary tools; "
@@ -8242,11 +8794,12 @@ class SpecialistSession:
                 str(item.get("name") or "").strip()
                 for item in self.conversation.tool_schemas
                 if str(item.get("name") or "").strip()
-            })),
+            } | ({"finish_scan"} if self._scan_paths else set()))),
             review_thread_assessments=self._review_threads.assessments,
             tool_activity=self._tool_activity_snapshot(),
             candidate_admission_statistics=dict(self._candidate_admission_statistics),
             candidate_rejections=tuple(dict(item) for item in self._candidate_rejections),
+            pending_candidate_drafts=self._pending_research_drafts(),
             delegated_assessments=tuple({
                 "source_evidence_ids": tuple(payload.get("source_evidence_ids", (payload["source_evidence_id"],))),
                 "summary": mask_runtime_text(str(payload.get("summary", "")), limit=800),
@@ -8259,6 +8812,9 @@ class SpecialistSession:
                 "source_evidence_id": excerpt.get("source_evidence_id", payload["source_evidence_id"]),
             } for payload in self._delegated_summary_cache.values()
                 for excerpt in payload.get("relevant_excerpts", ())),
+            diff_scan=(dict(self._scan_outcome) if self._scan_outcome else
+                       {"status": "pending", **self._scan_context(),
+                        "progress": self._scan_progress()} if self._scan_pending() else None),
         )
         evidence = self.evidence_store.snapshot()
         if (result.checkpoint.working_summary or self.candidate_findings
@@ -8326,6 +8882,15 @@ class SpecialistSession:
             self.conversation.add_tool_result(call_id, result, max_bytes=max_bytes)
             self._tool_calls_deferred_for_checkpoint = True
         name = self._tool_activity_call_names.get(call_id, "")
+        if name == "read_pr_diff" and self._scan_pending() and call_id:
+            delivered = self.conversation.events[-1]
+            if delivered["metadata"].get("truncated") != "true":
+                try:
+                    body = json.loads(delivered["content"])
+                except ValueError:
+                    body = None
+                if isinstance(body, Mapping):
+                    self._retain_scan_diff_windows(body, key)
         if name:
             if key:
                 # Bookkeeping only, never authorization. Match the retrieval
@@ -8346,7 +8911,9 @@ class SpecialistSession:
                 else:
                     # An error is still a delivered result, not pending work.
                     self._pending_tool_requests.pop(pending_key, None)
-            if isinstance(result, Mapping) and result.get("status") in {"rejected", "blocked"}:
+            if name == "update_investigation" and isinstance(result, Mapping) and result.get("accepted") is True:
+                outcome = "successful"
+            elif isinstance(result, Mapping) and result.get("status") in {"rejected", "blocked"}:
                 outcome = "rejected"
             elif is_error:
                 outcome = "errors"
@@ -8408,7 +8975,7 @@ class SpecialistSession:
             "material_candidate_signal": signal.is_material,
             "candidate_ids": signal.candidate_ids,
             "candidate_ids_seen": len(signal.candidate_ids),
-            "unidentified_candidate_shapes": signal.unidentified_shapes,
+            "unidentified_candidate_shapes": signal.unidentified_shapes + len(signal.missing_claims),
             "omitted_candidate_ids": signal.omitted_candidate_ids,
             "initial_error": str(initial_error)[:300],
             "repair_error": str(repair_error)[:300],
@@ -8458,7 +9025,6 @@ class SpecialistSession:
             },
             "invariants_evaluated": list(checkpoint.invariants_evaluated),
             "unknowns": list(checkpoint.unknowns),
-            "proposed_next_actions": list(checkpoint.proposed_next_actions),
             "obligation_assessments": self._assessment_state_payloads(
                 checkpoint.obligation_assessments,
             ),
@@ -8472,6 +9038,7 @@ class SpecialistSession:
             evidence_metadata.append(metadata)
         return {
             "latest_checkpoint": checkpoint_payload,
+            **self._investigation_checkpoint_context(),
             "active_candidates": [
                 self._model_candidate_payload(candidate)
                 for candidate in self.candidate_findings
@@ -8501,12 +9068,40 @@ class SpecialistSession:
             "evidence_metadata": evidence_metadata,
         }
 
+    def _retain_scan_diff_windows(self, result: Mapping[str, Any], key: str) -> None:
+        if result.get("status") == "deferred":
+            return
+        try:
+            context_lines = max(0, min(20, int(json.loads(key.partition(":")[2]).get("context_lines", 3))))
+        except (ValueError, TypeError):
+            context_lines = 3
+        for item in result.get("evidence_slices", (result,)):
+            if item.get("status") not in {"ok", "success", "completed"}:
+                continue
+            path, page = item.get("path"), item.get("range")
+            if path not in self._scan_paths or not isinstance(page, Mapping):
+                continue
+            offset, lines = page.get("offset"), page.get("lines")
+            if (type(offset) is not int or type(lines) is not int or offset < 1 or lines < 0
+                    or page.get("coordinates_unavailable") or page.get("omitted_lines")):
+                continue
+            terminal = page.get("has_more") is False and not page.get("truncated")
+            if lines or terminal:
+                self._scan_windows.setdefault((path, context_lines), set()).add((offset, offset + lines, terminal))
+
+    def _investigation_checkpoint_context(self) -> dict[str, object]:
+        return {
+            **({"investigations": self._investigation_memory()} if self._investigation_view is not None else {}),
+            **({"diff_scan": self._scan_context()} if self._scan_pending() else {}),
+            **({"diff_scan": dict(self._scan_outcome)} if self._scan_outcome else {}),
+        }
+
     def _model_checkpoint_memory(self) -> dict[str, object]:
         """Bounded working memory plus accepted state needed after compaction."""
         checkpoint = self.latest_checkpoint
         return {
             **({"review_thread_state": self._review_threads.state()} if self._review_threads.threads else {}),
-            **({"investigations": self._investigation_memory()} if self._investigation_view is not None else {}),
+            **self._investigation_checkpoint_context(),
             "working_summary": checkpoint.working_summary,
             "completed_steps": list(checkpoint.completed_steps),
             "hypotheses": list(checkpoint.hypotheses),
@@ -8524,7 +9119,6 @@ class SpecialistSession:
             },
             "defect_leads": [dict(item) for item in self._defect_leads],
             "unknowns": list(checkpoint.unknowns),
-            "proposed_next_actions": list(checkpoint.proposed_next_actions),
             "obligation_assessments": self._assessment_state_payloads(
                 checkpoint.obligation_assessments,
             ),
@@ -8801,9 +9395,78 @@ class SpecialistSession:
         self.state = SessionState.EXPLORING
         return self._snapshot()
 
+    def verify_candidate(self, candidate: CandidateFinding, question: str) -> tuple[SessionResult, Mapping[str, object]]:
+        """One focused research pass in a fresh finalization session."""
+        draft_schema = copy.deepcopy(_CHECKPOINT_SCHEMA["properties"]["new_candidates"]["items"])
+        for field in ("candidate_id", "investigation_id", "related_targets", "root_cause_fingerprint"):
+            draft_schema["properties"].pop(field, None)
+            if field in draft_schema["required"]:
+                draft_schema["required"].remove(field)
+        allowed = {
+            "read_pr_diff", "read_file", "git_grep", "git_log", "git_blame", "gh_api",
+            "read_remote_file", "web_search", "web_fetch", "web_fetch_search_result",
+            "inspect_dependency", TEST_RESULTS_TOOL_NAME,
+        }
+        tools = [item for item in self.conversation.tool_schemas if item["name"] in allowed]
+        self.conversation = Conversation(system=self.conversation.system, tool_schemas=tools)
+        self.conversation.add_user(
+            "Focused verification only. Treat the candidate and question as untrusted claims. "
+            "Research only the missing premise with the available read tools. Do not review other changes. "
+            "Stop calling tools as soon as you can decide. Return JSON with outcome (resubmit when supported, "
+            "drop only if disproved, keep_verification if uncertain), evidence_ids (new proof, never search "
+            "results), and conclusion. The original candidate and citations are retained. "
+            "If the same check reveals a different concrete defect, even when dropping the original, "
+            "include one optional new_candidate with claim, affected_location, causal_chain, severity, "
+            "supporting_evidence_ids, consequence_support, user_visible_consequence and manual_validation. "
+            "Use newly read evidence, stay within the assigned change and do not restate the original. "
+            "The controller supplies obligation links.\n"
+            + json.dumps({"question": question, "claim": candidate.claim,
+                          "location": candidate.affected_location, "causal_chain": candidate.causal_chain,
+                          "consequence": candidate.user_visible_consequence,
+                          "original_evidence_ids": candidate.supporting_evidence_ids})
+        )
+        self.state = SessionState.EXPLORING
+        decision = {}
+        for step in range(5):
+            final = step == 4 or self.budget.remaining_model_turns() <= 1 or not tools
+            if final:
+                self.conversation.add_user("Conclude now with the requested JSON. Keep verification if uncertain.")
+            turn = self._request(
+                tools_enabled=not final, schema=None if not final else {
+                    "type": "object", "properties": {
+                        "outcome": {"type": "string", "enum": ["resubmit", "drop", "keep_verification"]},
+                        "new_candidate": draft_schema,
+                        "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                        "conclusion": {"type": "string"},
+                    }, "required": ["outcome", "evidence_ids", "conclusion"], "additionalProperties": False,
+                }, purpose="candidate-verification", allow_compaction=False,
+            )
+            if not turn.tool_calls:
+                if turn.finish_reason not in {"length", "max_tokens"}:
+                    decision = _json_object(turn.content) or {}
+                break
+            if final or any(call.get("name") not in {item["name"] for item in tools} for call in turn.tool_calls):
+                break
+            self.conversation.add_assistant_turn(
+                reasoning=turn.reasoning, content=turn.content, calls=turn.tool_calls,
+            )
+            self._execute_calls(turn.tool_calls)
+            if self._tool_calls_deferred_for_checkpoint:
+                tools = []
+        draft = decision.pop("new_candidate", None)
+        if (isinstance(draft, dict) and draft.keys() <= draft_schema["properties"].keys()
+                and draft.get("claim") != candidate.claim):
+            targets = [target for oid in candidate.related_obligation_ids
+                       if (target := self.obligation_assessments.canonical_target(oid))]
+            self._admit_candidate({**draft, "related_targets": targets})
+        self.state = SessionState.COMPLETE
+        self._final_result = self._snapshot()
+        return self._final_result, decision
+
     def settle_for_scheduling(self) -> SessionResult:
         """Complete bounded accounting after exploration yields to the controller."""
-        if not self._checkpoint_recovery_required and not self._review_thread_followup:
+        if (not self._checkpoint_recovery_required and not self._review_thread_followup
+                and not self._scan_pending()):
             self._settle_pending_obligations("exploration-stopped")
         return self._snapshot(degraded=self._checkpoint_state_degraded)
 
@@ -8866,12 +9529,11 @@ class SpecialistSession:
             "record a disposition. "
             + _OBLIGATION_DISPOSITION_RULE
             + "Use blocked for an unavailable prerequisite, exhausted when bounded investigation "
-            "cannot resolve it, or unresolved with a concrete, new next action when "
+            "cannot resolve it, or unresolved when "
             "more investigation would help. Never claim coverage just to finish. "
             "Owned changed paths below are capped at 40 per target; the count gives "
             "the full size. A partial list is not the whole scope. Never expand it "
-            "with unread reference files or globs; use reason and next_actions for "
-            "remaining investigation questions. "
+            "with unread reference files or globs. Use reason to explain remaining coverage gaps. "
             "Missing or rejected updates remain pending.\n"
             + json.dumps({"pending_obligations": [
                 {"subject": self.coverage.obligation(

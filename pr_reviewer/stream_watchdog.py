@@ -11,10 +11,13 @@ from typing import Any
 _DATA_PREFIX = "data:"
 _PARAGRAPH_RE = re.compile(r"\n\s*\n")
 _WORD_RE = re.compile(r"\S+")
-_TEXTUAL_TOOL_MARKER_RE = re.compile(
-    r"</?(?:tool_call|function|parameter)(?:=[^>]*)?>",
-    re.IGNORECASE,
-)
+_CALL_START = re.compile(r"<tool_call>", re.IGNORECASE)
+_FUNCTION_START = re.compile(r"<function(?:=[^>]*)?>", re.IGNORECASE)
+
+
+def repeated_tool_markup(text: str, threshold: int = 3) -> bool:
+    """Count call starts separately from nested function and parameter tags."""
+    return any(len(pattern.findall(text)) >= threshold for pattern in (_CALL_START, _FUNCTION_START))
 
 
 def _normalise(value: str) -> str:
@@ -135,7 +138,7 @@ class StreamWatchdog:
                 return
 
     def _check_textual_tool_markers(self) -> None:
-        if len(_TEXTUAL_TOOL_MARKER_RE.findall(self._text)) >= self.min_repetitions:
+        if repeated_tool_markup(self._text, self.min_repetitions):
             self.triggered = True
             self.reason = "repeated-textual-tool-marker"
 

@@ -90,6 +90,13 @@ def test_malformed_and_short_repeated_input_is_ignored():
     assert watchdog.triggered is False
 
 
+def test_single_textual_call_is_not_a_repetition():
+    watchdog = StreamWatchdog("openai")
+    for fragment in ("<tool_call><function=read_file>", "<parameter=path>a.py</parameter>",
+                     "<parameter=start>1</parameter>", "</function></tool_call>"):
+        assert not watchdog.feed_sse_line(_openai_text(fragment, reasoning=True))
+
+
 def test_repeated_textual_tool_markers_trigger_online_watchdog():
     watchdog = StreamWatchdog("openai", min_repetitions=3)
 

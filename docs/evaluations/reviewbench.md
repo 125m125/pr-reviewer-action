@@ -52,7 +52,9 @@ For all 25 cases in the predefined test set, use `--all`. The launcher orders th
 
 The batch sets the specialist and planner output ceilings to 8,192 tokens per turn and records both settings in `summary.json`. Compact roles and context limits can still require smaller responses.
 
-By default, `--case` uses the baseline source policy. The `--all` launcher enables the [additional documentation paths](../../scripts/reviewbench-full-sources.json) and the GitHub repositories `cli/go-gh`, `microsoft/winget-cli`, and `contributor-assistant/github-action`. The batch summary records the selected profile and repository allowlist.
+ReviewBench uses the run-wide budgets of 320 specialist model turns and 640 tool calls as the default per-session ceilings. The planner divides these among initial assignments. A single specialist can therefore continue past 64 fast turns while its time allocation permits. Explicit per-session overrides still apply. The action retains its own default limits.
+
+By default, `--case` uses the baseline source policy. The `--all` launcher enables [additional documentation paths](../../scripts/reviewbench-full-sources.json), including Kotlin concurrency, Playwright downloads, Claude Code subagents and GitHub workflow syntax. The full profile also permits [selected dependency repositories](../../scripts/reviewbench_batch.py), including Kotlin, Laravel, Dev Containers, Claude Code and GitHub Docs. The batch summary records the selected profile and repository allowlist.
 
 Use `--source-policy full` when comparing a selected excerpt with results from an `--all` run. Use `--image` to select an image built from a specific revision. The batch records the image and source policy in `summary.json`.
 

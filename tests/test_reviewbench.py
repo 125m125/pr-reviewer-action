@@ -71,6 +71,15 @@ def test_search_can_be_enabled_by_the_reviewbench_operator(tmp_path):
         assert any(tool["name"] == "web_search" for tool in catalog) is expected
 
 
+def test_benchmark_uses_shared_budgets_and_respects_smaller_explicit_limits(tmp_path):
+    env = {"RB_NWO": "acme/example", "RB_MODEL_BASE_URL": "http://model/v1", "RB_CONFIG_MODEL": "test"}
+    runtime = reviewbench.review_config(env, tmp_path, tmp_path, "a" * 40).runtime
+    assert runtime.session_limits.model_turns == runtime.max_total_model_turns == 320
+    assert runtime.session_limits.tool_calls == runtime.max_total_tool_calls == 640
+    env["SPECIALIST_MAX_MODEL_TURNS_PER_SESSION"] = "23"
+    assert reviewbench.review_config(env, tmp_path, tmp_path, "a" * 40).runtime.session_limits.model_turns == 23
+
+
 def test_search_sources_are_allowlisted_narrowly():
     from pr_reviewer.specialist_runtime.policy import load_review_policy
     from pr_reviewer.specialist_runtime.web_evidence import SourcePolicy
@@ -99,10 +108,21 @@ def test_full_source_policy_adds_only_the_curated_doc_paths(tmp_path):
         "https://livewire.laravel.com/docs/4.x/upgrading",
         "https://learn.microsoft.com/en-us/windows/package-manager/package/manifest",
         "https://pkg.go.dev/github.com/cli/go-gh/v2@v2.13.0/pkg/api",
+        "https://pkg.go.dev/github.com/cli/go-gh/v2/pkg/api",
+        "https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions",
+        "https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.concurrent/thread.html",
+        "https://code.claude.com/docs/en/sub-agents",
+        "https://playwright.dev/docs/api/class-download",
+        "https://docs.npmjs.com/cli/v10/configuring-npm/package-json",
+        "https://pandas.pydata.org/docs/reference/api/pandas.read_parquet.html",
+        "https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-actions-for-deployment",
     ):
         assert not baseline.classify(url).approved
         assert full.classify(url).approved
     assert full.classify("https://sqlite.org/wal.html").approved
+    assert not full.classify("https://docs.npmjs.com/about-npm").approved
+    assert not full.classify("https://pandas.pydata.org/docs/user_guide/index.html").approved
+    assert not full.classify("https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages").approved
     assert not full.classify("https://docs.github.com/en/get-started").approved
     assert not full.classify("https://livewire.laravel.com/").approved
     assert not full.classify("https://aka.ms/winget-manifest.installer.1.12.0.schema.json").approved
@@ -194,7 +214,7 @@ def test_full_batch_keeps_completed_findings_when_cancelled(tmp_path, monkeypatc
         cases.append(index)
         assert "RB_SOURCE_POLICY=full" in argv
         repo_arg = next(arg for arg in argv if arg.startswith("TOOL_ALLOWED_GH_API_REPOS="))
-        assert {"cli/go-gh", "microsoft/winget-cli", "contributor-assistant/github-action"} <= set(
+        assert {"cli/go-gh", "microsoft/winget-cli", "contributor-assistant/github-action", "npm/cli", "actions/deploy-pages"} <= set(
             repo_arg.split("=", 1)[1].split(",")
         )
         if index == 2:

@@ -3,6 +3,7 @@ import threading
 import time
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -670,7 +671,8 @@ def test_candidate_admission_rejects_the_same_consequence_gap_as_adjudication():
     assert any("input, condition, and outcome" in hint for hint in payload["repair_hints"])
 
 
-def test_affected_consumer_support_uses_evidence_ids_and_derives_paths():
+@pytest.mark.parametrize("nested", [False, True])
+def test_affected_consumer_support_uses_evidence_ids_and_derives_paths(nested):
     obligations = (CoverageObligation(
         obligation_id="OB-redaction", origin="test", subject="source redaction",
         required_evidence_categories=("implementation",),
@@ -696,6 +698,7 @@ def test_affected_consumer_support_uses_evidence_ids_and_derives_paths():
         category="implementation", source="pr_reviewer/tool_executors.py",
     )
 
+    pair = {"producer_evidence_id": producer.id, "consumer_evidence_id": consumer.id}
     payload, admitted = session._admit_candidate({
         "claim": "Literal password assignments are no longer redacted.",
         "affected_location": "scripts/redact.py:40",
@@ -705,10 +708,9 @@ def test_affected_consumer_support_uses_evidence_ids_and_derives_paths():
         "contradicting_evidence_ids": [], "related_targets": ["O1"],
         "consequence_support": {
             "kind": "affected_consumer",
-            "producer_evidence_id": producer.id,
-            "consumer_evidence_id": consumer.id,
+            **({"affected_consumer": pair} if nested else pair),
         },
-        "user_visible_consequence": "Literal passwords reach the review model unredacted.",
+        ("consequence" if nested else "user_visible_consequence"): "Literal passwords reach the review model unredacted.",
         "manual_validation": "Read a source fixture containing password=secret.",
     })
 
@@ -960,7 +962,7 @@ def test_compaction_only_completes_partial_followup_after_exploration(explored):
     continuation = json.loads(session.gateway.requests[1].messages)[-1]["content"]
     assert "already recorded" not in continuation
     assert "first investigate" in continuation
-    assert "Check the test report provenance." in continuation
+    assert "Check the test report provenance." not in continuation
 
 
 def test_prefill_incompatibility_is_shared_between_sessions_not_gateways():
@@ -1019,6 +1021,104 @@ def test_proof_rejections_explain_actual_repair_in_tool_and_checkpoint_paths(pro
     }
 
 
+@pytest.mark.parametrize("severity,expected", [("low", "minor"), ("medium", "minor"), ("high", "major")])
+def test_complete_paginated_diff_is_usable_for_local_candidate_proof(severity, expected):
+    session = make_session(ScriptedGateway([]))
+    record = session.evidence_store.add_tool_result(
+        session_id=session.session_id, tool="read_pr_diff", arguments={"path": "a.py"},
+        result={"status": "ok", "result": {
+            "patch": "+changed state reaches invalid branch\n",
+            "range": {"offset": 1, "lines": 1, "returned_lines": 1,
+                      "next_offset": 2, "truncated": True, "has_more": True},
+        }},
+        category="implementation", source="a.py",
+    )
+    feedback, accepted = session._admit_candidate({
+        "claim": "Changed branch returns the wrong state.", "affected_location": "a.py:4",
+        "causal_chain": "Changed state reaches the invalid branch.", "severity": severity,
+        "supporting_evidence_ids": [record.id], "related_targets": ["O1"],
+        "consequence_support": reachable_consequence_support(),
+        "user_visible_consequence": "Operation returns the wrong state.",
+        "manual_validation": "Run the state transition test.",
+    })
+    assert accepted, feedback
+    assert session.candidate_findings[0].severity == expected
+    from pr_reviewer.specialist_runtime.adjudication import merge_evidence_options
+    assert merge_evidence_options(session.candidate_findings[0], {record.id: record}) == (record.id,)
+    assert not merge_evidence_options(session.candidate_findings[0], {record.id: replace(record, source_range=None)})
+
+
+@pytest.mark.parametrize("line,expected", [(4, "a.py:4"), (5, "a.py"), (True, "a.py"), (None, "a.py")])
+def test_optional_anchor_repair_preserves_full_candidate(line, expected):
+    session = make_session(ScriptedGateway([]))
+    session.evidence_store = EvidenceStore(added_lines={"a.py": frozenset({1, 4})})
+    record = session.evidence_store.add_tool_result(
+        session_id=session.session_id, tool="read_file", arguments={"path": "a.py"},
+        result={"status": "ok", "content": "changed state reaches invalid branch"},
+        category="implementation", source="a.py",
+    )
+    feedback, accepted = session._admit_candidate({
+        "claim": "Changed branch returns the wrong state.", "affected_location": "a.py",
+        "causal_chain": "Changed state reaches the invalid branch.", "severity": "major",
+        "supporting_evidence_ids": [record.id], "related_targets": ["O1"],
+        "consequence_support": reachable_consequence_support(),
+        "user_visible_consequence": "Operation returns the wrong state.",
+        "manual_validation": "Run the state transition test.",
+    })
+    assert accepted and "added_line" in feedback["anchor_hint"]
+    original, = session.candidate_findings
+    response = candidate_update_checkpoint_response(updates=[
+        {"candidate_id": "C1", "status": "active", "added_line": line},
+    ])
+    assert session._checkpoint_from_text(response.text, require_complete_pending=False)
+    assert session.candidate_findings == (replace(original, affected_location=expected),)
+    assert "repair_candidate_line" in feedback["anchor_hint"]
+    for index, value in enumerate((5, 4, 1)):
+        turn = tool_call_response("repair_candidate_line", {"target": "C1", "added_line": value}, f"fix{index}")
+        session.conversation.add_assistant_turn(reasoning="", content="", calls=turn.tool_calls)
+        session._execute_calls(turn.tool_calls)
+    assert session.candidate_findings == (replace(original, affected_location="a.py:4"),)
+
+
+def test_verification_can_drop_original_and_report_a_different_supported_failure():
+    gateway = ScriptedGateway([])
+    session = make_session(gateway, tool_schemas=[{"name": "read_file", "parameters": {"type": "object"}}])
+    record = seed_successful_tool_exchange(session, call_id="verification", path="a.py", content="contents:a.py")
+    draft = json.loads(candidate_checkpoint_response(["new"]).text)["new_candidates"][0]
+    for key in ("candidate_id", "root_cause_fingerprint", "related_obligation_ids"):
+        draft.pop(key)
+    draft["supporting_evidence_ids"] = [record.id]
+    gateway.responses.append(invalid_response(json.dumps({
+        "outcome": "drop", "conclusion": "The original branch is unreachable.",
+        "evidence_ids": [record.id], "new_candidate": draft,
+    })))
+    result, decision = session.verify_candidate(SimpleNamespace(
+        claim="Wrong value", affected_location="a.py:4", causal_chain="Missing check",
+        user_visible_consequence="Wrong state", supporting_evidence_ids=(), related_obligation_ids=("OB-code",),
+    ), "Can the branch run?")
+    assert decision["outcome"] == "drop"
+    finding, = session.candidate_findings
+    assert finding.claim == draft["claim"] and finding.related_obligation_ids == ("OB-code",)
+    assert result.advertised_tools == ("read_file",)
+
+
+def test_verification_pass_only_uses_read_tools():
+    gateway = ScriptedGateway([
+        tool_call_response("read_file", {"path": "a.py"}),
+        invalid_response('{"outcome":"keep_verification","conclusion":"Inconclusive","evidence_ids":[]}'),
+    ])
+    session = make_session(gateway, tool_schemas=[{"name": "read_file", "parameters": {"type": "object"}}])
+    result, decision = session.verify_candidate(SimpleNamespace(
+        claim="Wrong value", affected_location="a.py:4", causal_chain="Missing check",
+        user_visible_consequence="Wrong state", supporting_evidence_ids=(),
+    ), "Is the input validated?")
+    assert decision["outcome"] == "keep_verification"
+    assert result.advertised_tools == ("read_file",)
+    assert result.budget.tool_calls == 1
+    assert "Is the input validated?" in gateway.requests[0].messages
+    assert "contents:a.py" in gateway.requests[1].messages
+
+
 def test_truncated_proof_is_identified_instead_of_generic_authorization_failure():
     session = make_session(ScriptedGateway([]))
     session.evidence_store = EvidenceStore(max_content_bytes=100)
@@ -1039,6 +1139,14 @@ def test_truncated_proof_is_identified_instead_of_generic_authorization_failure(
     assert not accepted
     assert feedback["failed_check"] == "consequence_support.evidence_completeness"
     assert any(record.id in hint and "complete bounded excerpt" in hint for hint in feedback["repair_hints"])
+    assert "narrower complete excerpt" in str(feedback["repair_hints"])
+    pending, = session._snapshot().pending_candidate_drafts
+    assert pending["draft"]["manual_validation"] == "Run the state transition test."
+    assert pending["evidence_ids"] == (record.id,)
+    session.retire_research_drafts((pending["lead"],))
+    assert not session._snapshot().pending_candidate_drafts
+    session._synthesize_defect_leads()
+    assert not session.gateway.requests
     rejection = session._snapshot().candidate_rejections[0]
     assert rejection["claim"] == "Changed branch returns the wrong state."
     assert rejection["evidence_ids"] == (record.id,)
@@ -3056,7 +3164,8 @@ def test_lead_followup_finishes_only_after_reported_work_is_saved(mode):
         assert finding.investigation_lead_id == lead.lead_id
 
 
-def test_single_assigned_lead_is_resolved_when_it_produces_a_candidate():
+@pytest.mark.parametrize("consult", [False, True])
+def test_candidate_resolves_the_selected_investigation_lead(consult):
     lead = InvestigationLead(
         lead_id="lead:candidate", summary="The changed branch may fail.",
         affected_paths=("a.py",), evidence_ids=(),
@@ -3068,9 +3177,21 @@ def test_single_assigned_lead_is_resolved_when_it_produces_a_candidate():
         primary_obligation_ids=("OB-code",), investigation_leads=(lead,),
     )
     session = make_session(ScriptedGateway([]), assignment=assignment)
+    if consult:
+        from pr_reviewer.specialist_runtime.investigations import InvestigationLedger
+
+        ledger = InvestigationLedger("head")
+        investigation = ledger.open(
+            assignment.assignment_id, question="Can the caller observe invalid state?",
+            next_action="Inspect caller", affected_paths=("a.py",), obligation_ids=("OB-tests",),
+        )
+        session.bind_investigation_handler(lambda _request: {}, lambda: ledger.snapshot().investigations)
+        lead = replace(lead, lead_id="lead:consult", investigation_id=investigation.investigation_id)
+        session.apply_investigation_lead_feedback("L2", lead)
+        assert "no matching local obligation" in session.conversation.events[-1]["content"]
     session._execute_calls(({
         "id": "read-lead-candidate", "name": "read_file",
-        "arguments": json.dumps({"path": "a.py", "targets": ["L1"]}),
+        "arguments": json.dumps({"path": "a.py", "targets": ["L2" if consult else "L1"]}),
     },))
     evidence_id = json.loads(session.conversation.events[-1]["content"])["evidence_id"]
 
@@ -3082,7 +3203,7 @@ def test_single_assigned_lead_is_resolved_when_it_produces_a_candidate():
             "causal_chain": "The changed state reaches invalid branch through the invalid return branch.",
             "severity": "major", "category": "correctness",
             "supporting_evidence_ids": [evidence_id],
-            "contradicting_evidence_ids": [], "related_targets": ["O1"],
+            "contradicting_evidence_ids": [], "related_targets": [] if consult else ["O1"],
             "consequence_support": reachable_consequence_support(),
             "user_visible_consequence": "The operation returns the wrong state.",
             "manual_validation": "Run the changed state-transition test.",
@@ -3090,6 +3211,10 @@ def test_single_assigned_lead_is_resolved_when_it_produces_a_candidate():
     },))
 
     resolution = session._snapshot().investigation_lead_resolutions[0]
+    assert resolution.lead_id == lead.lead_id
+    if consult:
+        assert session.candidate_findings[0].investigation_id == investigation.investigation_id
+        assert not session.candidate_findings[0].related_obligation_ids
     assert resolution.status is InvestigationLeadStatus.RESOLVED_CANDIDATE
     assert resolution.candidate_ids == (session.candidate_findings[0].candidate_id,)
 
@@ -3870,7 +3995,7 @@ def test_tool_and_checkpoint_group_updates_return_identical_validation_feedback(
     assert checkpoint_session._last_checkpoint_rejections[0].reason == tool_feedback["reason"]
 
 
-def test_tool_and_checkpoint_reject_unschedulable_partial_and_preserve_accepted_state():
+def test_tool_and_checkpoint_accept_partial_coverage_without_an_investigation():
     def seed_partial(session):
         session._execute_calls(({
             "id": "read-backend-a", "name": "read_file",
@@ -3928,24 +4053,17 @@ def test_tool_and_checkpoint_reject_unschedulable_partial_and_preserve_accepted_
     }))
 
     assert checkpoint is not None
-    assert tool_feedback["accepted"] is False
-    assert checkpoint_session._last_checkpoint_rejections[0].reason == tool_feedback[
-        "reason"
-    ]
-    assert tool_feedback["reason"] == (
-        "partially_covered with no omitted paths requires a concrete next action"
-    )
+    assert tool_feedback["accepted"] is True
+    assert not checkpoint_session._last_checkpoint_rejections
     for before, session in (
         (tool_before, tool_session),
         (checkpoint_before, checkpoint_session),
     ):
         after = session.obligation_assessments.assessment("O1")
-        assert after.reason == before.reason
-        assert after.evidence_ids == before.evidence_ids
-        assert after.next_actions == before.next_actions
-        assert after.assessed_paths == before.assessed_paths
-        assert after.omitted_paths == before.omitted_paths
-        assert after.assessment_version == before.assessment_version
+        assert after.disposition.value == "partially_covered"
+        assert after.next_actions == ()
+        assert after.assessed_paths == ("backend/a.py", "backend/b.py")
+        assert after.assessment_version == before.assessment_version + 1
 
 
 def test_partial_group_assessment_survives_checkpoint_compaction_and_reconstruction():
@@ -4040,6 +4158,23 @@ def test_delegated_local_repository_source_gets_the_same_head_provenance():
     assert record is not None
     assert record.provenance.head_sha == head_sha
     assert record.provenance.source_classification == "repository-source"
+
+
+@pytest.mark.parametrize("disposition", [CheckpointDisposition.COMPACT_RESUME, CheckpointDisposition.PAUSE])
+def test_scan_checkpoint_leaves_untouched_obligations_pending_until_deep_review(disposition):
+    gateway = ScriptedGateway([checkpoint_response(
+        inspected=[], unresolved=[], obligation_updates=[], candidate_updates=[], new_candidates=[],
+        working_summary="Scan still in progress.", completed_steps=["Read the first page."],
+    )])
+    session = make_session(gateway, pr_changed_files=("a.py",), tool_schemas=[{"name": "read_pr_diff"}])
+    session.bind_investigation_handler(lambda _request: {"accepted": True}, lambda: (), start_scan=True)
+    result = session.request_checkpoint("deferred-tool-result-growth", disposition=disposition)
+    assert not result.degraded and len(gateway.requests) == 1
+    assert "leave untouched obligations pending" in gateway.requests[0].messages
+    assert all(x.disposition.value == "pending" for x in session.obligation_assessments.assessments())
+    assert session._scan_pending()
+    session._scan_outcome = {"status": "partial"}
+    assert session._checkpoint_from_text('{"unresolved":[],"obligation_updates":[]}') is None
 
 
 def test_checkpoint_repairs_only_missing_obligation_dispositions():
@@ -4188,7 +4323,6 @@ def test_resolution_accepts_owned_full_id_and_stringified_array_arguments():
         "assessed_paths": [],
         "omitted_paths": [],
         "assessment_version": 1,
-        "next_actions": [],
         "candidate_results": [],
         "defect_assessment": {
             "result": "none_observed", "lead_retained": False,
@@ -4762,8 +4896,8 @@ def test_emergency_checkpoint_recovers_one_exploration_context_error():
     assert diagnostic["emergency_outcome"] == "checkpoint_succeeded"
 
 
-@pytest.mark.parametrize("linked", [False, True])
-def test_report_candidate_can_link_a_question_without_changing_proof_admission(linked):
+@pytest.mark.parametrize("linked,repair", [(False, False), (True, False), (True, True)])
+def test_report_candidate_can_link_a_question_without_changing_proof_admission(linked, repair):
     from pr_reviewer.specialist_runtime.investigations import InvestigationLedger
 
     session = make_session(ScriptedGateway([]), tool_schemas=[{"name": "read_file"}])
@@ -4784,10 +4918,65 @@ def test_report_candidate_can_link_a_question_without_changing_proof_admission(l
     }
     if linked:
         draft["investigation_id"] = work.investigation_id
+    if repair:
+        draft["related_targets"] = []
+        receipt, accepted = session._admit_candidate(draft)
+        assert not accepted and receipt["eligible_targets"] == ["O1", "O2"]
+        assert "none applies" in " ".join(receipt["repair_hints"])
+        assert not session._admit_candidate({**draft, "affected_location": "a.py:6"})[1]
+        assert not session._admit_candidate({**draft, "related_targets": ["O99"]})[1]
+        assert not session._admit_candidate({**draft, "consequence_support": {}})[1]
     _, accepted = session._admit_candidate(draft)
     assert accepted
+    if repair:
+        assert session.candidate_findings[0].related_obligation_ids == ()
+        assert session.candidate_findings[0].investigation_lead_id == receipt["lead"]
     assert session.candidate_findings[0].investigation_id == (work.investigation_id if linked else "")
     assert ledger.get(work.investigation_id).status == "open"
+
+
+def test_rejected_report_gets_one_more_turn_at_no_progress_limit():
+    gateway = ScriptedGateway([
+        tool_call_response("report_candidate", {"claim": "Incomplete draft"}, call_id="first"),
+        tool_call_response("report_candidate", {"claim": "Incomplete draft"}, call_id="second"),
+        checkpoint_response(inspected=[], unresolved=["O1", "O2"]),
+    ])
+    session = make_session(gateway, tool_schemas=[{"name": "read_file"}])
+    session.max_no_progress_streak = 1
+    session.explore()
+    assert [turn.tools_enabled for turn in gateway.requests[:3]] == [True, True, False]
+    assert "retry the rejected report_candidate" in gateway.requests[1].messages
+    assert "You may not resume" in gateway.requests[2].messages
+
+
+def test_repeated_draft_repairs_share_research_only_for_the_same_failure():
+    session = make_session(ScriptedGateway([]))
+    records = [seed_successful_tool_exchange(session, call_id=path, path=path, content=path)
+               for path in ("a.py", "b.py")]
+    retained = {r.id: r for r in records}
+    draft = {
+        "claim": "Switching the active workspace before saving loses all pending edits in the outgoing workspace.",
+        "affected_location": "a.py:4", "supporting_evidence_ids": list(retained),
+        "user_visible_consequence": "The user loses pending changes when switching workspaces.",
+        "consequence_support": reachable_consequence_support(),
+    }
+    reason = "invalid proof; failed_check=consequence_support.evidence_completeness; truncated source"
+    first = session._candidate_rejection(draft, reason, retained)
+    revised = {**draft, "claim": draft["claim"].replace("all pending", "pending")}
+    second = session._candidate_rejection(revised, reason + " 2", retained)
+    assert first["lead"] != second["lead"]
+    assert "same proof check" in second["repair_hints"][0]
+    pending, = session._snapshot().pending_candidate_drafts
+    assert pending["lead"] == second["lead"]
+    assert pending["draft"] == revised
+    for change in (
+        {"affected_location": "a.py:5"},
+        {"user_visible_consequence": "The window freezes and no longer accepts input."},
+        {"consequence_support": {**draft["consequence_support"], "condition": "unrelated event"}},
+    ):
+        # Different original wording avoids the exact retry fast path.
+        session._candidate_rejection({**draft, **change}, reason, retained)
+        assert second["lead"] in {item["lead"] for item in session._snapshot().pending_candidate_drafts}
 
 
 def test_report_candidate_rejection_returns_repair_hints_and_retains_lead():
@@ -5239,6 +5428,26 @@ def test_checkpoint_repairs_candidate_missing_actionable_severity():
     assert "severity" in repair_prompts[-1]
 
 
+def test_active_short_handle_in_checkpoint_accounts_for_retained_candidate():
+    gateway = ScriptedGateway([
+        tool_call_response("read_file", {"path": "a.py"}),
+        candidate_checkpoint_response(("candidate-code",)),
+        candidate_update_checkpoint_response(updates=[
+            {"candidate_id": "C1", "status": "active", "reason": "Confirmed the finding."},
+        ]),
+    ])
+    session = make_session(gateway)
+    session.explore()
+    assert session._candidate_target("candidate-code") == "C1"
+    session.apply_coverage_feedback(["OB-tests"])
+    result = session.request_checkpoint("model-stopped-without-valid-checkpoint")
+    assert not result.degraded
+    assert result.checkpoint.candidate_finding_ids == ("candidate-code",)
+    assert "candidate-retention-unknown" not in result.checkpoint.unknowns
+    assert "C2" not in session._accounted_candidate_ids()
+    assert len(gateway.requests) == 3
+
+
 @pytest.mark.parametrize("thinking_budget", [None, 256])
 def test_checkpoint_carries_forward_candidates_when_update_arrays_are_empty(thinking_budget):
     """Unchanged candidates remain active without replaying their full objects."""
@@ -5312,9 +5521,7 @@ def test_checkpoint_retains_bounded_cumulative_working_state():
     assert result.checkpoint.invariants_evaluated == (
         "Lifetime budget is not reset by follow-up.",
     )
-    assert result.checkpoint.proposed_next_actions == (
-        "Inspect the recovery authorization test.",
-    )
+    assert result.checkpoint.proposed_next_actions == ()
 
 
 def test_cumulative_checkpoint_payload_materializes_omitted_candidates():
@@ -5852,7 +6059,7 @@ def test_obligation_correction_receipt_distinguishes_new_acceptance_from_retenti
             assert "supported work requires retained evidence" in receipt
 
 
-def test_checkpoint_rejects_terminal_obligation_update_with_next_actions():
+def test_checkpoint_ignores_legacy_actions_and_still_requires_coverage_evidence():
     initial = checkpoint_response(
         inspected=[], unresolved=["O2"],
         obligation_updates=[{
@@ -5877,7 +6084,7 @@ def test_checkpoint_rejects_terminal_obligation_update_with_next_actions():
     assert result.degraded is False
     correction_prompt = json.loads(gateway.requests[1].messages)[-1]["content"]
     assert (
-        "O1 rejected: closed disposition cannot carry next_actions" in correction_prompt
+        "O1 rejected: supported work requires retained evidence" in correction_prompt
     )
 
 
@@ -6080,6 +6287,248 @@ def test_investigation_updates_reappear_after_checkpoint_reconstruction():
     ]
     assert "Read caller" not in json.dumps(memory)
     assert "The caller rejects retries." in json.dumps(session.conversation.events)
+
+
+def test_finish_scan_unlocks_deep_tools_in_the_same_session():
+    def execute(_name, args):
+        return {"status": "ok", "result": {"path": "a.py", "patch": "+new\n", "range": {
+            "offset": args.get("offset", 1), "lines": 1, "has_more": args.get("offset", 1) == 1,
+        }}}
+
+    session = make_session(ScriptedGateway([]), execute_tool=execute, tool_calls=12, pr_changed_files=("a.py",),
+                           tool_schemas=[{"name": "read_pr_diff"}, {"name": "read_file"}])
+    session.bind_investigation_handler(lambda _request: {"accepted": True}, lambda: (), start_scan=True)
+
+    def tools_now():
+        request = session._renderable_request(tools_enabled=True, schema=None, max_tokens=1024)
+        return {schema["name"] for schema in request.conversation.tool_schemas}
+
+    def call(name, args, suffix):
+        session._execute_calls(({"id": f"call-{suffix}", "name": name, "arguments": json.dumps(args)},))
+        return json.loads(session.conversation.events[-1]["content"])
+
+    assert tools_now() == {"read_pr_diff", "update_investigation", "finish_scan"}
+    assert not call("read_file", {"path": "a.py"}, 1)["accepted"]
+    assert not call("finish_scan", {"status": "complete", "reason": "No material questions."}, 2)["accepted"]
+    call("read_pr_diff", {"path": "a.py"}, 3)
+    assert not call("finish_scan", {"status": "complete", "reason": "No material questions."}, 4)["accepted"]
+    assert session.resume_diff_scan()
+    assert tools_now() == {"read_pr_diff", "update_investigation", "finish_scan"}
+    assert '"offset": 2' in session.conversation.events[-1]["content"]
+    call("read_pr_diff", {"path": "a.py", "offset": 2}, 5)
+    assert not call("finish_scan", {"status": "complete"}, 6)["accepted"]
+    assert call("finish_scan", {"status": "complete", "reason": "The diff settles the caller contract."}, 7)["accepted"]
+    assert "read_file" in tools_now() and "finish_scan" not in tools_now()
+
+
+@pytest.mark.parametrize("reply,automatic", [
+    (tool_call_response("finish_scan", {"status": "complete", "reason": "No questions."}), False),
+    (tool_call_response("finish_scan", {"status": "complete"}), True),
+    (tool_call_response("read_file", {"path": "a.py"}), True),
+    (invalid_response(), True),
+])
+def test_stalled_complete_scan_gets_one_finish_turn_then_deep_review(reply, automatic):
+    catalogs = []
+
+    class CatalogGateway(ScriptedGateway):
+        def complete(self, request):
+            catalogs.append({item["name"] for item in request.conversation.tool_schemas})
+            return super().complete(request)
+
+    gateway = CatalogGateway([
+        reply,
+        tool_call_response("read_file", {"path": "a.py"}),
+        checkpoint_response(inspected=["a.py"], unresolved=["O1", "O2"]),
+    ])
+    session = make_session(gateway, tool_calls=12, pr_changed_files=("a.py",),
+                           tool_schemas=[{"name": "read_pr_diff"}, {"name": "read_file"}])
+    session.bind_investigation_handler(lambda _request: {"accepted": True}, lambda: (), start_scan=True)
+    session._scan_windows[("a.py", 3)] = {(1, 4, True)}
+    assert session.resume_diff_scan()
+    result = session.explore()
+    assert not result.degraded
+    assert catalogs[0] == {"finish_scan"}
+    assert "read_file" in catalogs[1] and "finish_scan" not in catalogs[1]
+    assert result.diff_scan["status"] == "complete"
+    assert result.diff_scan.get("controller_completed", False) is automatic
+    assert "report_candidate" in json.dumps(session.conversation.events)
+    if reply.tool_calls and reply.tool_calls[0]["name"] == "read_file":
+        assert "finish_scan_only" in json.dumps(session.conversation.events)
+
+
+@pytest.mark.parametrize("status", ["blocked", "exhausted"])
+def test_scan_defers_closure_until_deep_tools_available(status):
+    session = make_session(ScriptedGateway([]), tool_schemas=[{"name": "read_pr_diff"}],
+                           pr_changed_files=("a.py",))
+    applied = []
+
+    def update(request):
+        applied.append(request)
+        return {"accepted": True, "status": request["status"]}
+
+    session.bind_investigation_handler(update, lambda: (), start_scan=True)
+    request = {"investigation_id": "I1", "revision": 1, "status": status, "conclusion": "Need caller."}
+    assert "finish_scan" in session._apply_investigation_update(request)["warning"]
+    assert applied == [{"investigation_id": "I1", "revision": 1, "status": "open"}]
+    session._scan_outcome = {"status": "complete"}
+    assert session._apply_investigation_update(request)["status"] == status
+    assert applied[-1] == request
+
+
+def test_finish_scan_accepts_questions_inline_and_reports_independent_errors():
+    session = make_session(ScriptedGateway([]), tool_schemas=[{"name": "read_pr_diff"}],
+                           pr_changed_files=("a.py",))
+    records = []
+
+    def update(request):
+        records.append(SimpleNamespace(investigation_id="I1"))
+        return {"accepted": True, "investigation_id": "I1"}
+
+    session.bind_investigation_handler(update, lambda: records, start_scan=True)
+    session._scan_windows[("a.py", 3)] = {(1, 4, True)}
+    question = {"question": "Can the caller retry?", "path": "a.py", "next_action": "Read caller"}
+    assert not session._finish_scan("bad", {"status": "complete", "investigation_updates": [question, None]})
+    assert session._scan_pending() and len(records) == 1
+    assert session._finish_scan("ok", {"status": "complete"})
+    assert session._scan_outcome["investigation_ids"] == ["I1"]
+
+
+def test_exploration_continues_with_deep_tools_after_a_partial_scan():
+    class CatalogGateway(ScriptedGateway):
+        def complete(self, request):
+            catalogs.append({item["name"] for item in request.conversation.tool_schemas})
+            return super().complete(request)
+
+    catalogs = []
+    gateway = CatalogGateway([
+        tool_call_response("finish_scan", {"status": "partial", "reason": "The diff is too large for this lease."}),
+        tool_call_response("read_file", {"path": "a.py"}),
+        checkpoint_response(inspected=["a.py"], unresolved=["O1", "O2"]),
+    ])
+    session = make_session(gateway, tool_schemas=[{"name": "read_pr_diff"}, {"name": "read_file"}])
+    session.bind_investigation_handler(lambda _request: {"accepted": True}, lambda: (), start_scan=True)
+
+    result = session.explore()
+
+    assert not result.degraded
+    assert catalogs[0] == {"read_pr_diff", "update_investigation", "finish_scan"}
+    assert {"read_pr_diff", "update_investigation", "read_file", "report_candidate"} <= catalogs[1]
+    assert "finish_scan" not in catalogs[1]
+    assert result.diff_scan["status"] == "partial"
+    assert result.diff_scan["remaining_path_count"] > 0
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_scan_skips_policy_blocked_diff_without_granting_coverage(tmp_path, batch):
+    from pr_reviewer.tool_executors import execute_tool_request
+
+    def execute(tool, args):
+        return execute_tool_request(tool, args, tmp_path, (), "acme/pr", (), 8192, 5,
+                                    base_sha="a"*40, head_sha="b"*40, allowed_diff_paths=("a.py", ".env.example"))
+
+    assignment = SpecialistAssignment(assignment_id="blocked", objective="Review the change",
+                                      primary_obligation_ids=("OB-code",), seed_paths=(".env.example",))
+    obligation = CoverageObligation(obligation_id="OB-code", origin="test", subject="configuration",
+                                    required_evidence_categories=("implementation",), scope=(".env.example",))
+    session = make_session(ScriptedGateway([]), assignment=assignment, execute_tool=execute,
+                           obligations=(obligation,),
+                           pr_changed_files=(".env.example",), tool_schemas=[{"name": "read_pr_diff"}])
+    session.bind_investigation_handler(lambda _request: {"accepted": True}, lambda: (), start_scan=True)
+    assert session._scan_remaining() == [{"path": ".env.example", "offset": 1}]
+    args = {"paths": [".env.example"]} if batch else {"path": ".env.example"}
+    session._execute_calls(({"id": "blocked", "name": "read_pr_diff", "arguments": json.dumps(args)},))
+    assert not session._scan_remaining()
+    session._reserve_deep_review()
+    assert session._scan_outcome["status"] == "partial"
+    assert session._scan_outcome["policy_blocked_paths"] == [".env.example"]
+    assert session._scan_progress() == (0, 0)
+    assert all(x.disposition.value == "pending" for x in session.obligation_assessments.assessments())
+
+
+def test_initial_session_checkpoints_before_expiry():
+    now = [10.]
+
+    def execute(tool, args):
+        now[0] = 103.
+        return {"tool": tool, "status": "ok", "result": {"content": "contents:a.py"}}
+
+    gateway = ScriptedGateway([
+        tool_call_response("read_file", {"path": "a.py"}),
+        checkpoint_response(inspected=["a.py"], unresolved=["OB-tests"]),
+    ])
+    session = make_session(gateway, execute_tool=execute, lease=SessionLease(RunPhase.INITIAL, 110.),
+                           clock=lambda: now[0], tool_schemas=[{"name": "read_file"}])
+    result = session.explore()
+    assert result.finalization_diagnostics[-1]["reason"] == "initial-time-reserve"
+    assert not result.degraded
+
+
+def test_scan_reserves_half_the_lease_and_keeps_unread_cursor():
+    now = [10.]
+    session = make_session(ScriptedGateway([]), lease=SessionLease(RunPhase.INITIAL, 110.),
+                           clock=lambda: now[0], tool_schemas=[{"name": "read_pr_diff"}])
+    session.bind_investigation_handler(lambda _request: {"accepted": True}, lambda: (), start_scan=True)
+    now[0] = 59.
+    session._reserve_deep_review()
+    assert session._scan_pending()
+    now[0] = 60.
+    session._reserve_deep_review()
+    assert not session._scan_pending()
+    assert session._scan_outcome["status"] == "partial"
+    assert session._scan_outcome["next_diff_reads"] == session._scan_remaining()
+
+
+def test_scan_counts_only_diff_lines_delivered_in_the_tool_result():
+    session = make_session(ScriptedGateway([]), tool_schemas=[{"name": "read_pr_diff"}],
+                           pr_changed_files=("a.py",))
+    session.bind_investigation_handler(lambda _request: {"accepted": True}, lambda: (), start_scan=True)
+    session._tool_activity_call_names["diff"] = "read_pr_diff"
+    session._add_tool_result("diff", {
+        "path": "a.py", "status": "ok", "content": "+line\n" * 100,
+        "range": {"offset": 1, "lines": 100, "has_more": False, "truncated": False},
+    }, max_bytes=450)
+
+    delivered = json.loads(session.conversation.events[-1]["content"])
+    assert delivered["range"]["has_more"]
+    assert session._scan_remaining() == [{"path": "a.py", "offset": delivered["range"]["lines"] + 1}]
+    assert session._bounded_reconstruction_checkpoint()["diff_scan"]["next_diff_reads"] == session._scan_remaining()
+
+
+def test_investigation_revision_repair_uses_last_receipt_not_latest_ledger_state():
+    session = make_session(ScriptedGateway([]))
+    applied = []
+
+    def update(request):
+        applied.append(request.get("revision"))
+        return {"accepted": True, "investigation_id": "I1", "revision": len(applied)}
+
+    session.bind_investigation_handler(update, lambda: ())
+    session._apply_investigation_update({"question": "Can the caller retry?"})
+    for fields in ({"revision": 2}, {}, {"revision": 1}, {"revision": 9}):
+        session._apply_investigation_update({"investigation_id": "I1", **fields})
+    assert applied == [None, 1, 2, 1, 9]
+
+
+def test_checkpoint_applies_investigation_updates_independently():
+    session = make_session(ScriptedGateway([]), tool_schemas=[{"name": "read_file"}])
+    applied = []
+
+    def update(arguments):
+        if arguments.get("question") == "Read everything":
+            return {"accepted": False, "code": "missing_open_fields", "fields": ["affected_paths"]}
+        applied.append(arguments)
+        return {"accepted": True, "investigation_id": "I1", "revision": 1}
+
+    session.bind_investigation_handler(update, lambda: ())
+    good = {"question": "Can the caller retry?", "affected_paths": ["a.py"], "next_action": "Read caller"}
+    checkpoint = checkpoint_response(inspected=[], unresolved=["O1", "O2"])
+    body = {**json.loads(checkpoint.content), "investigation_updates": [{"question": "Read everything"}, good]}
+    assert session._checkpoint_from_text(json.dumps(body)) is not None
+    assert applied == [good]
+    reply = session.conversation.events[-1]["content"]
+    assert "missing_open_fields" in reply and '"I1"' in reply
+    assert session._checkpoint_from_text('{"investigation_updates": [') is None
+    assert applied == [good]
 
 
 def test_checkpoint_receipt_explains_a_rejected_candidate_correction():
@@ -6604,7 +7053,7 @@ def test_checkpoint_disposition_is_explicit_in_cumulative_prompt(
     else:
         assert required == {
             "unresolved", "obligation_updates", "candidate_updates",
-            "new_candidates", "unknowns", "proposed_next_actions",
+            "new_candidates", "unknowns",
         }
 
 
@@ -6977,10 +7426,10 @@ def test_epoch_compaction_runs_only_after_compact_resume_checkpoint_validates():
     ]
     assert len(continuation) == 1
     assert records[0].id in continuation[0]["content"]
-    assert '"proposed_next_actions"' in continuation[0]["content"]
+    assert '"proposed_next_actions"' not in continuation[0]["content"]
 
 
-def test_later_controller_feedback_expires_checkpoint_todos():
+def test_later_controller_feedback_does_not_repeat_legacy_checkpoint_actions():
     session = make_session(ScriptedGateway([]))
     session.latest_checkpoint = replace(
         session.latest_checkpoint,
@@ -6990,7 +7439,7 @@ def test_later_controller_feedback_expires_checkpoint_todos():
     session.apply_coverage_feedback(("OB-tests",))
 
     message = session.conversation.events[-1]["content"]
-    assert "previous checkpoint proposed_next_actions have expired" in message
+    assert "proposed_next_actions" not in message
     assert "Read an unrelated historical file." not in message
 
 
@@ -8124,7 +8573,7 @@ def test_checkpoint_request_includes_compact_schema_contract():
     assert "Use the controller C# handles" in checkpoint_request
     assert "working_summary: <=2000 characters" in checkpoint_request
     assert "completed_steps: <=12 items, <=500 characters/item" in checkpoint_request
-    assert "obligation_updates.next_actions: <=8 items, <=300 characters/item" in checkpoint_request
+    assert "obligation_updates.next_actions" not in checkpoint_request
     assert "one update per target" in checkpoint_request
     assert "empty update arrays mean no change" in checkpoint_request
     assert "(previous assessed_paths + new assessed_paths) minus explicit omitted_paths" in checkpoint_request
@@ -8167,30 +8616,20 @@ def test_malformed_checkpoint_is_repaired_before_projection():
     assert gateway.requests[2].messages_contain("Repair the previous checkpoint")
 
 
-@pytest.mark.parametrize("invalid_actions", ([], ["OB-code"], ["O1"]))
-def test_unresolved_checkpoint_repairs_missing_concrete_next_action(invalid_actions):
-    incomplete = checkpoint_response(
+@pytest.mark.parametrize("legacy_actions", ([], ["OB-code"], ["O1"]))
+def test_unresolved_checkpoint_accepts_no_investigation_or_action_list(legacy_actions):
+    checkpoint = checkpoint_response(
         inspected=[], unresolved=["OB-code", "OB-tests"],
-        proposed_next_actions=invalid_actions,
+        proposed_next_actions=legacy_actions,
     )
-    repaired = checkpoint_response(
-        inspected=[], unresolved=["OB-code", "OB-tests"],
-        proposed_next_actions=[
-            "Trace the changed producer into its downstream consumer.",
-        ],
-    )
-    gateway = ScriptedGateway([incomplete, repaired])
+    gateway = ScriptedGateway([checkpoint])
 
     result = make_session(gateway).request_checkpoint("controller-request")
 
-    assert result.degraded is False
-    assert len(gateway.requests) == 2
-    assert result.checkpoint.proposed_next_actions == (
-        "Trace the changed producer into its downstream consumer.",
-    )
-    assert gateway.requests[1].messages_contain(
-        "Unresolved obligations require at least one concrete proposed_next_actions"
-    )
+    assert not result.degraded
+    assert len(gateway.requests) == 1
+    assert result.checkpoint.proposed_next_actions == ()
+    assert "proposed_next_actions" not in gateway.requests[0].response_schema["properties"]
 
 
 def test_exploration_reasoning_json_is_not_admitted_or_candidate_signaled():
@@ -8311,6 +8750,57 @@ def test_actual_result_growth_is_deferred_and_replayed_without_execution_or_budg
     assert executed == ["read_file"]
     assert session.budget.snapshot().tool_calls == tools_spent
     assert session.budget.snapshot().tool_rejections == 0
+
+
+@pytest.mark.parametrize("location,degraded", [("a.py:4", False), ("a.py:5", True)])
+def test_missing_claim_only_reconciled_by_matching_admitted_correction(location, degraded):
+    gateway = ScriptedGateway([])
+    session = make_session(gateway)
+    record = seed_successful_tool_exchange(session, call_id="proof", path="a.py", content="contents:a.py")
+    draft = json.loads(candidate_checkpoint_response(["original"]).text)["new_candidates"][0]
+    draft.pop("candidate_id")
+    draft["supporting_evidence_ids"] = [record.id]
+    claim = draft.pop("claim")
+    initial = checkpoint_response(inspected=["a.py"], unresolved=["OB-tests"], new_candidates=[draft])
+    corrected = {**draft, "claim": claim, "affected_location": location}
+    repaired = checkpoint_response(inspected=["a.py"], unresolved=["OB-tests"], new_candidates=[corrected])
+    gateway.responses.extend([initial, repaired, repaired])
+    result = session.explore()
+    assert result.degraded is degraded
+    assert len(session.candidate_findings) == 1
+
+
+def test_malformed_checkpoint_salvages_intact_draft_before_memory_repair():
+    gateway = ScriptedGateway([])
+    session = make_session(gateway)
+    record = seed_successful_tool_exchange(session, call_id="proof", path="a.py", content="contents:a.py")
+    draft = json.loads(candidate_checkpoint_response(["original"]).text)["new_candidates"][0]
+    del draft["candidate_id"]
+    draft["supporting_evidence_ids"] = [record.id]
+    malformed = '{"unresolved":["unfinished", "working_summary":"broken","candidate_updates":[],"new_candidates":' + json.dumps([draft]) + '}'
+    gateway.responses.extend([invalid_response(malformed), checkpoint_response(
+        inspected=["a.py"], unresolved=["OB-tests"], new_candidates=[], candidate_updates=[],
+    )])
+    result = session.request_checkpoint("checkpoint-retention-reserve")
+    assert not result.degraded
+    assert len(result.checkpoint.candidate_finding_ids) == 1
+    assert result.finalization_diagnostics[-1]["repair_parse"] == "valid"
+    assert "Already retained" in gateway.requests[-1].messages
+
+
+@pytest.mark.parametrize("tail", [
+    ',"candidate_updates":[{"candidate_id":"C1","status":"withdrawn"}]}',
+    ',"new_candidates":[{"claim":"another draft"}]}',
+    ',"candidate_updates":[',
+])
+def test_broken_checkpoint_with_ambiguous_candidate_state_stays_degraded(tail):
+    broken = '{"unresolved":["unfinished","new_candidates":[{"claim":"first draft"}]' + tail
+    gateway = ScriptedGateway([
+        invalid_response(broken), checkpoint_response(inspected=[], unresolved=["OB-code", "OB-tests"]),
+    ])
+    result = make_session(gateway).request_checkpoint("checkpoint-retention-reserve")
+    assert result.degraded
+    assert result.finalization_diagnostics[-1]["unidentified_candidate_shapes"] == 1
 
 
 def test_unrecoverable_candidate_text_is_reported_as_retention_unknown():
@@ -8661,7 +9151,7 @@ def test_followup_source_reminder_only_suggests_available_external_tools(tools, 
         evidence=session.evidence_store.snapshot(), eligible=lambda *_: True,
     ).accepted
     assignment = json.loads(session.conversation.events[0]["content"].split("\n", 1)[1])
-    session.apply_coverage_feedback(["OB-tests"])
+    session.apply_coverage_feedback(["OB-tests"], "Check the upstream input contract.")
 
     feedback = session.conversation.events[-1]["content"]
     scope = session._current_continuation_scope()
@@ -9455,7 +9945,7 @@ def test_model_cannot_remove_a_deterministic_mandatory_gap():
     result = make_session(gateway).explore()
 
     assert set(result.checkpoint.unknowns) == {"OB-code", "OB-tests"}
-    assert result.checkpoint.proposed_next_actions == result.checkpoint.unknowns
+    assert result.checkpoint.proposed_next_actions == ()
 
 
 def test_unscoped_obligation_requires_matching_evidence_category():

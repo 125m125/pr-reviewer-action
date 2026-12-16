@@ -27,6 +27,7 @@ class Investigation:
     source_key: tuple[str, ...] = ()
     parent_investigation_id: str | None = None
     boundary_crossings: tuple[BoundaryCrossing, ...] = ()
+    disposition: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ class InvestigationLedger:
         self, owner: str, investigation_id: str, revision: int, *,
         next_action: str | None = None, evidence_ids: tuple[str, ...] = (),
         status: str | None = None, conclusion: str | None = None,
+        disposition: str | None = None,
         boundary_crossings: tuple[BoundaryCrossing, ...] = (),
         supporting_paths: tuple[str, ...] = (),
     ) -> Investigation:
@@ -118,12 +120,13 @@ class InvestigationLedger:
             current = self.get(investigation_id)
             if current.owner_assignment_id != owner:
                 raise ValueError("Only the investigation owner may update it")
-            disposition = status if status is not None else current.status
-            if disposition not in {"open", "answered", "blocked", "exhausted"}:
+            status = status if status is not None else current.status
+            if status not in {"open", "answered", "blocked", "exhausted"}:
                 raise ValueError("Unknown investigation status")
             updated = replace(
-                current, status=disposition,
-                next_action=("" if disposition == "answered" else
+                current, status=status,
+                disposition=current.disposition if disposition is None else disposition,
+                next_action=("" if status == "answered" else
                              current.next_action if next_action is None else next_action),
                 evidence_ids=tuple(dict.fromkeys((*current.evidence_ids, *evidence_ids))),
                 conclusion=current.conclusion if conclusion is None else conclusion,
@@ -134,7 +137,7 @@ class InvestigationLedger:
                 return current
             if current.revision != revision:
                 raise ValueError("Stale investigation revision")
-            if (current.status in {"blocked", "exhausted"} and disposition == "open"
+            if (current.status in {"blocked", "exhausted"} and status == "open"
                     and not set(updated.evidence_ids).difference(current.evidence_ids)
                     and not _new_read_route(current, updated)):
                 raise ValueError("Reopening an exhausted or blocked question requires new evidence or a new readable source path")

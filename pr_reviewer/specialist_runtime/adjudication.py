@@ -116,6 +116,7 @@ class AcceptedFinding:
 class CandidateVerificationRequest:
     candidate: CandidateFinding
     reason: str
+    question: str = ""
 
 
 class ReviewOrientationTopic(str, Enum):
@@ -299,8 +300,11 @@ def _exact_changed_location(
 
 def _added_diff_lines_by_path(
     records: Iterable[EvidenceRecord],
-) -> dict[str, frozenset[int]]:
-    """Return controller-observed added RIGHT-side lines from retained diffs."""
+    snapshot: EvidenceSnapshot | None = None,
+) -> Mapping[str, frozenset[int]]:
+    """Prefer the immutable PR diff. Legacy callers may only have retained diffs."""
+    if snapshot is not None and snapshot.added_lines is not None:
+        return snapshot.added_lines
     mutable: dict[str, set[int]] = {}
     hunk = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
     for record in records:
@@ -699,7 +703,7 @@ def consolidate_candidates(
         if evidence_snapshot is not None
         else {}
     )
-    added_diff_lines = _added_diff_lines_by_path(records.values())
+    added_diff_lines = _added_diff_lines_by_path(records.values(), evidence_snapshot)
     valid_ids = (
         {
             record.id for record in records.values()
@@ -774,6 +778,20 @@ def consolidate_candidates(
             else ("candidate", str(index), candidate.candidate_id)
         )
         grouped.setdefault(key, []).append(candidate)
+
+    # A symbol or obligation identifies shared context, not a common fix.
+    # Preserve stable fingerprints for unambiguous groups. Split collisions
+    # before choosing a representative or pooling evidence and severity.
+    for key, values in tuple(grouped.items()):
+        if len(values) < 2:
+            continue
+        by_defect: dict[str, list[CandidateFinding]] = {}
+        for candidate in values:
+            by_defect.setdefault(_deduplication_key(candidate), []).append(candidate)
+        if len(by_defect) > 1:
+            del grouped[key]
+            for defect, reports in by_defect.items():
+                grouped[("root", key[1], f"{key[2]}:{defect}", key[3])] = reports
 
     consolidated: list[CandidateFinding] = []
     dispositions: list[CandidateDisposition] = []
@@ -890,7 +908,7 @@ def merge_evidence_options(finding: AcceptedFinding, records: Mapping[str, Evide
     return tuple(item for item in finding.supporting_evidence_ids
                  if item not in finding.contradicting_evidence_ids
                  and (record := records.get(item)) is not None
-                 and record.is_usable_for_coverage and not record.truncated and record.content.strip())
+                 and record.has_intact_excerpt)
 
 
 def merge_rejection(
@@ -900,15 +918,18 @@ def merge_rejection(
 ) -> str | None:
     if target is None or source.candidate_id == target.candidate_id:
         return "target-not-independently-kept"
-    if source.affected_file == target.affected_file:
-        return None if _merge_compatible(_candidate_from_accepted(source), _candidate_from_accepted(target), added_lines) else (
-            "same-file-lacks-shared-root-evidence-or-confirmed-line"
-        )
+    same_file = source.affected_file == target.affected_file
+    if same_file:
+        if source.deduplication_key == target.deduplication_key:
+            return None
+        if not _merge_compatible(_candidate_from_accepted(source), _candidate_from_accepted(target), added_lines):
+            return "same-file-lacks-shared-root-evidence-or-confirmed-line"
+    scope = "same-file" if same_file else "cross-file"
     if not basis:
-        return "cross-file-same-fix-and-two-citations-required"
+        return f"{scope}-same-fix-and-two-citations-required"
     if (basis["source_evidence_id"] not in merge_evidence_options(source, records)
             or basis["target_evidence_id"] not in merge_evidence_options(target, records)):
-        return "cross-file-citation-not-eligible-for-its-finding"
+        return f"{scope}-citation-not-eligible-for-its-finding"
     return None
 
 
@@ -1121,6 +1142,7 @@ def _candidate_from_accepted(value: AcceptedFinding | CandidateFinding) -> Candi
 def _authorize(
     value: AcceptedFinding | CandidateFinding,
     *,
+    added_diff_lines: Mapping[str, frozenset[int]],
     records: Mapping[str, EvidenceRecord],
     obligations: Mapping[str, CoverageObligation],
     changed_files: tuple[str, ...],
@@ -1137,7 +1159,6 @@ def _authorize(
         return None, "missing-changed-causal-file"
     if not _identity_text(candidate.claim) or not _identity_text(candidate.causal_chain):
         return None, "missing-required-finding-detail"
-    added_diff_lines = _added_diff_lines_by_path(records.values())
     if affected_file in added_diff_lines:
         line = _best_confirmed_line(
             (line,), confirmed=added_diff_lines[affected_file], preferred=line,
@@ -1208,7 +1229,7 @@ def _authorize(
         record for record in (*supporting, *contradictions)
         if record.id in cited_ids
     )
-    if any(not record.content.strip() or record.truncated for record in cited_records):
+    if any(not record.has_intact_excerpt for record in cited_records):
         consequence_support_reason = "consequence-not-supported"
     if consequence_support_reason:
         return None, consequence_support_reason
@@ -1253,9 +1274,11 @@ def candidate_authorization_reason(
 ) -> str:
     """Run the final authority gate early and return its rejection reason."""
     obligation_map, changed = _controller_state(obligations, changed_files)
-    records = {record.id: record for record in _snapshot(evidence).records}
+    evidence_snapshot = _snapshot(evidence)
+    records = {record.id: record for record in evidence_snapshot.records}
     _accepted, reason = _authorize(
         candidate,
+        added_diff_lines=_added_diff_lines_by_path(records.values(), evidence_snapshot),
         records=records,
         obligations=obligation_map,
         changed_files=changed,
@@ -1429,8 +1452,9 @@ def merge_accepted_findings(
     """A dedup-only pass cannot reject, promote, or rewrite a finding."""
     accepted = {item.candidate_id: item for item in review.accepted}
     dispositions = {item.candidate_id: item for item in review.dispositions}
-    records = {record.id: record for record in _snapshot(evidence).records}
-    added_lines = _added_diff_lines_by_path(records.values())
+    evidence_snapshot = _snapshot(evidence)
+    records = {record.id: record for record in evidence_snapshot.records}
+    added_lines = _added_diff_lines_by_path(records.values(), evidence_snapshot)
     rows = _decision_rows(proposals)
     merge_sources = {str(row.get("candidate_id", "")) for row in rows if row.get("action") == "merge"}
     original = dict(accepted)
@@ -1457,7 +1481,7 @@ def merge_accepted_findings(
             if candidate_id == source_id or (disposition.action == "merge" and disposition.target_id == source_id):
                 dispositions[candidate_id] = CandidateDisposition(
                     candidate_id, "merge", "cross-batch-duplicate", target_id,
-                    merge_basis=(basis if cross_file and candidate_id == source_id else disposition.merge_basis),
+                    merge_basis=(basis if basis and candidate_id == source_id else disposition.merge_basis),
                 )
     return replace(review, accepted=tuple(accepted[key] for key in sorted(accepted)),
                    dispositions=tuple(dispositions[key] for key in sorted(dispositions)))
@@ -1475,7 +1499,7 @@ def adjudicate_candidates(
     obligation_map, changed = _controller_state(obligations, changed_files)
     evidence_snapshot = _snapshot(evidence)
     records = {record.id: record for record in evidence_snapshot.records}
-    added_diff_lines = _added_diff_lines_by_path(records.values())
+    added_diff_lines = _added_diff_lines_by_path(records.values(), evidence_snapshot)
     candidate_by_id: dict[str, CandidateFinding] = {}
     duplicate_ids: set[str] = set()
     for value in candidates:
@@ -1549,6 +1573,7 @@ def adjudicate_candidates(
             continue
         authorized, reason = _authorize(
             candidate,
+            added_diff_lines=added_diff_lines,
             records=records,
             obligations=obligation_map,
             changed_files=changed,
@@ -1587,7 +1612,7 @@ def adjudicate_candidates(
             valid_sources.append(source)
             dispositions[source.candidate_id] = CandidateDisposition(
                 source.candidate_id, "merge", "merged", target_id,
-                merge_basis=basis if source.affected_file != target.affected_file else None,
+                merge_basis=basis or None,
             )
         if valid_sources:
             accepted[target_id] = _merge_findings(
@@ -1647,6 +1672,7 @@ def _revalidated_findings(
     obligation_map, changed = _controller_state(obligations, changed_files)
     evidence_snapshot = _snapshot(evidence)
     records = {record.id: record for record in evidence_snapshot.records}
+    added_diff_lines = _added_diff_lines_by_path(records.values(), evidence_snapshot)
     accepted: list[AcceptedFinding] = []
     verification: list[CandidateVerificationRequest] = []
     for value in values:
@@ -1655,6 +1681,7 @@ def _revalidated_findings(
             continue
         authorized, reason = _authorize(
             value,
+            added_diff_lines=added_diff_lines,
             records=records,
             obligations=obligation_map,
             changed_files=changed,
@@ -2190,9 +2217,25 @@ def build_review_handoff(
     )
 
 
+def concise_finding_text(value: object, limit: int = _NOTE_VALUE_LIMIT) -> str:
+    """Keep complete sentences where possible and make omitted text visible."""
+    text = " ".join(_unicode(value).split())
+    if len(text) <= limit:
+        return text
+    prefix = text[:limit - 1]
+    ends = [m.end() for m in re.finditer(r'[.!?](?=\s)', prefix)]
+    if ends and ends[-1] >= limit // 2:
+        return prefix[:ends[-1]] + "…"
+    return (prefix.rpartition(" ")[0] or prefix).rstrip(" ,;:") + "…"
+
+
 def _quoted(value: object, *, limit: int = _NOTE_VALUE_LIMIT) -> str:
     single_line = " ".join(_unicode(value).split())[:limit]
     return "<code>" + html.escape(single_line, quote=True) + "</code>"
+
+
+def _finding_text(value: object) -> str:
+    return "<code>" + html.escape(concise_finding_text(value), quote=True) + "</code>"
 
 
 def _valid_line(value: object) -> int | None:
@@ -2227,7 +2270,7 @@ def _verification_note(
     obligation_ids = tuple(
         item for item in candidate.related_obligation_ids if item in obligations
     )
-    if not obligation_ids:
+    if not obligation_ids and not candidate.investigation_lead_id:
         return None
     file, line, state = _exact_changed_location(
         candidate.affected_location,
@@ -2246,7 +2289,7 @@ def _verification_note(
         + "\n\n**Why human input is needed:** " + _quoted(
             "The critic could not evaluate this candidate. It remains unverified; "
             "this is not an explicit critic decision about the reported issue."
-            if request.reason == "critic-unavailable" else request.reason
+            if request.reason == "critic-unavailable" else request.question or request.reason
         )
     )
     if evidence_ids:
@@ -2759,21 +2802,21 @@ def _finding_note(
     supporting_lines = _human_evidence_lines(finding.supporting_citations)
     contradicting_lines = _human_evidence_lines(finding.contradicting_citations)
     consequence_lines = [
-        "- " + _quoted(item)
+        "- " + _finding_text(item)
         for item in (
             finding.user_visible_consequences
             or (finding.user_visible_consequence,)
         )
     ]
     validation_lines = [
-        "- " + _quoted(item)
+        "- " + _finding_text(item)
         for item in (finding.manual_validations or (finding.manual_validation,))
     ]
     markdown = (
         f"### {finding.severity.title()} finding\n\n"
-        "**Claim:** " + _quoted(finding.claim)
+        "**Claim:** " + _finding_text(finding.claim)
         + "\n\n**User-visible consequence:**\n" + "\n".join(consequence_lines)
-        + "\n\n**Causal chain:** " + _quoted(finding.causal_chain)
+        + "\n\n**Causal chain:** " + _finding_text(finding.causal_chain)
         + "\n\n**Evidence checked:**\n"
         + "\n".join(supporting_lines)
         + (
@@ -2795,7 +2838,7 @@ def _finding_note(
         start_line = remediation.start_line
         note_line = remediation.end_line
     elif remediation is not None and remediation.kind == "guidance":
-        markdown += "\n\n**Suggested approach:** " + _quoted(remediation.guidance)
+        markdown += "\n\n**Suggested approach:** " + _finding_text(remediation.guidance)
     return ReviewNote(
         kind=ReviewNoteKind.FINDING,
         fingerprint=finding.root_cause_fingerprint,
