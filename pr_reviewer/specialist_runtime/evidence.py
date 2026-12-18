@@ -170,6 +170,17 @@ def _retained_file_range(
     tool: str, result: Mapping[str, Any], *, truncated: bool,
 ) -> dict | None:
     """Keep executor coordinates, never derive file positions from source prose."""
+    if tool == "inspect_dependency" and not truncated and not result.get("truncated"):
+        payload = result.get("result")
+        if not isinstance(payload, Mapping) or payload.get("operation") != "read":
+            return None
+        rows = payload.get("lines")
+        end = payload.get("next_line")
+        if (type(end) is int and isinstance(rows, list) and rows and end > len(rows)
+                and all(isinstance(row, Mapping) and row.get("line") == end - len(rows) + i
+                        and isinstance(row.get("text"), str) for i, row in enumerate(rows))):
+            return {"offset": end - len(rows), "lines": len(rows), "next_offset": end, "has_more": True}
+        return None
     if tool not in {"read_file", "read_remote_file", "read_pr_diff"}:
         return None
     payload = result.get("result", result)
@@ -380,6 +391,8 @@ class EvidenceRecord:
             return False
         if not self.truncated:
             return True
+        if self.tool == "inspect_dependency" and self.source_range:
+            return self.source_range.get("has_more") is True
         if self.tool == "read_pr_diff" and self.source_range:
             page = self.source_range
             start = page.get("offset")

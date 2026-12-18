@@ -4139,6 +4139,35 @@ def test_stalled_scan_hands_off_accepted_question_with_retained_diff(tmp_path):
     assert attempt["assignment_id"] != attempt["prior_owner_assignment_id"]
 
 
+def test_scheduler_consolidates_duplicate_and_administrative_work_before_resume(tmp_path):
+    sessions = []
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        session = _InvestigationResumeSession(assignment, evidence_store, obligations, expected_session_id)
+        session.questions = ("Can callers retry?", "Can the caller replay?", "Was the receipt recorded?")
+        sessions.append(session)
+        return session
+
+    def negotiate(request):
+        state = request.context["negotiation_state"]
+        if "I2" in state.eligible_investigation_ids:
+            return {"kind": "merge", "target": "I2", "action_revision": 1,
+                    "merge_into": "I1", "reason": "Same retry path and check."}
+        if "I3" in state.eligible_investigation_ids:
+            return {"kind": "dismiss", "target": "I3", "action_revision": 1,
+                    "reason": "Only asks about a tool receipt."}
+        return {"kind": "resume", "target": "I1", "action_revision": 2, "reason": "Check caller."}
+
+    result = _controller(tmp_path, session_factory=factory, negotiator=negotiate).run(_inputs(tmp_path))
+    records = result.artifact["investigations"]
+    assert [row["investigation_id"] for row in records["attempts"]] == ["I1"]
+    assert records["attempts"][0]["action_revision"] == 2
+    _, duplicate, admin = records["investigations"]
+    assert duplicate["status"] == "merged" and duplicate["merged_into"] == "I1"
+    assert admin["status"] == "dismissed" and "receipt" in admin["scheduler_reason"]
+    assert len(sessions) == 1 and sessions[0].calls == 2
+
+
 def test_negotiator_failure_uses_live_budget_fallback_resume(tmp_path):
     sessions = []
 

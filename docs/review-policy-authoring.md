@@ -40,7 +40,17 @@ If a scan pauses early, the controller first resumes that specialist with the sc
 
 During the scan, specialists can open and answer a question in one update. Scan checkpoints may leave untouched obligations pending, including when the session compacts. This grants no coverage credit. After the scan, normal obligation accounting resumes. The runtime keeps blocked or exhausted questions open until deep-review tools are available. A different specialist can take an actionable investigation with the relevant retained evidence.
 
-Both `finish_scan` and checkpoints accept up to eight pending changes in `investigation_updates`. Each uses the same arguments as `update_investigation`. The specialist can mark a conclusion as `no_defect`, `suspected_defect`, or `confirmed_defect`. Suspected and confirmed defects stay open for verification and reporting. An admitted candidate linked by `investigation_id` resolves that work. Normal attempt and review budgets still apply.
+Both `finish_scan` and checkpoints accept up to eight pending changes in `investigation_updates`. Each uses the same arguments as `update_investigation`. The checkpoint field `unresolved` lists obligation handles. If the specialist puts a structured open question there with a changed path and next action, the controller attempts to register it through the same validation and duplicate checks. Free text alone creates no scheduled work.
+
+Specialists can also open questions inside `propose_obligation_resolution` or a checkpoint's individual `obligation_updates` entries. These nested `investigation_updates` take a `question`, a `next_action`, and an owned changed `path`. The current obligation supplies the target. A single assessed path can supply the path. Nested and top-level entries share the checkpoint's eight-update budget. Edit existing investigations at the top level or through `update_investigation`. Focused coverage corrections cannot create new work.
+
+When a checkpoint contains rejected investigation updates, the specialist gets one focused repair attempt if budget permits. Accepted siblings remain recorded. Failed edits leave the prior investigation state intact, and failed opens create no scheduler work. A brief notice travels with continuation memory. These failures alone do not degrade the review.
+
+The specialist can mark a conclusion as `no_defect`, `suspected_defect`, or `confirmed_defect`. Suspected and confirmed defects stay open for verification and reporting. An admitted candidate linked by `investigation_id` resolves that work. Normal attempt and review budgets still apply.
+
+During the initial diff scan, recording questions counts as progress. During deep review, opening more questions or rewording an assessment alone cannot reset the no-progress check. Specialists should investigate software behavior and keep administrative notes in working memory.
+
+The scheduler can `merge` equivalent open questions owned by one assignment or `dismiss` work that is administrative, already settled or no longer actionable. A merge keeps the survivor's next check and combines evidence, conclusions, paths, obligation links and boundary information. Both decisions retain a reason in the investigation history and leave coverage unchanged. Delegations, candidate verification, controller-required checks and suspected or confirmed defects remain protected.
 
 Specialists submit supported defects through `report_candidate` during deep review or `new_candidates` at a checkpoint. Link applicable obligations using local handles. When a consulted investigation has no matching local obligation, the lead itself provides the link. A rejected candidate can also be retried with empty `related_targets` for the same claim and location if no obligation applies. Neither route grants coverage credit or relaxes evidence requirements.
 
@@ -67,7 +77,14 @@ two owners; multiple languages can be one coherent owner. Shared contracts do
 not need an extra specialist by default. When no component owns a changed
 contract path, its configured `contract_change_owner` owns that change.
 Unmatched changed files enter one `repository-remainder` owner and remain
-visible as missing ownership configuration.
+visible as missing ownership configuration. The planner can divide that work
+among specialists using exact paths or literal directories, including directories
+outside the planner's abbreviated list. Each group claims
+the remaining matches in order. A final `["<remaining>"]` group can collect
+leftovers. Above 160 files the planner sees a sample, but the controller
+expands groups against every unowned changed path. It keeps one assignment
+if a group is empty, the partition is incomplete, or a proposed check spans
+groups. Configured components retain their ownership.
 
 A boundary activates when a changed path matches `contract_paths` or explicit
 `endpoint_paths`; configured relationships alone are orientation. Local checks

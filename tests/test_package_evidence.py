@@ -12,7 +12,8 @@ def test_npm_lookup_is_field_selective_and_reads_only_requested_text():
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
         for path, body in {
             "package/package.json": '{"name":"@demo/widget","version":"1.2.3","exports":{"huge":"do-not-return"}}',
-            "package/lib/widget.d.ts": "\nexport declare class Widget {}\n",
+            "package/lib/widget.d.ts": "// surface\nexport declare class Widget {}\n",
+            "package/lib/long.js": "x" * 1001 + "\nsecond",
         }.items():
             contents = body.encode()
             info = tarfile.TarInfo(path)
@@ -43,6 +44,17 @@ def test_npm_lookup_is_field_selective_and_reads_only_requested_text():
     assert read("find", pattern="widget.d.ts")["paths"] == ["lib/widget.d.ts"]
     assert read("grep", pattern="**/*.d.ts", query="class Widget")["matches"][0]["line"] == 2
     assert read("read", path="lib/widget.d.ts", start_line=2)["lines"][0]["text"].startswith("export")
+    from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+
+    for path, intact in [("lib/widget.d.ts", True), ("lib/long.js", False)]:
+        page = read("read", path=path, limit=1)
+        assert page["truncated"]
+        record = EvidenceStore().add_tool_result(
+            session_id="s", tool="inspect_dependency", arguments={"path": path, "operation": "read"},
+            result={"status": "ok", "result": page}, category="tool-result",
+        )
+        assert record.truncated
+        assert record.has_intact_excerpt is intact
     assert calls == ["metadata", "archive"]
     with pytest.raises(ValueError):
         read("read", path="../package.json")

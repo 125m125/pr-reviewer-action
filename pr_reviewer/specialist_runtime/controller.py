@@ -3088,7 +3088,6 @@ class ReviewController:
                   inputs.config.max_total_tool_calls)
         can_split = (
             any(base.id in assignment.obligation_ids for assignment in plan.assignments)
-            and len(base.scope) <= 160
             and not base.integrated_recipe_ids and not base.evidence_requirements
             and set(base.seed_hints).issubset(base.scope)
         )
@@ -3389,6 +3388,11 @@ class ReviewController:
                     code = "ownership"
                     if current.owner_assignment_id != owner:
                         raise ValueError("Only the investigation owner may update it")
+                    if current.status in {"merged", "dismissed"}:
+                        return {"accepted": False, "code": "retired_investigation",
+                                "investigation_id": investigation_id, "status": current.status,
+                                "reason": current.scheduler_reason, "merged_into": current.merged_into,
+                                "retryable": False}
                     delegation = state.delegated_investigations.get(investigation_id)
                     if delegation is not None and delegation[1].id == owner:
                         raise ValueError("The investigation is queued for delegation")
@@ -3444,7 +3448,9 @@ class ReviewController:
                     current = state.investigations.by_source(source_key)
                     if current is not None:
                         return {"accepted": True, "investigation_id": current.investigation_id,
-                                "revision": current.revision, "status": current.status, "duplicate": True}
+                                "revision": current.revision, "status": current.status, "duplicate": True,
+                                **({"merged_into": current.merged_into} if current.merged_into else {}),
+                                **({"reason": current.scheduler_reason} if current.scheduler_reason else {})}
 
                 code, fields = "invalid_crossing", ["boundary_crossings"]
                 crossings = self._investigation_crossings(
@@ -4853,6 +4859,8 @@ class ReviewController:
             finished = next((item for item in reversed(attempts) if item.outcome != "executing"), None)
             status = {
                 "answered": InvestigationLeadStatus.RESOLVED_NO_ISSUE,
+                "merged": InvestigationLeadStatus.DROPPED,
+                "dismissed": InvestigationLeadStatus.DROPPED,
                 "blocked": InvestigationLeadStatus.BLOCKED,
                 "exhausted": InvestigationLeadStatus.BLOCKED,
                 "open": InvestigationLeadStatus.OPEN,
@@ -4871,7 +4879,7 @@ class ReviewController:
             state.investigation_leads[lead_id] = replace(
                 base, affected_paths=record.affected_paths, supporting_paths=record.supporting_paths,
                 evidence_ids=record.evidence_ids, next_action=record.next_action,
-                status=status, resolution_reason=record.conclusion,
+                status=status, resolution_reason=record.scheduler_reason or record.conclusion,
                 candidate_ids=candidate_ids or base.candidate_ids,
                 assigned_session_id=session_id or None, attempt_count=len(attempts),
                 investigation_id=record.investigation_id,
@@ -5578,6 +5586,27 @@ class ReviewController:
                 **({"investigation_id": action.investigation_id, "action_revision": action.action_revision}
                    if action.investigation_id else {}),
             })
+            if action.kind in {"merge", "dismiss"}:
+                try:
+                    with state.admission_lock:
+                        if any(i in state.delegated_investigations or i in state.research_drafts
+                               for i in (action.investigation_id, action.merge_into) if i):
+                            raise ValueError("Reserved investigations cannot be retired")
+                        retired = state.investigations.consolidate(
+                            action.investigation_id, action.action_revision, action.reason,
+                            merge_into=action.merge_into, target_revision=action.target_revision,
+                        )
+                    self._project_investigation_leads(state)
+                    state.journal.emit("negotiation_action_applied", {
+                        "kind": action.kind, "outcome": retired.status,
+                        "investigation_id": retired.investigation_id, "merge_into": retired.merged_into,
+                        "reason": retired.scheduler_reason,
+                    })
+                except ValueError as exc:
+                    state.journal.emit("investigation_schedule_rejected", {
+                        "investigation_id": action.investigation_id, "reason": _bounded_error(exc),
+                    })
+                continue
             if action.kind == "record_unknown":
                 if action.investigation_id:
                     try:
@@ -9079,6 +9108,12 @@ class ReviewController:
                 if not actions:
                     break
                 followups = self._followup_assignments(state, actions)
+                if all(action.kind in {"merge", "dismiss"} for action in actions):
+                    if before_investigations == state.investigations.snapshot().investigations:
+                        break
+                    # The next decision must see the survivor's new revision.
+                    # No exploration or coverage reconciliation occurred.
+                    continue
                 question_targets = {
                     (action.session_id or self._session_identity(state, followups[0]), obligation_id): action.question
                     for action in actions if followups and action.question

@@ -184,10 +184,12 @@ _CONSEQUENCE_SUPPORT_SCHEMA: dict[str, Any] = {
 
 _LOCATION_HINT = (
     "Prefer exact changed path:line using a relevant added line on the new side of the diff. "
+    "For an omission, a changed example or caller that exposes the issue is a valid anchor. "
+    "Explain where the underlying gap is. "
     "If no line is defensible, submit the full candidate with the file path alone. Never guess."
 )
 _CANDIDATE_DRAFT_PROPERTIES: dict[str, Any] = {
-    "claim": {"type": "string"},
+    "claim": {"type": "string", "description": "Reader-facing defect only. Keep internal candidate IDs, investigation links and submission notes out of the text."},
     "affected_location": {"type": "string", "description": _LOCATION_HINT},
     "causal_chain": {"type": "string", "description": "Explain cause and effect in two or three short sentences. Keep evidence IDs in citation fields."},
     "severity": {
@@ -285,6 +287,20 @@ _DEFECT_SYNTHESIS_REPAIR_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_OBLIGATION_QUESTIONS = {
+    "type": "array", "maxItems": 8,
+    "description": (
+        "Open concrete questions for this target. Gaps in reason alone cannot be scheduled. "
+        "Give an owned changed path, or omit path if exactly one path was assessed."
+    ),
+    "items": {
+        "type": "object", "additionalProperties": False,
+        "properties": {key: {"type": "string"} for key in ("question", "path", "next_action")},
+        "required": ["question", "next_action"],
+    },
+}
+
+
 _OBLIGATION_LOCAL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     {
         "name": "explain_obligation",
@@ -321,7 +337,7 @@ _OBLIGATION_LOCAL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "even if you found a defect. Use not_applicable when cited evidence "
             "shows the triggering changes do not affect this interaction. "
             "An unchanged participant alone is not enough. If unsure, use unresolved "
-            "and name the one missing fact. "
+            "and record the missing fact and next check in investigation_updates. "
             "Do not keep coverage partial pending a code fix or passing tests."
         ),
         "parameters": {"type": "object", "properties": {
@@ -358,6 +374,7 @@ _OBLIGATION_LOCAL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             },
             "evidence_ids": {"type": "array", "items": {"type": "string"}},
             "defect_assessment": _DEFECT_ASSESSMENT_SCHEMA,
+            "investigation_updates": _OBLIGATION_QUESTIONS,
         }, "required": [
             "target", "disposition", "reason", "evidence_ids",
             "assessed_paths", "omitted_paths", "defect_assessment",
@@ -505,7 +522,9 @@ _DELEGATION_TOOL_SCHEMA = {
 _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
     "name": "update_investigation",
     "description": (
-        "Keep a concrete review question across checkpoints or hand it to the scheduler. "
+        "Track an unresolved question about changed behavior with a feasible evidence check. "
+        "Update its ID instead of opening a paraphrase. Receipts, wording, duplicate handling and "
+        "retries belong in working memory, never in a new investigation. "
         'Open with {"question":"How are retries handled?","path":"path/from/diff",'
         '"next_action":"Check the caller on timeout."}. Use targets to link assigned obligations when relevant. '
         'Update with {"investigation_id":"I1","revision":1,"status":"answered","conclusion":"Observed behavior"}. '
@@ -547,15 +566,25 @@ _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
     },
 }
 _INVESTIGATION_GUIDANCE = (
+    "Anchor reports in your assigned changes. In deep review, trace relevant callers, "
+    "implementations and tests across component boundaries, including unchanged files. "
     "Scan the assigned diff for changed behavior and connections before committing to a deep dive. "
     "Use update_investigation for concrete questions that need to survive a checkpoint or handoff. "
     "Usually pursue one question at a time and link shared evidence where it applies. "
+    "Before opening work, reuse an existing question about the same failure. In deep review, "
+    "gather evidence or resolve questions between planning turns. Do not schedule work about "
+    "tool receipts, candidate wording, duplicate IDs or the scheduler itself. If no readable "
+    "route remains, record the blocker once and move on. "
+    "If answering one question uncovers another failure, trace its effect on the change. "
+    "Report it or open a separate investigation even when the original question is settled. "
+    "Verify the real contract behind a mock before relying on its behavior. "
     "For answers indicating a defect, set disposition to suspected_defect or confirmed_defect. "
     "To dismiss a concrete concern as no_defect, explain what evidence rules out the failure. "
     "Intent, unfinished work, documentation or passing tests alone may leave the scenario open. "
     "If the premise is unverified, name the missing fact and next check or blocker. "
     "Report supported findings with their investigation_id when deep-review tools are available. "
-    "Use propose_obligation_resolution separately for coverage."
+    "Use propose_obligation_resolution for coverage. Put actionable gaps in investigation_updates, "
+    "including gaps found while resolving obligations."
 )
 _FINISH_SCAN_SCHEMA: dict[str, Any] = {
     "name": "finish_scan",
@@ -633,6 +662,7 @@ _CHECKPOINT_SCHEMA: dict[str, Any] = {
             "items": {"type": "string", "maxLength": 256},
         },
         "unresolved": {
+            "description": "Unresolved obligation handles only, e.g. O1. Put questions in investigation_updates.",
             "type": "array", "maxItems": 40,
             "items": {"type": "string", "maxLength": 256},
         },
@@ -706,6 +736,7 @@ _CHECKPOINT_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "maxLength": 16},
+                    "investigation_updates": _OBLIGATION_QUESTIONS,
                     "disposition": {"type": "string", "enum": [
                         "covered", "partially_covered", "not_applicable",
                         "exhausted", "blocked", "unresolved",
@@ -961,7 +992,7 @@ def _checkpoint_shape_instruction(schema: dict[str, Any]) -> str:
     properties = schema.get("properties", {})
     fields = [(name, properties[name]) for name in (
         "working_summary", "completed_steps", "hypotheses", "unknowns",
-        "new_candidates", "obligation_updates",
+        "new_candidates", "obligation_updates", "investigation_updates",
     ) if name in properties] + [
         ("obligation_updates." + key, value)
         for key, value in properties.get("obligation_updates", {}).get("items", {}).get("properties", {}).items()
@@ -1214,6 +1245,20 @@ def _same_draft_retry(previous: Mapping[str, Any], current: Mapping[str, Any]) -
             and similar(previous.get("user_visible_consequence"), current.get("user_visible_consequence")))
 
 
+def _normalize_candidate_claim(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Prefer a full claim, then a description, then a short title. Keep raw draft IDs."""
+    aliases = ("claim", "description", "title")
+    if not any(key in value for key in aliases[1:]):
+        return value
+    if any(key in value and not isinstance(value[key], str) for key in aliases):
+        return value
+    result = dict(value)
+    result["claim"] = next((value[k] for k in aliases if value.get(k, "").strip()), "")
+    result.pop("description", None)
+    result.pop("title", None)
+    return result
+
+
 def _candidate_retention_id(value: Mapping[str, Any]) -> str:
     """Identify a draft even when the model leaves handle allocation to us."""
     return str(value.get("candidate_id") or "").strip() or (
@@ -1323,7 +1368,7 @@ def _candidate_retention_signal(text: str) -> _CandidateRetentionSignal:
                 candidate_id = _candidate_retention_id(value)
                 if candidate_id:
                     candidate_ids.append(candidate_id)
-                    if not str(value.get("claim") or "").strip():
+                    if not str(_normalize_candidate_claim(value).get("claim") or "").strip():
                         if repair_key := _claim_repair_key(value):
                             missing_claims.append((candidate_id, repair_key))
                         else:
@@ -1878,6 +1923,8 @@ class SpecialistSession:
         self._last_checkpoint_validation_error = ""
         self._last_checkpoint_rejections: tuple[_CheckpointChangeRejection, ...] = ()
         self._last_checkpoint_evidence_receipts: tuple[dict[str, object], ...] = ()
+        self._pending_investigation_repairs: list[dict[str, Any]] = []
+        self._investigation_drop_note = ""
         self._last_valid_checkpoint: SessionCheckpoint | None = None
         self._obligation_local_tool_calls = 0
         self._obligation_rejection_counts: dict[tuple[str, str, int], int] = {}
@@ -2240,7 +2287,8 @@ class SpecialistSession:
             self._finish_scan_only = True
             self.conversation.add_user(
                 "All assigned diff ranges have been delivered. Call finish_scan alone now with "
-                "status complete. Include a short reason if you recorded no questions. "
+                "status complete. Include remaining questions in investigation_updates or a short reason "
+                "if you recorded no questions. "
                 "Continue investigating with the full tools on the next turn."
             )
             return True
@@ -2301,6 +2349,8 @@ class SpecialistSession:
                 "Prioritize behavior changes and open questions as you go. The controller reserves half the "
                 "available time, turns and tools for deeper review and may end the scan early. "
                 "Do not retry policy_blocked_paths. Their coverage stays incomplete. "
+                "Before finishing even a partial scan, submit each remaining concrete question in "
+                "investigation_updates. Questions mentioned only in reason cannot be scheduled. "
                 "If the full scan would consume the budget needed for deep review, report partial and explain why."
             ),
             "remaining_path_count": len(remaining) + len(self._scan_blocked), "next_diff_reads": remaining[:12],
@@ -2309,7 +2359,9 @@ class SpecialistSession:
 
     _DEEP_REVIEW_GUIDANCE = (
         "Deep-review tools are available now. Revisit open questions using relevant unchanged source, "
-        "callers, tests, manifests or permitted documentation. Try the relevant tool before declaring "
+        "callers, tests and manifests even outside your assigned component. If a material external contract "
+        "remains unclear after a failed lookup, use web_search when available to locate permitted documentation. "
+        "Try the relevant tool before declaring "
         "a source unavailable. Verify suspected defects from the scan, including answered questions, "
         "and submit each supported defect with report_candidate. An investigation answer alone does "
         "not submit a finding."
@@ -2366,6 +2418,8 @@ class SpecialistSession:
             {
                 "investigation_id": record.investigation_id, "revision": record.revision,
                 "question": record.question[:240], "status": record.status,
+                **({"merged_into": record.merged_into} if record.merged_into else {}),
+                **({"scheduler_reason": record.scheduler_reason} if record.scheduler_reason else {}),
                 **({"disposition": record.disposition} if record.disposition else {}),
                 "next_action": record.next_action[:240], "conclusion": record.conclusion[:240],
                 "evidence_ids": record.evidence_ids[-4:],
@@ -2738,6 +2792,7 @@ class SpecialistSession:
         obligation_item = json.loads(json.dumps(
             _CHECKPOINT_SCHEMA["properties"]["obligation_updates"]["items"],
         ))
+        obligation_item["properties"].pop("investigation_updates", None)
         obligation_targets = sorted({
             item.target for item in rejections if item.kind == "obligation"
         })
@@ -3030,7 +3085,10 @@ class SpecialistSession:
             + self._checkpoint_obligation_contract()
             + (" Record all remaining actionable questions and pending changes in investigation_updates, "
                "including work mentioned only in your summary. "
-               "Use the same arguments as update_investigation. Open with question, path and next_action. "
+               'Use unresolved for obligation handles only. For each material gap in an obligation reason, '
+               'open a question under that obligation or at checkpoint level. Include '
+               '"investigation_updates":[{"question":"<specific uncertainty>","path":"<owned changed path>",'
+               '"next_action":"<next check>"}]. '
                "Include conclusion for answered, blocked or exhausted. Previously acknowledged changes are retained."
                if self._investigation_handler is not None else "")
             + _CHECKPOINT_WORKING_MEMORY_INSTRUCTION
@@ -3303,7 +3361,7 @@ class SpecialistSession:
         # Freeze accepted ledgers before handing control to a fallible callback.
         # This excludes conversation history and partially parsed responses.
         self._snapshot()
-        if (purpose == "checkpoint-change-correction"
+        if (purpose in {"checkpoint-change-correction", "checkpoint-investigation-correction"}
                 and self.lease.phase is not RunPhase.FINALIZATION
                 and self.budget.remaining_model_turns() <= 1):
             raise BudgetExhausted("final accounting model turn reserved")
@@ -3785,6 +3843,7 @@ class SpecialistSession:
                 self.latest_checkpoint = checkpoint
                 self._last_valid_checkpoint = checkpoint
                 self._checkpoint_state_degraded = False
+                self._repair_checkpoint_investigations()
                 diagnostic = self._record_checkpoint_diagnostic(
                     reason="normal-completion",
                     disposition=CheckpointDisposition.PAUSE,
@@ -3805,7 +3864,16 @@ class SpecialistSession:
                 ))
                 self.state = SessionState.CHECKPOINT
                 return self._snapshot()
+            bookkeeping = not self._scan_pending() and all(
+                call.get("name") in {"update_investigation", "report_investigation_lead",
+                                     "get_obligation_status", "explain_obligation", "propose_obligation_resolution"}
+                for call in turn.tool_calls
+            )
+            if bookkeeping:
+                before = self._review_progress()
             progressed = self._execute_calls(turn.tool_calls)
+            if bookkeeping:
+                progressed = before != self._review_progress()
             if self._review_thread_followup and not self._review_threads.has_pending:
                 self._tool_calls_deferred_for_checkpoint = False
                 self.state = SessionState.CHECKPOINT
@@ -4106,6 +4174,15 @@ class SpecialistSession:
                 if assessment_payload is not None:
                     payload.update(assessment_payload)
                     accepted = accepted or candidate_progress
+                if "investigation_updates" in arguments:
+                    receipts = self._obligation_questions(target, arguments)
+                    payload["investigation_receipts"] = receipts
+                    accepted = accepted or any(r.get("accepted") and not r.get("duplicate") for r in receipts)
+                elif assessment_result == "needs_followup" and self._investigation_handler:
+                    payload["investigation_hint"] = (
+                        "A lead summary alone does not schedule research. Use update_investigation "
+                        "with question, path and next_action if this gap is still untracked."
+                    )
         except KeyError:
             payload = {"accepted": False, "target": target, "reason": "unknown target"}
             accepted = False
@@ -4319,6 +4396,24 @@ class SpecialistSession:
             } if moved_to_affected or moved_to_supporting else {}),
         })
         return not duplicate
+
+    def _obligation_questions(self, target: str, update: Mapping[str, Any]) -> list[Mapping[str, object]]:
+        """Bind new questions to the assessed obligation without deriving tasks from free text."""
+        entries = update.get("investigation_updates", [])
+        if not isinstance(entries, list) or len(entries) > 8:
+            return [{"accepted": False, "code": "invalid_batch", "reason": "Submit up to eight questions."}]
+        paths = _tool_string_list(update.get("assessed_paths"))
+        receipts = []
+        for item in entries:
+            if not isinstance(item, Mapping) or set(item) - {"question", "path", "next_action"}:
+                receipts.append({"accepted": False, "code": "invalid_update",
+                                 "reason": "Open with question, path and next_action. Edit existing IDs with update_investigation."})
+                continue
+            request = {**item, "targets": [target]}
+            if len(paths) == 1:
+                request.setdefault("path", paths[0])
+            receipts.append(self._apply_investigation_update(request))
+        return receipts
 
     def _process_defect_assessment(
         self,
@@ -4536,9 +4631,13 @@ class SpecialistSession:
         added = self.evidence_store.added_lines
         if added is not None and added.get(path) and line not in added[path]:
             receipt["anchor_hint"] = (
-                f"Full candidate retained. If verified, call repair_candidate_line now with target {next_target} "
+                "Full candidate retained. A changed example or caller can expose an omission in nearby "
+                "unchanged code or docs. Anchor only if the connection is direct. "
+                f"If verified, call repair_candidate_line now with target {next_target} "
                 "and added_line, or supply added_line in an active checkpoint update. Otherwise leave it active."
             )
+            if len(added[path]) <= 16:
+                receipt["added_lines"] = sorted(added[path])
         return receipt, True
 
     def _candidate_rejection(
@@ -4609,6 +4708,15 @@ class SpecialistSession:
             and record.has_intact_excerpt
         ][:12]
         hints = self._candidate_repair_hints(reason)
+        location_error = reason.startswith("missing-changed-causal-file")
+        if location_error and candidate:
+            path, _, _ = _candidate_path(candidate.get("affected_location"))
+            if path in (self._pr_changed_files or ()) and path not in self.changed_files:
+                hints.insert(0, (
+                    "This file changed in the PR but is outside your assignment. Removing the line will "
+                    "not help. Keep the draft for handoff. Only anchor to an owned change if it directly "
+                    "causes the defect. Never relocate the finding merely to pass validation."
+                ))
         if lead and self._rejected_drafts[lead].get("repeated_check"):
             hints.insert(0, (
                 "The same proof check failed again. Change the evidence or fix the specific field before "
@@ -4618,13 +4726,19 @@ class SpecialistSession:
             ))
         targets = [target for item in self._assigned_obligation_ids()
                    if (target := self.obligation_assessments.canonical_target(item))]
-        if lead:
+        if lead and not location_error:
             hints.append("If none applies, retry the same claim and location with related_targets: [].")
         for value in preferred:
             evidence_id = _resolve_retained_evidence_id(value, retained)
             if evidence_id is not None:
                 record = retained[evidence_id]
                 if not record.has_intact_excerpt:
+                    if record.tool == "read_file" and record.source_path and record.truncated:
+                        hints.append(
+                            f"Re-read {record.source_path} with read_file, offset at the relevant first line "
+                            "and a small limit covering the premise. Use include_line_numbers for anchors. "
+                            "Cite the new ID only after checking the returned lines."
+                        )
                     hints.append(
                         f"{record.id} is {'truncated' if record.truncated else 'empty'}: "
                         "retrieve a narrower complete excerpt for the essential premise before resubmitting. "
@@ -5640,6 +5754,14 @@ class SpecialistSession:
                     "evidence_id": record.id,
                     "status": record.status,
                     "content": record.content,
+                    **({"proof_hint": (
+                        "Incomplete package excerpt. Use inspect_dependency read with the matched path, "
+                        "start_line and a short limit. For clipped minified lines, seek a readable "
+                        "source or type declaration. Cite only complete excerpts."
+                        if record.tool == "inspect_dependency" else
+                        "Incomplete excerpt. Narrow the query or range and cite the new ID for proof."
+                    )}
+                       if record.truncated and not record.has_intact_excerpt else {}),
                     **({'selection': record.selection, 'truncated': record.truncated}
                        if record.selection is not None else {}),
                     **({'navigation': payload['navigation']}
@@ -6465,6 +6587,9 @@ class SpecialistSession:
             else:
                 correction_parse = "unavailable"
             correction_error = " | ".join(dict.fromkeys(correction_errors))[:300]
+        if checkpoint is not None and self._pending_investigation_repairs:
+            self.latest_checkpoint = checkpoint
+            self._repair_checkpoint_investigations(allow_repair=allow_repair)
         if checkpoint is not None and evidence_receipts:
             unique_receipts = tuple({
                 json.dumps(item, sort_keys=True): item
@@ -6612,19 +6737,28 @@ class SpecialistSession:
         self.state = SessionState.CHECKPOINT
         return self._snapshot(degraded=fallback_projection or retention_unknown)
 
+    def _review_progress(self) -> tuple:
+        # A new question is useful planning during the scan. During exploration
+        # only an outcome or real coverage/candidate change advances the review.
+        return (
+            tuple(sorted(self._candidate_statuses.items())),
+            tuple((a.target, a.disposition.value, sorted(a.assessed_paths), sorted(a.evidence_ids))
+                  for a in self.obligation_assessments.assessments()),
+            tuple((item.investigation_id, item.status, item.disposition)
+                  for item in (self._investigation_view() if self._investigation_view else ())
+                  if item.status != "open" or item.disposition),
+        )
+
     def _checkpoint_progress_fingerprint(self, checkpoint: SessionCheckpoint) -> str:
         """Fingerprint controller-visible progress, excluding reworded memory prose."""
         payload = {
-            "candidate_statuses": sorted(self._candidate_statuses.items()),
+            "review_progress": self._review_progress(),
             "candidate_ids": sorted(checkpoint.candidate_finding_ids),
-            "assessments": [
-                str(item) for item in self.obligation_assessments.assessments()
-            ],
             "evidence_ids": sorted(checkpoint.evidence_ids),
             "diff_scan": self._scan_progress() if self._scan_pending() else self._scan_outcome,
             "investigations": [
                 (item.investigation_id, item.status, item.evidence_ids, item.boundary_crossings)
-                for item in (self._investigation_view() if self._investigation_view else ())
+                for item in (self._investigation_view() if self._investigation_view and self._scan_pending() else ())
             ],
             "historical_assessments": [
                 (row["target"], row["assessment"]) for row in self._review_threads.assessments
@@ -6724,6 +6858,75 @@ class SpecialistSession:
         self._candidate_statuses = candidate_statuses
         return tuple(rejections)
 
+    def _repair_checkpoint_investigations(self, *, allow_repair: bool = True) -> None:
+        """One optional delta repair. Never replay a successful sibling or the checkpoint."""
+        failed, self._pending_investigation_repairs = self._pending_investigation_repairs, []
+        if not failed:
+            return
+        # A malformed batch without individual identities can only be noted.
+        failed.sort(key=lambda item: not item["update"])
+        pending = {i: item for i, item in enumerate(failed, 1)}
+        batch = [item for item in failed[:8] if item["update"]]
+        if batch and allow_repair and self._investigation_handler and not self._review_thread_followup:
+            schema = {
+                "type": "object", "additionalProperties": False, "required": ["repairs"],
+                "properties": {"repairs": {"type": "array", "maxItems": len(batch), "items": {
+                    "type": "object", "additionalProperties": False, "required": ["index", "update"],
+                    "properties": {
+                        "index": {"type": "integer", "minimum": 1, "maximum": len(batch)},
+                        "update": _CHECKPOINT_SCHEMA["properties"]["investigation_updates"]["items"],
+                    },
+                }}},
+            }
+            self.conversation.add_user(
+                "Checkpoint retained. Repair only these rejected investigation updates. Keep the same question "
+                "or investigation ID. Omit uncertain repairs. Return {\"repairs\":[{\"index\":1,\"update\":{...}}]} "
+                "using update_investigation arguments. Do not repeat the checkpoint.\n"
+                + json.dumps([{"index": i, **row} for i, row in enumerate(batch, 1)], sort_keys=True)
+            )
+            try:
+                turn = self._request(
+                    tools_enabled=False, schema=schema, purpose="checkpoint-investigation-correction",
+                    max_output_tokens=self.max_tokens, allow_compaction=False, allow_gateway_fallbacks=False,
+                )
+            except Exception as exc:
+                self._finalization_diagnostics.append({
+                    "kind": "investigation_repair_unavailable", "reason": format_callback_error(exc, limit=200),
+                })
+            else:
+                self.conversation.add_assistant_turn(reasoning=turn.reasoning, content=turn.content, calls=())
+                raw = {} if turn.tool_calls else (_json_object(turn.content) or {})
+                repairs = raw.get("repairs")
+                seen = set()
+                for row in repairs[:len(batch)] if isinstance(repairs, list) else ():
+                    if not isinstance(row, dict) or not isinstance(row.get("update"), dict):
+                        continue
+                    index, update = row.get("index"), row["update"]
+                    if type(index) is not int or not 1 <= index <= len(batch) or index in seen:
+                        continue
+                    seen.add(index)
+                    original = pending[index]["update"]
+                    if ("list_after" in update or update.get("investigation_id") != original.get("investigation_id")
+                            or (not original.get("investigation_id") and original.get("question")
+                                and update.get("question") != original["question"])):
+                        continue
+                    if "targets" in original:
+                        update.setdefault("targets", original["targets"])
+                    receipt = self._apply_investigation_update(update)
+                    if receipt.get("accepted"):
+                        pending.pop(index)
+                    self.conversation.add_user("Investigation repair receipt: " + json.dumps(receipt, sort_keys=True))
+        if pending:
+            reasons = sorted({str(item["code"])[:50] for item in pending.values()})
+            examples = [str(x["update"].get("investigation_id") or x["update"].get("path") or "")[:90]
+                        for x in pending.values()]
+            examples = list(dict.fromkeys(filter(None, examples)))[:3]
+            self._investigation_drop_note = (
+                f"{len(pending)} investigation update(s) skipped ({', '.join(reasons[:4] + examples)}). "
+                "Prior accepted state stands. Do not create work about these receipts."
+            )
+            self.conversation.add_user(self._investigation_drop_note)
+
     def _checkpoint_from_text(
         self,
         text: str,
@@ -6787,7 +6990,26 @@ class SpecialistSession:
             ):
                 evidence_ids.append(record.id)
         evidence_ids = list(dict.fromkeys(evidence_ids))
-        unresolved = _strings(raw.get("unresolved"))
+        # Some specialists put entire open questions where obligation handles belong.
+        # Preserve the coverage declaration separately and never infer work from prose.
+        unresolved = []
+        misplaced = []
+        for value in raw["unresolved"]:
+            if isinstance(value, str):
+                unresolved.append(value.strip())
+            elif isinstance(value, dict):
+                target = value.get("obligation_target")
+                if isinstance(target, str):
+                    unresolved.append(target.strip())
+                if (value.get("question") and value.get("next_action")
+                        and (value.get("path") or value.get("affected_paths"))
+                        and not {"investigation_id", "list_after", "disposition", "conclusion"} & value.keys()
+                        and value.get("status", "open") == "open"):
+                    entry = dict(value)
+                    entry.pop("obligation_target", None)
+                    if isinstance(target, str) and target.strip():
+                        entry.setdefault("targets", [target.strip()])
+                    misplaced.append(entry)
         unresolved_targets = {
             target for value in unresolved
             if (target := self.obligation_assessments.canonical_target(value))
@@ -7030,8 +7252,37 @@ class SpecialistSession:
         self._current_gaps = self._derive_current_gaps()
         self._last_checkpoint_rejections = tuple(rejections)
         self._last_checkpoint_evidence_receipts = tuple(evidence_receipts)
-        if "investigation_updates" in raw and allowed_obligation_targets is None:
-            receipts = self._investigation_batch(raw["investigation_updates"])
+        if allowed_obligation_targets is None:
+            submitted = raw.get("investigation_updates", [])
+            receipts = self._investigation_batch(submitted)
+            originals = list(submitted) if isinstance(submitted, list) and len(submitted) <= 8 else [None]
+            for update, _ in prepared_obligation_updates:
+                if "investigation_updates" not in update:
+                    continue
+                entries = update["investigation_updates"]
+                if isinstance(entries, list) and len(receipts) + len(entries) > 8:
+                    originals.append(None)
+                    receipts.append({"accepted": False, "code": "invalid_batch",
+                                     "reason": "Up to eight investigation updates across the checkpoint. Submit remaining questions separately."})
+                    continue
+                receipts.extend(self._obligation_questions(update["target"], update))
+                if isinstance(entries, list):
+                    originals.extend({**item, "targets": [update["target"]]} if isinstance(item, dict)
+                                     else None for item in entries)
+                else:
+                    originals.append(None)
+            # The unresolved list can hold more than one batch. The controller
+            # deduplicates opens by owner, question and affected paths.
+            for entry in misplaced[:_CHECKPOINT_SCHEMA["properties"]["unresolved"]["maxItems"]]:
+                originals.append(entry)
+                receipts.append(self._apply_investigation_update(entry))
+            self._pending_investigation_repairs = [
+                {"update": item if isinstance(item, dict) and receipt.get("retryable", True) else {},
+                 "code": receipt.get("code", "invalid"),
+                 "reason": str(receipt.get("reason", ""))[:240]}
+                for item, receipt in zip(originals, receipts)
+                if not receipt.get("accepted")
+            ]
             if receipts:
                 self.conversation.add_user("Checkpoint investigation receipts: " + json.dumps(receipts, sort_keys=True))
         evidence_ids = list(dict.fromkeys(evidence_ids))
@@ -7183,16 +7434,15 @@ class SpecialistSession:
                 )
             producer = retained[producer_id].source_path
             consumer = retained[consumer_id].source_path
-            if not producer:
-                return None, self._proof_rejection(
-                    f"{kind}.producer_evidence_id",
-                    f"evidence {producer_id} has no retained source path",
-                )
-            if not consumer:
-                return None, self._proof_rejection(
-                    f"{kind}.consumer_evidence_id",
-                    f"evidence {consumer_id} has no retained source path",
-                )
+            for role, eid, path in (("producer", producer_id, producer), ("consumer", consumer_id, consumer)):
+                if not path:
+                    return None, self._proof_rejection(
+                        f"{kind}.{role}_evidence_id",
+                        f"evidence {eid} has no retained source path. A grep result only locates matches. "
+                        f"Use read_file on the {role} file and cite the new ID in supporting_evidence_ids "
+                        f"and {role}_evidence_id. If tools are disabled, use an existing single-file excerpt "
+                        "or leave the draft for verification.",
+                    )
             fields.extend((
                 ("producer", producer), ("consumer", consumer),
                 ("outcome", _bounded_text(
@@ -7257,6 +7507,7 @@ class SpecialistSession:
         # Keep the original draft identity used by checkpoint retention even
         # when accepting the field name shown by earlier checkpoint prompts.
         candidate_id = _candidate_retention_id(value)
+        value = _normalize_candidate_claim(value)
         if "user_visible_consequence" not in value and isinstance(value.get("consequence"), str):
             value = dict(value)
             value["user_visible_consequence"] = value.pop("consequence")
@@ -9102,6 +9353,7 @@ class SpecialistSession:
         return {
             **({"review_thread_state": self._review_threads.state()} if self._review_threads.threads else {}),
             **self._investigation_checkpoint_context(),
+            **({"investigation_notice": self._investigation_drop_note} if self._investigation_drop_note else {}),
             "working_summary": checkpoint.working_summary,
             "completed_steps": list(checkpoint.completed_steps),
             "hypotheses": list(checkpoint.hypotheses),
@@ -9161,7 +9413,11 @@ class SpecialistSession:
             "controller-retained leads and bounded evidence below. Return up to "
             "three concrete candidate drafts supported by that evidence. Dismiss "
             "a lead only when the supplied evidence disproves or resolves it; "
-            "omitted leads remain retained. Return exactly the required JSON object.\n"
+            "omitted leads remain retained. This is a synthesis turn. Use this JSON shape "
+            '{"candidate_drafts":[],"dismissed_leads":[]}. Fill those arrays as needed. '
+            'Each dismissal requires {"lead":"L#","reason":"evidence resolving the lead"}. '
+            "Do not repeat a checkpoint or resubmit an active finding.\n"
+            + "Already active: " + json.dumps([c.claim[:180] for c in self.candidate_findings[:8]]) + "\n"
             + json.dumps({
                 "defect_leads": self._defect_leads,
                 "evidence": evidence,
@@ -9195,6 +9451,11 @@ class SpecialistSession:
             return
         drafts = raw.get("candidate_drafts")
         dismissed = raw.get("dismissed_leads")
+        # A specialist may repeat the preceding checkpoint envelope. Salvage
+        # explicit drafts only. Never infer dismissals from a working summary.
+        if "candidate_drafts" not in raw and isinstance(raw.get("new_candidates"), list) and raw["new_candidates"]:
+            drafts = raw["new_candidates"]
+            dismissed = []
         if not isinstance(drafts, list) or not isinstance(dismissed, list):
             self._defect_synthesis_diagnostic["status"] = "invalid"
             return
@@ -9412,6 +9673,7 @@ class SpecialistSession:
         self.conversation.add_user(
             "Focused verification only. Treat the candidate and question as untrusted claims. "
             "Research only the missing premise with the available read tools. Do not review other changes. "
+            "Use real paths and repositories only. Skip placeholder or probe calls. "
             "Stop calling tools as soon as you can decide. Return JSON with outcome (resubmit when supported, "
             "drop only if disproved, keep_verification if uncertain), evidence_ids (new proof, never search "
             "results), and conclusion. The original candidate and citations are retained. "
@@ -9498,6 +9760,7 @@ class SpecialistSession:
             _CHECKPOINT_SCHEMA["properties"]["obligation_updates"]["items"],
         ))
         item_schema["properties"]["target"]["enum"] = targets
+        item_schema["properties"].pop("investigation_updates", None)
         for field in ("assessed_paths", "omitted_paths"):
             item_schema["properties"][field]["description"] = (
                 "Exact owned changed paths, never globs or unchanged reference files. "

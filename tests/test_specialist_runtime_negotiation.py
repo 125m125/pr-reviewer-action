@@ -79,6 +79,56 @@ def test_negotiator_only_offers_unattempted_durable_questions_for_an_obligation(
     assert (action.investigation_id, action.action_revision) == (sibling.investigation_id, sibling.revision)
 
 
+def test_consolidation_checks_both_revisions_and_keeps_source_evidence():
+    ledger = InvestigationLedger("head")
+    for i, owner in enumerate(("A1", "A1", "A2"), 1):
+        ledger.open(owner, question=f"Question {i}", next_action="Read caller",
+                    affected_paths=("a.py",), evidence_ids=(f"E{i}",),
+                    source_key=("question", str(i)))
+    ledger.update("A1", "I1", 1, conclusion="Partial caller evidence")
+    ledger.update("A1", "I2", 1, conclusion="Partial service evidence")
+    with pytest.raises(ValueError):
+        ledger.consolidate("I1", 2, "stale", merge_into="I2", target_revision=1)
+    with pytest.raises(ValueError):
+        ledger.consolidate("I1", 2, "foreign", merge_into="I3", target_revision=1)
+    assert ledger.get("I1").status == "open"
+    ledger.consolidate("I1", 2, "Same route", merge_into="I2", target_revision=2)
+    survivor = ledger.get("I2")
+    assert survivor.evidence_ids == ("E2", "E1")
+    assert "caller evidence" in survivor.conclusion and "service evidence" in survivor.conclusion
+    assert ledger.eligible(survivor) and not ledger.eligible(ledger.get("I1"))
+    with pytest.raises(ValueError):
+        ledger.update("A1", "I1", 3, status="open")
+    ledger.update("A2", "I3", 1, disposition="suspected_defect")
+    with pytest.raises(ValueError):
+        ledger.consolidate("I3", 2, "administrative")
+
+
+def test_scheduler_only_offers_retirement_for_eligible_specialist_questions():
+    ledger = InvestigationLedger("head")
+    for i, owner in enumerate(("A1", "A1", "A2", "A1"), 1):
+        ledger.open(owner, question=f"Question {i}", next_action="Read caller",
+                    affected_paths=("a.py",), source_key=("question" if i < 4 else "boundary", str(i)))
+    records = ledger.snapshot().investigations
+    leads = tuple(InvestigationLead(
+        item.investigation_id, item.question, item.affected_paths, (), item.next_action,
+        "none", "S1", kind="investigation", investigation_id=item.investigation_id,
+    ) for item in records)
+    state = replace(state_for(covered=("OB1", "OB2"), investigation_leads=leads),
+                    investigations=records, eligible_investigation_ids=frozenset(i.investigation_id for i in records))
+    request = {"kind": "merge", "target": "I1", "action_revision": 1,
+               "merge_into": "I2", "reason": "Same unresolved retry."}
+    action, = validate_compact_negotiation(request, state).actions
+    assert action.target_revision == 1 and action.estimated_turns == 0
+    for bad in ({"merge_into": "I3"}, {"merge_into": "I1"}, {"merge_into": "I4"},
+                {"reason": ""}, {"action_revision": 2}, {"kind": "dismiss"}):
+        with pytest.raises(NegotiationError):
+            validate_compact_negotiation({**request, **bad}, state)
+    with pytest.raises(NegotiationError):
+        validate_compact_negotiation({"kind": "dismiss", "target": "I4",
+                                      "action_revision": 1, "reason": "Skip boundary."}, state)
+
+
 def test_scoped_question_targets_its_own_session_when_an_obligation_is_split():
     ledger = InvestigationLedger("head")
     work = ledger.open("A2", question="Can the second handler replay?", next_action="Read second handler",

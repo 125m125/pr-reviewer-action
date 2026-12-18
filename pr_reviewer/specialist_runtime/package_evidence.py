@@ -301,8 +301,16 @@ class PackageEvidence:
                 row = {"path": relative, "line": number, "text": line[offset:offset + 1000]}
                 if operation == "grep":
                     row["column"] = column + 1
-                if len(rows) >= limit or not append(rows, row):
+                if len(rows) >= limit:
+                    # Preserve whole-file truncation, but identify intact read
+                    # windows separately from clipped lines or a byte cutoff.
+                    if operation == "read" and not result["truncated"]:
+                        result["next_line"] = number
+                        if len(json.dumps(result, ensure_ascii=False).encode()) > max_bytes:
+                            del result["next_line"]
                     result["truncated"] = True
+                    break
+                if not append(rows, row):
                     break
                 if len(line) > 1000:
                     result["truncated"] = True

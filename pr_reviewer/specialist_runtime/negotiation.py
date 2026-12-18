@@ -264,6 +264,8 @@ class NegotiationAction:
     pending_actions: tuple[str, ...] | None = None
     investigation_id: str = ""
     action_revision: int = 0
+    merge_into: str = ""
+    target_revision: int = 0
 
     @property
     def resolution_policy(self) -> str | None:
@@ -466,6 +468,21 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             if actions:
                 admissible.append({**target, "allowed_actions": actions})
         targets = admissible
+    # Apply risk and capability filters before offering any bookkeeping.
+    # Keep actions scoped to visible, unreserved specialist questions.
+    delegated = {item for _, item in state.delegated_investigation_ids}
+    ordinary = {item.investigation_id: item for item in state.investigations
+                if item.can_consolidate and item.investigation_id not in delegated}
+    owners: dict[str, list[dict]] = {}
+    for row in targets:
+        if (item := ordinary.get(row["handle"])) is not None:
+            owners.setdefault(item.owner_assignment_id, []).append(row)
+    for group in owners.values():
+        for row in group:
+            row["allowed_actions"] += ("dismiss",)
+            if len(group) > 1:
+                row["allowed_actions"] += ("merge",)
+                row["merge_group"] = group[0]["handle"]
     open_paths = {
         path for item in obligations for path in item.scope
     } | {
@@ -496,8 +513,15 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
         })
         if len(related_completed) == 6:
             break
+    recent = [
+        {"id": item.investigation_id, "question": item.question[:200], "status": item.status,
+         "result": (item.scheduler_reason or item.conclusion)[:240]}
+        for item in reversed(state.investigations)
+        if item.status != "open" and open_paths.intersection(item.affected_paths)
+    ][:8]
     return {
         "protocol": "choose exactly one action for one target handle",
+        **({"recent_investigation_outcomes": tuple(recent)} if recent else {}),
         "targets": tuple(targets),
         **({"related_completed_checks": tuple(related_completed)} if related_completed else {}),
     }
@@ -1305,6 +1329,33 @@ def validate_compact_negotiation(
         raise NegotiationError(
             "compact proposal must contain kind, target, reason and, for an obligation follow-up, question; not actions"
         )
+    if raw.get("kind") in ("merge", "dismiss"):
+        kind = raw["kind"]
+        allowed = {"kind", "target", "reason", "action_revision"}
+        if kind == "merge":
+            allowed.add("merge_into")
+        if set(raw) - allowed:
+            raise NegotiationError("Unexpected fields in investigation consolidation")
+        targets = {row["handle"]: row for row in compact_negotiation_context(state)["targets"]}
+        handle, reason = raw.get("target"), raw.get("reason")
+        if not isinstance(handle, str) or handle not in targets or kind not in targets[handle]["allowed_actions"]:
+            raise NegotiationError("Select an eligible specialist question")
+        source = targets[handle]
+        if type(raw.get("action_revision")) is not int or raw["action_revision"] != source["action_revision"]:
+            raise NegotiationError("action_revision must match the selected investigation")
+        if not isinstance(reason, str) or not reason.strip():
+            raise NegotiationError("Give a reason for retiring the question")
+        destination = raw.get("merge_into", "")
+        if kind == "merge" and (
+            not isinstance(destination, str) or destination == handle or destination not in targets
+            or targets[destination].get("merge_group") != source["merge_group"]
+        ):
+            raise NegotiationError("merge_into must be a different question in the same merge_group")
+        return NegotiationProposal((NegotiationAction(
+            kind, (), (), 0, " ".join(reason.split())[:500], 0,
+            investigation_id=handle, action_revision=source["action_revision"],
+            merge_into=destination, target_revision=targets[destination]["action_revision"] if destination else 0,
+        ),))
     proposal = validate_negotiation(_compact_raw_to_legacy(raw, state), state)
     action = proposal.actions[0]
     # A model question must not revive the settled branch or a denied source.

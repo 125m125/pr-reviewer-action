@@ -23,7 +23,8 @@ SEARCH_URL = "http://host.docker.internal:8888/search"
 DEPENDENCIES = "dotnet/sdk,dotnet/runtime,dotnet/dotnet-docker,nodejs/node,ruby/ruby,wandb/wandb"
 FULL_RUN_DEPENDENCIES = (
     "cli/go-gh,microsoft/winget-cli,contributor-assistant/github-action,npm/cli,actions/deploy-pages,"
-    "JetBrains/kotlin,devcontainers/images,laravel/framework,anthropics/claude-code,github/docs"
+    "JetBrains/kotlin,devcontainers/images,laravel/framework,anthropics/claude-code,github/docs,python/cpython,"
+    "maplibre/maplibre-gl-js,Textualize/rich,WiseLibs/better-sqlite3"
 )
 IMAGE = "pr-reviewer-action-reviewbench:local"
 DEFAULT_REVIEW_DEADLINE_MINUTES = 120

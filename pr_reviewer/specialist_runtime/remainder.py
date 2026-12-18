@@ -1,5 +1,6 @@
 """Bounded model proposals for the controller-owned repository remainder."""
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hashlib
@@ -16,10 +17,26 @@ class RemainderPlan:
     policy_suggestions: tuple[dict[str, str], ...]
 
 
+def _directory_counts(paths):
+    """Offer bounded, literal prefixes from the complete unowned scope."""
+    counts = Counter()
+    for path in paths:
+        parts = path.split("/")
+        for depth in range(1, min(5, len(parts))):
+            prefix = "/".join(parts[:depth]) + "/"
+            if len(prefix) <= 200:
+                counts[prefix] += 1
+    return dict(counts.most_common(32))
+
+
 def planner_context(facts, remainder_paths, path_owners, components, boundaries, component_roots, *, max_groups):
     changes = {}
     remaining_excerpt_bytes = 24_000
-    for path in remainder_paths[:40]:
+    # Sample across the whole sorted manifest when it cannot be shown in full.
+    sample = remainder_paths
+    if len(remainder_paths) > 160:
+        sample = tuple(remainder_paths[i * (len(remainder_paths) - 1) // 159] for i in range(160))
+    for path in (sample[::4] if len(remainder_paths) > 160 else sample[:40]):
         row = facts.get(path)
         if not isinstance(row, Mapping):
             continue
@@ -36,7 +53,8 @@ def planner_context(facts, remainder_paths, path_owners, components, boundaries,
             changes[path] = selected
             remaining_excerpt_bytes -= size
     return {
-        "remainder_paths": remainder_paths[:160],
+        "remainder_paths": sample,
+        "directory_counts": _directory_counts(remainder_paths) if max_groups > 1 else {},
         "omitted_remainder_path_count": max(0, len(remainder_paths) - 160),
         "paths_without_excerpts": len(remainder_paths) - len(changes),
         "remainder_changes": changes,
@@ -73,6 +91,34 @@ def _scoped_paths(value, allowed_paths):
     return tuple(sorted(set(values)))
 
 
+def _expand_groups(raw_groups, paths, max_groups):
+    if not 2 <= len(raw_groups) <= max_groups:
+        return ()
+    remaining = set(paths)
+    groups = []
+    for index, group in enumerate(raw_groups):
+        selected = set()
+        for selector in _rows(group):
+            if not isinstance(selector, str):
+                return ()
+            if selector in remaining:
+                selected.add(selector)
+            elif selector.endswith("/") and selector.strip("/") and not set(selector[:-1].split("/")) & {"", ".", ".."}:
+                # The prompt lists only the most common directories. Validate
+                # literal prefixes against the full unowned manifest.
+                matches = {path for path in remaining if path.startswith(selector)}
+                if not matches:
+                    return ()
+                selected.update(matches)
+            elif selector == "<remaining>" and index == len(raw_groups) - 1 and len(group) == 1:
+                selected.update(remaining)
+            else:
+                return ()
+        groups.append(tuple(sorted(selected)))
+        remaining.difference_update(selected)
+    return tuple(groups)
+
+
 def refine_remainder(base, proposal, *, change_facts, known_components, component_roots, max_groups):
     """Keep policy obligations authoritative and admit proposals only for exact remainder paths."""
     proposal = proposal if isinstance(proposal, Mapping) else {}
@@ -95,7 +141,7 @@ def refine_remainder(base, proposal, *, change_facts, known_components, componen
         model_checks.append((question, paths, evidence, component))
 
     raw_groups = _rows(proposal.get("groups"))
-    groups = tuple(_scoped_paths(group, allowed_paths) for group in raw_groups[:max_groups])
+    groups = _expand_groups(raw_groups, base.scope, max_groups)
     flattened = tuple(path for group in groups for path in group)
     valid_partition = (
         2 <= len(raw_groups) == len(groups) <= max_groups

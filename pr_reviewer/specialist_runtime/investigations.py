@@ -28,6 +28,15 @@ class Investigation:
     parent_investigation_id: str | None = None
     boundary_crossings: tuple[BoundaryCrossing, ...] = ()
     disposition: str = ""
+    merged_into: str = ""
+    scheduler_reason: str = ""
+
+    @property
+    def can_consolidate(self) -> bool:
+        # Controller-owned checks, escalations and candidate verification
+        # have their own resolution rules.
+        return (self.status == "open" and self.source_key[:1] == ("question",)
+                and not self.disposition and not self.parent_investigation_id)
 
 
 @dataclass(frozen=True)
@@ -120,6 +129,8 @@ class InvestigationLedger:
             current = self.get(investigation_id)
             if current.owner_assignment_id != owner:
                 raise ValueError("Only the investigation owner may update it")
+            if current.status in {"merged", "dismissed"}:
+                raise ValueError("This question was retired by the scheduler")
             status = status if status is not None else current.status
             if status not in {"open", "answered", "blocked", "exhausted"}:
                 raise ValueError("Unknown investigation status")
@@ -142,6 +153,38 @@ class InvestigationLedger:
                     and not _new_read_route(current, updated)):
                 raise ValueError("Reopening an exhausted or blocked question requires new evidence or a new readable source path")
             return self._record(replace(updated, revision=current.revision + 1))
+
+    def consolidate(
+        self, investigation_id: str, revision: int, reason: str, *,
+        merge_into: str = "", target_revision: int = 0,
+    ) -> Investigation:
+        """Retire an open question without closing coverage or starting an attempt."""
+        with self._lock:
+            source = self.get(investigation_id)
+            if (not reason.strip() or not source.can_consolidate
+                    or revision != source.revision or not self.eligible(source)):
+                raise ValueError("Question is stale, protected or no longer eligible")
+            if merge_into:
+                target = self.get(merge_into)
+                if (target == source or target.owner_assignment_id != source.owner_assignment_id
+                        or not target.can_consolidate or not self.eligible(target)
+                        or target.revision != target_revision):
+                    raise ValueError("Merge requires a distinct eligible question of the same owner")
+                def combined(field):
+                    return tuple(dict.fromkeys((*getattr(target, field), *getattr(source, field))))
+
+                self._record(replace(
+                    target, revision=target.revision + 1,
+                    affected_paths=combined("affected_paths"), supporting_paths=combined("supporting_paths"),
+                    evidence_ids=combined("evidence_ids"), obligation_ids=combined("obligation_ids"),
+                    boundary_crossings=combined("boundary_crossings"),
+                    conclusion="\n".join(dict.fromkeys(filter(None, (target.conclusion, source.conclusion)))),
+                ))
+            return self._record(replace(
+                source, revision=source.revision + 1, next_action="",
+                status="merged" if merge_into else "dismissed", merged_into=merge_into,
+                scheduler_reason=reason.strip()[:500],
+            ))
 
     def eligible(self, investigation: Investigation) -> bool:
         with self._lock:

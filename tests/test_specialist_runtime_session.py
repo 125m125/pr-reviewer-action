@@ -824,15 +824,23 @@ def test_candidate_repair_includes_pathless_tests_not_truncated_proof():
     assert [item["evidence_id"] for item in diagnostic["acceptable_evidence"]] == [test.id]
     assert diagnostic["acceptable_evidence"][0]["test_name"] == "test_cursor"
     assert any(pom.id in hint and "truncated" in hint for hint in diagnostic["repair_hints"])
+    assert any("pom.xml" in hint and "offset" in hint for hint in diagnostic["repair_hints"])
 
 
-def test_checkpoint_admits_nested_candidate_drafts_without_shape_repair():
+@pytest.mark.parametrize("field", ["claim", "title", "description"])
+def test_checkpoint_admits_nested_candidate_drafts_without_shape_repair(field):
     session = make_session(ScriptedGateway([]))
     session._execute_calls(({
         "id": "read-nested", "name": "read_file", "arguments": json.dumps({"path": "a.py"}),
     },))
     raw = json.loads(candidate_checkpoint_response(["nested-defect"]).text)
     draft = raw["new_candidates"][0]
+    original_claim = draft.pop("claim")
+    draft[field] = original_claim
+    if field != "title":
+        draft["title"] = "Brief heading"
+    assert not _candidate_retention_signal(json.dumps(raw)).missing_claims
+    assert not _candidate_retention_signal(json.dumps(raw)).unidentified_shapes
     raw["new_candidates"] = []
     raw["obligation_updates"] = [{
         "target": "O1", "disposition": "covered", "reason": "Implementation inspected.",
@@ -842,6 +850,7 @@ def test_checkpoint_admits_nested_candidate_drafts_without_shape_repair():
     }]
     assert session._checkpoint_from_text(json.dumps(raw)) is not None
     assert len(session.candidate_findings) == 1
+    assert session.candidate_findings[0].claim == original_claim
     raw["new_candidates"] = [draft]
     assert session._checkpoint_from_text(json.dumps(raw)) is not None
     assert len(session.candidate_findings) == 1
@@ -1066,6 +1075,8 @@ def test_optional_anchor_repair_preserves_full_candidate(line, expected):
         "manual_validation": "Run the state transition test.",
     })
     assert accepted and "added_line" in feedback["anchor_hint"]
+    assert feedback["added_lines"] == [1, 4]
+    assert "changed example" in feedback["anchor_hint"]
     original, = session.candidate_findings
     response = candidate_update_checkpoint_response(updates=[
         {"candidate_id": "C1", "status": "active", "added_line": line},
@@ -3590,6 +3601,19 @@ def test_followup_defect_lead_survives_memory_and_gets_one_final_synthesis_turn(
     assert result.report["candidate_finding_ids"]
 
 
+def test_synthesis_recovers_checkpoint_drafts_but_does_not_infer_dismissals():
+    gateway = ScriptedGateway([candidate_checkpoint_response(["recovered"])])
+    session = make_session(gateway)
+    session._execute_calls(({
+        "id": "read-synthesis", "name": "read_file", "arguments": json.dumps({"path": "a.py"}),
+    },))
+    session._defect_leads = [{"lead": "L1", "target": "O2", "summary": "Check caller", "evidence_ids": []}]
+    session._synthesize_defect_leads()
+    assert gateway.requests[0].messages_contain("dismissed_leads")
+    assert len(session.candidate_findings) == 1
+    assert session._defect_leads[0]["lead"] == "L1"
+
+
 def test_final_synthesis_repairs_rejected_candidates_once_with_tools_disabled():
     session = make_session(ScriptedGateway([]), model_turns=4)
     record = session.evidence_store.add_tool_result(
@@ -3993,6 +4017,44 @@ def test_tool_and_checkpoint_group_updates_return_identical_validation_feedback(
     assert checkpoint is not None
     assert tool_feedback["accepted"] is False
     assert checkpoint_session._last_checkpoint_rejections[0].reason == tool_feedback["reason"]
+
+
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_obligation_can_open_a_question_with_inferred_target_and_path(checkpoint):
+    session = make_session(ScriptedGateway([]))
+    opened = []
+
+    def handle(request):
+        opened.append(request)
+        return {"accepted": True, "investigation_id": "I1", "revision": 1}
+
+    session.bind_investigation_handler(handle, lambda: ())
+    question = {"question": "Does the real caller accept this?", "next_action": "Read caller"}
+    update = {
+        "target": "O1", "disposition": "unresolved", "reason": "Caller contract is unclear.",
+        "assessed_paths": ["a.py"], "omitted_paths": [], "evidence_ids": [],
+        "investigation_updates": [question, {"investigation_id": "I2", "status": "answered"}],
+    }
+    if checkpoint:
+        body = json.loads(checkpoint_response(inspected=[], unresolved=["O2"]).content)
+        body["obligation_updates"] = [update]
+        assert session._checkpoint_from_text(json.dumps(body)) is not None
+    else:
+        update["defect_assessment"] = {"result": "needs_followup", "summary": "Check caller", "candidate_drafts": []}
+        session._execute_calls(({"id": "question", "name": "propose_obligation_resolution",
+                                 "arguments": json.dumps(update)},))
+    assert opened == [{**question, "path": "a.py", "targets": ["OB-code"]}]
+    receipt = session.conversation.events[-1]["content"]
+    assert "invalid_update" in receipt and "I1" in receipt
+
+
+def test_candidate_repair_distinguishes_changed_but_unowned_location():
+    session = make_session(ScriptedGateway([]), pr_changed_files=("a.py", "other.py"))
+    feedback = session._candidate_rejection_diagnostic(
+        "missing-changed-causal-file", retained={}, lead="",
+        candidate={"affected_location": "other.py:4"},
+    )
+    assert "outside your assignment" in feedback["repair_hints"][0]
 
 
 def test_tool_and_checkpoint_accept_partial_coverage_without_an_investigation():
@@ -6247,6 +6309,32 @@ def test_checkpoint_repairs_each_rejected_candidate_in_a_focused_turn(available_
     assert diagnostic["change_correction_parse"] == "valid"
 
 
+def test_repeated_new_questions_trigger_deep_review_no_progress_checkpoint():
+    from pr_reviewer.specialist_runtime.investigations import InvestigationLedger
+
+    gateway = ScriptedGateway([
+        tool_call_response("update_investigation", {"question": question, "path": "a.py",
+                           "next_action": "Check caller"}, question)
+        for question in ("first", "second")
+    ] + [checkpoint_response(inspected=[], unresolved=["O1", "O2"])])
+    session = make_session(gateway, tool_schemas=[{"name": "read_file"}])
+    ledger = InvestigationLedger("head")
+
+    def submit(request):
+        item = ledger.open("A1", question=request["question"], affected_paths=("a.py",),
+                           next_action=request["next_action"])
+        return {"accepted": True, "investigation_id": item.investigation_id, "revision": 1}
+
+    session.bind_investigation_handler(submit, lambda: ledger.snapshot().investigations)
+    before = session._checkpoint_progress_fingerprint(session.latest_checkpoint)
+    result = session.explore()
+    assert len(ledger.snapshot().investigations) == 2
+    assert result.finalization_diagnostics[0]["reason"] == "no-progress-guard"
+    assert before == session._checkpoint_progress_fingerprint(session.latest_checkpoint)
+    ledger.update("A1", "I1", 1, status="answered", conclusion="Caller handles it.")
+    assert before != session._checkpoint_progress_fingerprint(session.latest_checkpoint)
+
+
 def test_investigation_updates_reappear_after_checkpoint_reconstruction():
     from pr_reviewer.specialist_runtime.investigations import InvestigationLedger
 
@@ -6509,6 +6597,59 @@ def test_investigation_revision_repair_uses_last_receipt_not_latest_ledger_state
     assert applied == [None, 1, 2, 1, 9]
 
 
+@pytest.mark.parametrize("success", [True, False])
+def test_investigation_only_correction_preserves_checkpoint_and_sibling(success):
+    good = {"question": "Can the user retry?", "path": "a.py", "next_action": "Read caller"}
+    bad = {"question": "Can the operation repeat?", "path": "a.py"}
+    initial = checkpoint_response(inspected=[], unresolved=["O1", "O2"],
+                                  investigation_updates=[good, bad], working_summary="Important context")
+    repair = {**bad, "next_action": "Check retry guard"} if success else bad
+    response = replace(initial, text=json.dumps({"repairs": [{"index": 1, "update": repair}]}))
+    gateway = ScriptedGateway([initial, response])
+    session = make_session(gateway, tool_schemas=[{"name": "read_file"}])
+    opened = []
+
+    def handle(request):
+        if not request.get("next_action"):
+            return {"accepted": False, "code": "missing_open_fields", "reason": "Missing next action"}
+        opened.append(request)
+        return {"accepted": True, "investigation_id": f"I{len(opened)}", "revision": 1}
+
+    session.bind_investigation_handler(handle, lambda: ())
+    result = session.request_checkpoint()
+    assert not result.degraded
+    assert result.checkpoint.working_summary == "Important context"
+    assert opened == ([good, repair] if success else [good])
+    assert len(gateway.requests) == 2
+    assert gateway.requests[1].messages_contain("Repair only these rejected investigation updates")
+    assert ("investigation_notice" in session._model_checkpoint_memory()) is not success
+
+
+def test_checkpoint_recovers_misplaced_open_questions_only():
+    session = make_session(ScriptedGateway([]), tool_schemas=[{"name": "read_file"}])
+    applied = []
+
+    def update(arguments):
+        applied.append(arguments)
+        return {"accepted": True, "investigation_id": f"I{len(applied)}", "revision": 1}
+
+    session.bind_investigation_handler(update, lambda: ())
+    questions = [
+        {"question": f"Can caller {i} retry?", "path": "a.py", "next_action": "Read caller",
+         "obligation_target": "O1"} for i in range(10)
+    ]
+    checkpoint = checkpoint_response(inspected=[], unresolved=["O1", "O2"])
+    body = {**json.loads(checkpoint.content), "unresolved": [
+        *questions, "O2", "Check another caller", {"question": "missing path"},
+        {**questions[0], "status": "answered"}, {**questions[1], "investigation_id": "I1"},
+    ]}
+    assert session._checkpoint_from_text(json.dumps(body)) is not None
+    assert len(applied) == 10
+    assert applied[0]["targets"] == [session.obligation_assessments.obligation_id("O1")]
+    assert "obligation_target" not in applied[0]
+    assert applied[-1]["question"] == questions[-1]["question"]
+
+
 def test_checkpoint_applies_investigation_updates_independently():
     session = make_session(ScriptedGateway([]), tool_schemas=[{"name": "read_file"}])
     applied = []
@@ -6529,6 +6670,31 @@ def test_checkpoint_applies_investigation_updates_independently():
     assert "missing_open_fields" in reply and '"I1"' in reply
     assert session._checkpoint_from_text('{"investigation_updates": [') is None
     assert applied == [good]
+
+
+def test_described_draft_with_grep_proof_gets_only_focused_repair():
+    session = make_session(ScriptedGateway([]), model_turns=4)
+    record = seed_successful_tool_exchange(session, call_id="source", path="a.py", content="changed branch")
+    grep = session.evidence_store.add_tool_result(
+        session_id=session.session_id, tool="git_grep", arguments={"pattern": "branch"},
+        result={"status": "ok", "content": "b.py:1:branch"}, category="tool-result",
+    )
+    draft = json.loads(candidate_checkpoint_response(["draft"]).text)["new_candidates"][0]
+    draft.pop("candidate_id")
+    draft["description"] = draft.pop("claim")
+    draft["title"] = "Bad branch"
+    draft["supporting_evidence_ids"] = [record.id, grep.id]
+    draft["consequence_support"] = {"kind": "affected_consumer", "producer_evidence_id": record.id,
+                                    "consumer_evidence_id": grep.id}
+    initial = checkpoint_response(inspected=[], unresolved=["O1", "O2"], new_candidates=[draft])
+    correction = checkpoint_response(inspected=[], unresolved=[], new_candidates=[draft])
+    session.gateway = ScriptedGateway([initial, correction])
+    result = session.request_checkpoint()
+    assert not result.degraded and not session.candidate_findings
+    diagnostic = result.finalization_diagnostics[-1]
+    assert not diagnostic["repair_attempted"]
+    assert diagnostic["change_correction_attempt_count"] == 1
+    assert "read_file" in diagnostic["rejected_checkpoint_changes"][0]
 
 
 def test_checkpoint_receipt_explains_a_rejected_candidate_correction():

@@ -115,6 +115,7 @@ def test_full_source_policy_adds_only_the_curated_doc_paths(tmp_path):
         "https://playwright.dev/docs/api/class-download",
         "https://docs.npmjs.com/cli/v10/configuring-npm/package-json",
         "https://pandas.pydata.org/docs/reference/api/pandas.read_parquet.html",
+        "https://libtiff.gitlab.io/libtiff/functions/TIFFWriteDirectory.html",
         "https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-actions-for-deployment",
     ):
         assert not baseline.classify(url).approved

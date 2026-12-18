@@ -1,5 +1,9 @@
 [
   {
+    "host": "libtiff.gitlab.io",
+    "path_prefixes": ["/libtiff/"]
+  },
+  {
     "host": "pandas.pydata.org",
     "path_prefixes": ["/docs/reference/api/"]
   },

@@ -162,6 +162,34 @@ def _store(*, status: str = "ok") -> tuple[EvidenceStore, str]:
     return store, record.id
 
 
+def test_reader_text_omits_internal_submission_note_without_stripping_code_identifiers():
+    from pr_reviewer.specialist_runtime.adjudication import concise_finding_text
+
+    claim = "Switching loses state (see C1 and I11)."
+    note = " (Same defect as active candidate C1; filed here to link investigation I11 per lead instruction.)"
+    assert concise_finding_text(claim + note) == claim
+
+
+@pytest.mark.parametrize("line,basis,expected", [(44, True, 1), (44, False, 2), (43, True, 2), (60, True, 2)])
+def test_nearby_merge_requires_two_confirmed_anchors_and_critic_proof(line, basis, expected):
+    store = EvidenceStore(added_lines={"src/store.py": frozenset({41, 44, 60})})
+    ids = [store.add_tool_result(
+        session_id=f"session-{i}", tool="read_file", arguments={"path": "src/store.py", "offset": i},
+        result={"status": "ok", "content": f"write_with_retry({i})"}, category="implementation",
+    ).id for i in (1, 2)]
+    source = _candidate("source", claim="An ambiguous response repeats persistence",
+                        location=f"src/store.py:{line}", evidence_ids=(ids[0],))
+    target = _candidate("target", evidence_ids=(ids[1],))
+    merge = {"candidate_id": "source", "action": "merge", "target_id": "target"}
+    if basis:
+        merge["merge_basis"] = {"same_fix": "Deduplicate retried writes by request key.",
+                                "source_evidence_id": ids[0], "target_evidence_id": ids[1]}
+    result = _adjudicate((source, target), {"decisions": [
+        {"candidate_id": "target", "action": "keep"}, merge,
+    ]}, store)
+    assert len(result.accepted) == expected
+
+
 def test_cross_batch_dedup_can_only_merge_previously_accepted_findings():
     from pr_reviewer.specialist_runtime.adjudication import merge_accepted_findings
 

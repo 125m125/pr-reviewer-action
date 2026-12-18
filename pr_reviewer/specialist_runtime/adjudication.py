@@ -889,8 +889,12 @@ def _merge_compatible(
     ) or bool(
         # This only permits an explicit critic merge, never automatic dedup.
         # Each finding must still pass authorization independently.
-        source_line is not None and source_line == target_line
+        # A single fix can involve adjacent changed statements. The critic
+        # must still supply a same-fix rationale and two eligible citations.
+        source_line is not None and target_line is not None
+        and abs(source_line - target_line) <= 5
         and source_line in added_diff_lines.get(source_file, frozenset())
+        and target_line in added_diff_lines.get(target_file, frozenset())
     )
 
 
@@ -2217,9 +2221,19 @@ def build_review_handoff(
     )
 
 
+_INTERNAL_FINDING_NOTE = re.compile(
+    r"\s*\((?:same (?:defect|issue) as (?:active )?candidate C\d+|"
+    r"(?:re)?(?:filed|submitted) (?:here )?to link investigation I\d+)"
+    r"(?:[.;,] [^()]{0,240})?\.?\)", re.IGNORECASE,
+)
+
+
 def concise_finding_text(value: object, limit: int = _NOTE_VALUE_LIMIT) -> str:
     """Keep complete sentences where possible and make omitted text visible."""
     text = " ".join(_unicode(value).split())
+    # Keep model output intact for adjudication and audit. Strip bookkeeping
+    # only from reader-facing text, before it consumes the display budget.
+    text = _INTERNAL_FINDING_NOTE.sub("", text).strip() or text
     if len(text) <= limit:
         return text
     prefix = text[:limit - 1]
