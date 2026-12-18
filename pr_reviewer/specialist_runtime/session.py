@@ -523,6 +523,8 @@ _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
     "name": "update_investigation",
     "description": (
         "Track an unresolved question about changed behavior with a feasible evidence check. "
+        "If a contract crosses assignments, include both changed sides in affected_paths with at least "
+        "one owned path. You can append other changed paths on update. Use supporting_paths for unchanged files. "
         "Update its ID instead of opening a paraphrase. Receipts, wording, duplicate handling and "
         "retries belong in working memory, never in a new investigation. "
         'Open with {"question":"How are retries handled?","path":"path/from/diff",'
@@ -4731,7 +4733,8 @@ class SpecialistSession:
             if path in (self._pr_changed_files or ()) and path not in self.changed_files:
                 hints.insert(0, (
                     "This file changed in the PR but is outside your assignment. Removing the line will "
-                    "not help. Keep the draft for handoff. Only anchor to an owned change if it directly "
+                    "not help. Keep the draft for handoff. For an interaction, open an investigation with "
+                    "both changed sides in affected_paths. Only anchor to an owned change if it directly "
                     "causes the defect. Never relocate the finding merely to pass validation."
                 ))
         if lead and self._rejected_drafts[lead].get("repeated_check"):
@@ -7703,7 +7706,7 @@ class SpecialistSession:
                 "reachable_input_path": (
                     "Changed-file evidence is present. Connect both input and condition to causal_chain "
                     "and outcome to user_visible_consequence using concrete shared terms (4+ characters)."
-                    if any(retained[item].source_path == affected_location.rsplit(":", 1)[0] for item in supporting)
+                    if any(retained[item].source_path == _candidate_path(affected_location)[0] for item in supporting)
                     else "Cite retained supporting evidence from affected_location's changed file."
                 ),
                 "failing_behavioral_test": "cite an actual retained test execution result "

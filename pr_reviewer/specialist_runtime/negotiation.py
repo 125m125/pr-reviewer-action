@@ -436,6 +436,11 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
                 key=lambda risk: _RISK_RANK.get(risk, 2), default="normal",
             ),
             "subject": lead.affected_paths[0] if lead.affected_paths else "investigation lead",
+            **({"cross_assignment_paths": lead.affected_paths} if tracked and any(
+                isinstance(item, Assignment) and item.id == tracked.owner_assignment_id
+                and not set(lead.affected_paths).issubset(item.owned_changed_paths)
+                for item in state.assignments
+            ) else {}),
             "summary": lead.summary,
             **({"supporting_paths": lead.supporting_paths} if lead.supporting_paths else {}),
             **({"boundary_change_scope": boundary_scopes[lead.lead_id]} if lead.lead_id in boundary_scopes else {}),
@@ -750,6 +755,14 @@ def _capable_lead_sessions(
             continue
         if not required_diff_paths.issubset(resource.allowed_diff_paths):
             continue
+        if tracked and tracked.source_key[:1] == ("question",):
+            # Tool access (e.g. shared lockfiles) does not confer ownership.
+            owner = next((row.assignment_id for row in state.session_ownership
+                          if row.session_id == resource.session_id), None)
+            assigned = next((a for a in state.assignments if _assignment_id(a) == owner), None)
+            if isinstance(assigned, Assignment) and not required_diff_paths.issubset(
+                    assigned.owned_changed_paths or assigned.seed_paths):
+                continue
         if boundary_gap:
             assignment = owners.get(resource.session_id)
             if not isinstance(assignment, Assignment):

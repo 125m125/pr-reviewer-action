@@ -83,8 +83,24 @@ outside the planner's abbreviated list. Each group claims
 the remaining matches in order. A final `["<remaining>"]` group can collect
 leftovers. Above 160 files the planner sees a sample, but the controller
 expands groups against every unowned changed path. It keeps one assignment
-if a group is empty, the partition is incomplete, or a proposed check spans
-groups. Configured components retain their ownership.
+if a group is empty or the partition is incomplete. Prefer whole directories.
+For sampled directories, the controller can reunite unseen leftovers with
+their visible siblings. A group object with `paths` and a `rationale` records
+a deliberate split. Configured components retain their ownership.
+
+When a planner check spans groups, the scheduler receives one investigation
+after the initial scans. A specialist can also list multiple changed sides in
+`affected_paths`, including at least one path it owns, and append changed paths
+to an open question. The scheduler can assign one independent specialist to
+compare those files with relevant prior evidence. This grants no general
+coverage credit for either assignment. Configured boundaries remain mandatory
+when activated.
+
+The initial change overview stays available alongside optional `specialist_notes`
+(up to 800 characters) from `finish_scan` and checkpoints. Scan notes stay fixed.
+A later checkpoint replaces only the running notes. Omit the field to retain
+the prior value. These notes provide context for follow-ups and finalization.
+They cannot satisfy an obligation or serve as evidence.
 
 A boundary activates when a changed path matches `contract_paths` or explicit
 `endpoint_paths`; configured relationships alone are orientation. Local checks

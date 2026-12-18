@@ -70,7 +70,10 @@ def test_directory_groups_cover_omitted_paths_and_preserve_cross_group_checks():
     }
     proposal["checks"] = [{"paths": ["src/ui/1.py", "src/core.py"], "question": "Compatible?",
                            "evidence_needed": "Compare the contracts."}]
-    assert not refine_remainder(base, proposal, **kwargs).assignment_groups
+    split = refine_remainder(base, proposal, **kwargs)
+    assert split.assignment_groups
+    assert split.interaction_checks == (("Compatible?", ("src/core.py", "src/ui/1.py"), "Compare the contracts."),)
+    assert all(o.subject != "Compatible?" for o in split.obligations)
     for bad in ("foreign/", "src/*", "src"):
         assert not refine_remainder(base, {"groups": [[bad], ["<remaining>"]]}, **kwargs).assignment_groups
 

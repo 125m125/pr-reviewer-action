@@ -15,6 +15,7 @@ class RemainderPlan:
     obligations: tuple[CoverageObligation, ...]
     assignment_groups: Mapping[str, str]
     policy_suggestions: tuple[dict[str, str], ...]
+    interaction_checks: tuple[tuple[str, tuple[str, ...], str], ...] = ()
 
 
 def _directory_counts(paths):
@@ -159,7 +160,7 @@ def refine_remainder(base, proposal, *, change_facts, known_components, componen
         evidence = _text(raw.get("evidence_needed"), 210)
         component = _text(raw.get("boundary_component"), 80)
         key = (question.casefold(), paths)
-        if not (paths and question and evidence) or key in seen:
+        if not (paths and question and evidence) or len(paths) > 16 or key in seen:
             continue
         if component and component not in known_components:
             continue
@@ -173,7 +174,6 @@ def refine_remainder(base, proposal, *, change_facts, known_components, componen
         2 <= len(raw_groups) == len(groups) <= max_groups
         and all(groups) and len(flattened) == len(allowed_paths)
         and set(flattened) == allowed_paths
-        and all(any(set(paths).issubset(group) for group in groups) for _, paths, _, _ in model_checks)
     )
     groups = tuple(sorted(groups)) if valid_partition else (base.scope,)
     assignment_groups = {}
@@ -215,4 +215,8 @@ def refine_remainder(base, proposal, *, change_facts, known_components, componen
             reason = _text(raw.get("reason"), 300)
             if prefix in component_roots and reason:
                 suggestions.setdefault(prefix, {"path_prefix": prefix, "reason": reason})
-    return RemainderPlan(tuple(obligations), assignment_groups, tuple(suggestions.values()))
+    interactions = tuple(
+        (question, paths, evidence) for question, paths, evidence, _ in model_checks
+        if not any(set(paths).issubset(group) for group in groups)
+    )
+    return RemainderPlan(tuple(obligations), assignment_groups, tuple(suggestions.values()), interactions)

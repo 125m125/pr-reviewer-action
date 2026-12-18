@@ -1815,6 +1815,7 @@ class _RunState:
     planner_repaired: bool = False
     planner_diagnostics: list[str] = field(default_factory=list)
     project_policy_suggestions: tuple[dict[str, str], ...] = ()
+    interaction_checks: tuple[tuple[str, tuple[str, ...], str], ...] = ()
     change_overview: Mapping[str, object] = field(default_factory=dict)
     assignments: dict[str, Assignment] = field(default_factory=dict)
     ownership: dict[str, SessionOwnership] = field(default_factory=dict)
@@ -3146,9 +3147,11 @@ class ReviewController:
             for replacement in (refined.obligations if item.id == base.id else (item,))
         )
         state.project_policy_suggestions = refined.policy_suggestions
+        state.interaction_checks = refined.interaction_checks
         state.journal.emit("remainder_plan", {
             "checks": sum(item.origin == "remainder-check" for item in refined.obligations),
             "groups": len(set(refined.assignment_groups.values())) or 1,
+            "interaction_checks": len(refined.interaction_checks),
             "policy_suggestions": len(refined.policy_suggestions),
         })
         return component_assignment_plan(
@@ -3160,6 +3163,14 @@ class ReviewController:
     def _with_notes(state: _RunState, assignment=None):
         """Keep initial orientation immutable. Prefer related assignments when space is tight."""
         paths = set(assignment.owned_changed_paths) if assignment else set()
+        overview = state.change_overview
+        if assignment and len(state.plan.assignments) > 1:
+            peers = [{
+                "assignment": item.id, "component": item.owner_component_id,
+                "changed_count": len(item.owned_changed_paths),
+                "example_paths": [p for p in item.owned_changed_paths[:8] if len(p) <= 200],
+            } for item in state.plan.assignments if item.id != assignment.id and item.owned_changed_paths]
+            overview = {**overview, "other_assignments": peers[:8]}
         notes = []
         for (owner, session_id), result in state.session_results.items():
             if session_id in state.quarantined_session_ids and session_id not in state.preserved_session_ids:
@@ -3171,14 +3182,14 @@ class ReviewController:
                 scope = getattr(state.assignments.get(owner), "owned_changed_paths", ())
                 notes.append((not paths.intersection(scope), owner, {"assignment": owner, **fields}))
         if not notes:
-            return state.change_overview
+            return overview
         ordered = sorted(notes, key=lambda row: row[:2])
         # Shrink notes evenly before omitting any assignments. The artifact
         # retains full notes, even for assignments outside the prompt budget.
         limit = max(120, min(800, 6000 // len(notes)))
         rows = [{key: value if key == "assignment" else value[:limit] for key, value in item.items()}
                 for _, _, item in ordered[:50]]
-        return {**state.change_overview, "untrusted_specialist_notes": rows,
+        return {**overview, "untrusted_specialist_notes": rows,
                 "omitted_note_count": len(notes) - len(rows)}
 
     def _summarize_changes(self, state: _RunState) -> Mapping[str, object]:
@@ -3410,6 +3421,7 @@ class ReviewController:
                        or not is_supporting(path) for path in supporting):
                     raise ValueError("Supporting paths must be readable unchanged repository paths")
                 source_key = ()
+                additional_paths = ()
                 if investigation_id:
                     ignored = sorted(set(raw).intersection({"question", "affected_paths", "path", "targets"}))
                     fields = sorted(set(raw) - update_fields - set(ignored))
@@ -3421,6 +3433,14 @@ class ReviewController:
                     code = "ownership"
                     if current.owner_assignment_id != owner:
                         raise ValueError("Only the investigation owner may update it")
+                    if ("affected_paths" in ignored and current.source_key[:1] == ("question",)
+                            and current.status == "open" and investigation_id not in state.delegated_investigations):
+                        requested = strings("affected_paths")
+                        if requested and set(requested).issubset(state.inputs.changed_files):
+                            if len(set(requested).union(current.affected_paths)) > 16:
+                                raise ValueError("Use up to 16 affected paths per investigation")
+                            additional_paths = requested
+                            ignored.remove("affected_paths")
                     if current.status in {"merged", "dismissed"}:
                         return {"accepted": False, "code": "retired_investigation",
                                 "investigation_id": investigation_id, "status": current.status,
@@ -3471,9 +3491,9 @@ class ReviewController:
                         fields = [key for key, value in (("question", question), ("next_action", next_action or not needs_action),
                                                         ("affected_paths", affected)) if not value]
                         raise ValueError("Supply a question and a changed path. Open questions also need a next action.")
-                    if not set(affected).issubset(owned.intersection(state.inputs.changed_files)):
+                    if not owned.intersection(affected) or not set(affected).issubset(state.inputs.changed_files):
                         code, fields = "outside_scope", ["affected_paths"]
-                        raise ValueError("Every affected path must be a changed path owned by this assignment")
+                        raise ValueError("Use changed paths with at least one path owned by this assignment")
                     if not set(targets).issubset(assignment.obligation_ids):
                         code, fields = "unknown_targets", ["targets"]
                         raise ValueError("Use only obligation targets assigned to this specialist")
@@ -3504,7 +3524,7 @@ class ReviewController:
                         conclusion=conclusion or None, evidence_ids=evidence_ids,
                         next_action=next_action if "next_action" in raw or disposition else None,
                         disposition=disposition or ("no_defect" if status == "answered" else None),
-                        boundary_crossings=crossings,
+                        boundary_crossings=crossings, additional_paths=additional_paths,
                         supporting_paths=supporting,
                     )
                 else:
@@ -4864,6 +4884,27 @@ class ReviewController:
                 state.research_drafts[record.investigation_id] = {**entry, "origin_session_id": result.session_id}
 
     @staticmethod
+    def _queue_interaction_checks(state: _RunState) -> None:
+        """Queue only explicit interactions after local scans, without creating policy obligations."""
+        for question, paths, evidence in state.interaction_checks:
+            owners = [item.id for item in state.plan.assignments
+                      if set(paths).intersection(item.owned_changed_paths)]
+            if len(owners) < 2:
+                continue
+            key = " ".join(question.casefold().split())
+            if any(set(record.affected_paths) == set(paths)
+                   and " ".join(record.question.casefold().split()) == key
+                   for record in state.investigations.snapshot().investigations):
+                continue
+            record = state.investigations.open(
+                owners[0], question=question, next_action=evidence, affected_paths=paths,
+                source_key=("question", owners[0], key, *sorted(paths)),
+            )
+            state.journal.emit("interaction_queued", {
+                "investigation_id": record.investigation_id, "assignments": owners,
+            })
+
+    @staticmethod
     def _project_investigation_leads(state: _RunState) -> None:
         snapshot = state.investigations.snapshot()
         for record in snapshot.investigations:
@@ -5491,6 +5532,19 @@ class ReviewController:
             if any(relevant(path) for path in item.scope)
         )
         evidence_ids = list(lead.evidence_ids[:12])
+        participants = [item for item in state.plan.assignments
+                        if set(lead.affected_paths).intersection(item.owned_changed_paths)]
+        if len(participants) > 1:
+            # Give each participating side a chance to supply current-head evidence.
+            records = state.evidence.snapshot().records
+            for item in participants:
+                match = next((row for row in records
+                              if row.source_path in lead.affected_paths
+                              and row.source_path in item.owned_changed_paths
+                              and row.provenance.head_sha == state.inputs.head_sha
+                              and row.is_usable_for_coverage), None)
+                if match:
+                    evidence_ids.append(match.id)
         if not evidence_ids and lead.origin_session_id:
             evidence_ids.extend(
                 item.id for item in state.evidence.snapshot().records
@@ -5574,6 +5628,15 @@ class ReviewController:
         ]
         return {
             "investigation_question": mask_runtime_text(lead.summary, limit=1000),
+            **({"participant_notes": [
+                row for row in self._with_notes(state, assignment).get("untrusted_specialist_notes", ())
+                if row["assignment"] in {item.id for item in participants}
+            ]} if len(participants) > 1 and not assignment.investigation_leads else {}),
+            **({"compare_contracts": [
+                {"assignment": item.id, "component": item.owner_component_id,
+                 "paths": [p for p in lead.affected_paths if p in item.owned_changed_paths]}
+                for item in participants
+            ]} if len(participants) > 1 else {}),
             **({"rejected_draft": state.research_drafts[lead.investigation_id]}
                if lead.investigation_id in state.research_drafts else {}),
             **({"unread_diff": unread_diff} if unread_diff else {}),
@@ -5908,7 +5971,13 @@ class ReviewController:
                         )),
                     )
                 else:
-                    tracked_targets = tracked.obligation_ids if tracked else ()
+                    # A cross-assignment session owns the question, not the originating
+                    # specialist's general coverage obligations.
+                    cross_assignment = sum(
+                        bool(set(lead.affected_paths).intersection(item.owned_changed_paths))
+                        for item in state.plan.assignments
+                    ) > 1
+                    tracked_targets = tracked.obligation_ids if tracked and not cross_assignment else ()
                     assignment = Assignment(
                         id=fresh_assignment_id("investigation-lead-followup"),
                         title="Investigation lead follow-up",
@@ -9131,6 +9200,7 @@ class ReviewController:
                     followup_lease,
                 )
             reconciliation = self._resume_pending_diff_scans(state, reconciliation)
+            self._queue_interaction_checks(state)
             self._queue_review_threads(state)
             reconciliation = self._refresh_boundary_coverage(state, reconciliation)
             # Negotiation is deliberately one-action-at-a-time.  Recompute the

@@ -610,6 +610,15 @@ def test_controller_admits_questions_only_for_active_owned_paths(tmp_path):
     assert record.supporting_paths == ("docs/api.md",)
     assert record.conclusion == direct["conclusion"] and not record.next_action
     assert submit(direct)["duplicate"]
+    state.inputs = replace(state.inputs, changed_files=("src/worker.py", "client.py"))
+    assert not submit({**first, "affected_paths": ["client.py"]})["accepted"]
+    cross = submit({**first, "question": "Shared contract?", "affected_paths": ["src/worker.py", "client.py"]})
+    assert cross["accepted"]
+    local = submit({**first, "question": "Caller compatibility?"})
+    expanded = submit({"investigation_id": local["investigation_id"], "revision": 1,
+                       "affected_paths": ["client.py"]})
+    assert expanded["accepted"] and expanded["revision"] == 2
+    assert state.investigations.get(local["investigation_id"]).affected_paths == ("src/worker.py", "client.py")
     defect = submit({**direct, "question": "Can the worker drop a retry?", "disposition": "confirmed_defect"})
     assert defect["accepted"] and defect["status"] == "open"
     pending = state.investigations.get(defect["investigation_id"])
@@ -632,7 +641,7 @@ def test_controller_admits_questions_only_for_active_owned_paths(tmp_path):
     state.quarantined_session_ids.add("S1")
     assert not submit({**first, "question": "Can a quarantined worker write?"})["accepted"]
     assert [item.status for item in state.investigations.snapshot().investigations] == [
-        "answered", "open", "answered", "answered", "blocked",
+        "answered", "open", "answered", "open", "open", "answered", "blocked",
     ]
 
 
@@ -3098,6 +3107,50 @@ def test_remainder_planning_preserves_owned_diff_and_publishes_advice_separately
     assert bool(advice) is planner_available
     assert "Review policy suggestion" not in result.handoff.markdown
     assert result.artifact["publishing"]["ready"]
+
+
+def test_initial_orientation_and_both_notes_survive_handoff(tmp_path):
+    from types import SimpleNamespace
+    state = _RunState(_inputs(tmp_path), EventJournal(), RunDeadline(0, 100, PhaseShares()), EvidenceStore())
+    state.change_overview = {"overview": "Whole feature."}
+    state.session_results[("worker", "S1")] = SimpleNamespace(
+        scan_notes="Initial scan.", specialist_notes="Corrected detail.")
+    projected = ReviewController._with_notes(state)
+    assert projected["overview"] == state.change_overview["overview"]
+    assert projected["untrusted_specialist_notes"] == [
+        {"assignment": "worker", "scan_notes": "Initial scan.", "specialist_notes": "Corrected detail."}
+    ]
+    state.quarantined_session_ids.add("S1")
+    assert ReviewController._with_notes(state) == {"overview": "Whole feature."}
+
+
+def test_cross_group_check_gets_one_independent_investigation(tmp_path):
+    base = _inputs(tmp_path)
+    paths = ("a/input.py", "b/output.py")
+    inputs = replace(
+        base, changed_files=paths, tracked_paths=paths, policy=ReviewPolicy(components=()),
+        topology={"changed_files": paths, "components": (),
+                  "path_components": dict.fromkeys(paths, "repository-remainder"),
+                  "change_facts": _change_facts_payload({p: {"change_excerpts": ["+ changed"]} for p in paths})},
+    )
+    def planner(request):
+        return {"groups": [["a/"], ["b/"]], "checks": [{
+            "paths": list(paths), "question": "Can the consumer read this payload?",
+            "evidence_needed": "Compare fields at the producer and consumer.",
+        }]}
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        from types import SimpleNamespace
+        session = _factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id)
+        session.conversation = SimpleNamespace(tool_schemas=[{"name": "read_file"}])
+        return session
+
+    result = _controller(tmp_path, remainder_planner=planner, session_factory=factory).run(inputs)
+    queued = [e for e in result.artifact["events"] if e["kind"] == "interaction_queued"]
+    assert len(queued) == 1
+    assert len(queued[0]["payload"]["assignments"]) == 2
+    joint, = [a for a in result.artifact["assignments"] if set(a["owned_changed_paths"]) == set(paths)]
+    assert not joint["obligation_ids"] and not joint["owner_component_id"]
 
 
 def test_configured_component_named_remainder_keeps_its_owned_diff(tmp_path):

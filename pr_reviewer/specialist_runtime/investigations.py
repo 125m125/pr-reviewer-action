@@ -122,6 +122,7 @@ class InvestigationLedger:
         next_action: str | None = None, evidence_ids: tuple[str, ...] = (),
         status: str | None = None, conclusion: str | None = None,
         disposition: str | None = None,
+        additional_paths: tuple[str, ...] = (),
         boundary_crossings: tuple[BoundaryCrossing, ...] = (),
         supporting_paths: tuple[str, ...] = (),
     ) -> Investigation:
@@ -136,6 +137,7 @@ class InvestigationLedger:
                 raise ValueError("Unknown investigation status")
             updated = replace(
                 current, status=status,
+                affected_paths=tuple(dict.fromkeys((*current.affected_paths, *additional_paths))),
                 disposition=current.disposition if disposition is None else disposition,
                 next_action=("" if status == "answered" else
                              current.next_action if next_action is None else next_action),
