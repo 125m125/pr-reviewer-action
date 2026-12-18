@@ -3118,10 +3118,18 @@ class ReviewController:
                 proposal = self._model_request(
                     state, role="remainder_planner", request_id="remainder_planner:1",
                     phase=RunPhase.PLANNING, component=self.remainder_planner, method="plan",
-                    context=remainder_planner_context(
-                        facts, base.scope, path_owners, inputs.policy.components,
-                        inputs.policy.boundaries, roots, max_groups=max_groups,
-                    ),
+                    context={
+                        "change_overview": change_overview_orientation({
+                            "overview": state.change_overview.get("overview", ""),
+                            "key_changes": [row for row in state.change_overview.get("key_changes", ())
+                                            if row.get("path") in base.scope],
+                            "cross_component_effects": state.change_overview.get("cross_component_effects", ()),
+                        }),
+                        **remainder_planner_context(
+                            facts, base.scope, path_owners, inputs.policy.components,
+                            inputs.policy.boundaries, roots, max_groups=max_groups,
+                        ),
+                    },
                     max_attempts=2,
                 )
             except Exception as exc:
@@ -3147,6 +3155,31 @@ class ReviewController:
             state.obligations, inputs.topology, inputs.config,
             remainder_groups=refined.assignment_groups,
         )
+
+    @staticmethod
+    def _with_notes(state: _RunState, assignment=None):
+        """Keep initial orientation immutable. Prefer related assignments when space is tight."""
+        paths = set(assignment.owned_changed_paths) if assignment else set()
+        notes = []
+        for (owner, session_id), result in state.session_results.items():
+            if session_id in state.quarantined_session_ids and session_id not in state.preserved_session_ids:
+                continue
+            fields = {key: mask_runtime_text(value, limit=800)
+                      for key in ("scan_notes", "specialist_notes")
+                      if (value := getattr(result, key, ""))}
+            if fields:
+                scope = getattr(state.assignments.get(owner), "owned_changed_paths", ())
+                notes.append((not paths.intersection(scope), owner, {"assignment": owner, **fields}))
+        if not notes:
+            return state.change_overview
+        ordered = sorted(notes, key=lambda row: row[:2])
+        # Shrink notes evenly before omitting any assignments. The artifact
+        # retains full notes, even for assignments outside the prompt budget.
+        limit = max(120, min(800, 6000 // len(notes)))
+        rows = [{key: value if key == "assignment" else value[:limit] for key, value in item.items()}
+                for _, _, item in ordered[:50]]
+        return {**state.change_overview, "untrusted_specialist_notes": rows,
+                "omitted_note_count": len(notes) - len(rows)}
 
     def _summarize_changes(self, state: _RunState) -> Mapping[str, object]:
         fallback = _deterministic_change_overview(state.inputs)
@@ -3870,7 +3903,7 @@ class ReviewController:
         )
         args = (
             assignment, lease, snapshot, local_evidence, local_coverage,
-            state.obligations, expected_session_id, state.change_overview,
+            state.obligations, expected_session_id, self._with_notes(state, assignment),
             state.inputs.test_results,
         )
         session = factory(*args if any(
@@ -5197,7 +5230,7 @@ class ReviewController:
                     "pr_metadata": state.inputs.pr_metadata,
                     "policy": state.inputs.policy,
                     "change_overview": change_overview_orientation(
-                        state.change_overview,
+                        self._with_notes(state),
                     ),
                 }
                 # Keep the typed state available to in-process integrations for
@@ -7853,7 +7886,7 @@ class ReviewController:
                     if obligation_status is ObligationStatus.COVERED
                 )
                 handoff_request_context = {
-                    "change_overview": _json_value(state.change_overview),
+                    "change_overview": _json_value(self._with_notes(state)),
                     "specialist_checkpoint_summaries": (
                         self._specialist_checkpoint_summaries(state)
                     ),
@@ -8174,6 +8207,8 @@ class ReviewController:
                     [_json_value(item) for item in getattr(result, "tool_activity", ())]
                     if result else []
                 ),
+                **{key: _json_value(value) for key in ("scan_notes", "specialist_notes")
+                   if (value := getattr(result, key, ""))},
                 **({"diff_scan": _json_value(result.diff_scan)} if getattr(result, "diff_scan", None) else {}),
             })
         tool_activity: dict[str, dict[str, object]] = {}

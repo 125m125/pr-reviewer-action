@@ -6405,7 +6405,13 @@ def test_finish_scan_unlocks_deep_tools_in_the_same_session():
     assert '"offset": 2' in session.conversation.events[-1]["content"]
     call("read_pr_diff", {"path": "a.py", "offset": 2}, 5)
     assert not call("finish_scan", {"status": "complete"}, 6)["accepted"]
-    assert call("finish_scan", {"status": "complete", "reason": "The diff settles the caller contract."}, 7)["accepted"]
+    assert call("finish_scan", {"status": "complete", "reason": "The diff settles the caller contract.",
+                                "specialist_notes": "Caller contract changed."}, 7)["accepted"]
+    session._checkpoint_from_text('{"unresolved":[],"specialist_notes":"Correction to caller."}')
+    session._checkpoint_from_text('{"unresolved":[],"specialist_notes":42}')
+    memory = session._cumulative_checkpoint_payload()
+    assert memory["scan_notes"] == "Caller contract changed."
+    assert memory["specialist_notes"] == "Correction to caller."
     assert "read_file" in tools_now() and "finish_scan" not in tools_now()
 
 

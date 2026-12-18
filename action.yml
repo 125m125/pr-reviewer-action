@@ -247,9 +247,9 @@ inputs:
     required: false
     default: "2"
   specialist_planner_max_context_bytes:
-    description: Maximum diff/context bytes supplied to the planning scout before tool exploration.
+    description: Optional byte ceiling for initial change summarization and planning. Defaults to a model-context-based limit.
     required: false
-    default: "60000"
+    default: ""
   specialist_packet_max_bytes:
     description: Deprecated no-op retained for one release; durable sessions do not build packet-mode specialist inputs.
     required: false

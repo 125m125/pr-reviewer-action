@@ -1439,6 +1439,16 @@ def test_git_changed_files_uses_merge_base_when_target_branch_advances(tmp_path)
     assert cli._git_added_lines(tmp_path, advanced_base_sha, head_sha) == {"feature.txt": {1, 2}}
 
 
+def test_summary_projection_samples_across_directories_and_preserves_input():
+    paths = [f"pkg/a/{i}" for i in range(200)] + ["pkg/b/file"]
+    context = {"changed_files": paths, "change_facts": {"facts": {p: {"symbols": ["x"*500]} for p in paths}}}
+    assert cli._summary_context(context, 300000) is context
+    projected = cli._summary_context(context, 4000)
+    assert 0 < projected["omitted_paths"] < len(paths)
+    assert "pkg/b/file" in projected["changed_files"]
+    assert len(context["change_facts"]["facts"]) == len(paths)
+
+
 def test_change_summarizer_context_limit_stops_oversized_request_before_transport(
     monkeypatch, tmp_path
 ):

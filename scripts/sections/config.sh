@@ -128,7 +128,7 @@ SPECIALIST_MAX_CONVERSATION_TOKENS="${SPECIALIST_MAX_CONVERSATION_TOKENS:-96000}
 SPECIALIST_TEMPERATURE="${SPECIALIST_TEMPERATURE:-0.0}"
 SPECIALIST_STREAM_WATCHDOG="${SPECIALIST_STREAM_WATCHDOG:-true}"
 SPECIALIST_MAX_TRUNCATION_CONTINUATIONS="${SPECIALIST_MAX_TRUNCATION_CONTINUATIONS:-2}"
-SPECIALIST_PLANNER_MAX_CONTEXT_BYTES="${SPECIALIST_PLANNER_MAX_CONTEXT_BYTES:-60000}"
+SPECIALIST_PLANNER_MAX_CONTEXT_BYTES="${SPECIALIST_PLANNER_MAX_CONTEXT_BYTES:-}"
 SPECIALIST_PACKET_MAX_BYTES="${SPECIALIST_PACKET_MAX_BYTES:-90000}"
 # Per-check CI results written by wait_for_ci.sh when ci_status_check=true.
 # Empty/absent when CI gating is off or no external checks ran.
@@ -324,7 +324,7 @@ for _specialist_budget_name in \
   SPECIALIST_MAX_FOLLOWUP_PASSES SPECIALIST_MAX_TOOL_CALLS_PER_PASS \
   SPECIALIST_PASS_TIMEOUT_SEC SPECIALIST_MAX_TOKENS SPECIALIST_RECOVERY_MAX_TOKENS \
   SPECIALIST_MAX_CONVERSATION_TOKENS SPECIALIST_MAX_TRUNCATION_CONTINUATIONS \
-  SPECIALIST_PLANNER_MAX_CONTEXT_BYTES SPECIALIST_PACKET_MAX_BYTES; do
+  SPECIALIST_PACKET_MAX_BYTES; do
   _specialist_budget_value="${!_specialist_budget_name}"
   if [[ ! "$_specialist_budget_value" =~ ^[1-9][0-9]*$ ]]; then
     error "Invalid ${_specialist_budget_name} '${_specialist_budget_value}'; expected a positive integer"
@@ -335,7 +335,7 @@ unset _specialist_budget_name _specialist_budget_value
 
 for _specialist_optional_budget_name in \
   SPECIALIST_DELEGATED_SUMMARY_MAX_TOKENS \
-  SPECIALIST_DELEGATED_SUMMARY_MAX_SOURCE_BYTES; do
+  SPECIALIST_PLANNER_MAX_CONTEXT_BYTES SPECIALIST_DELEGATED_SUMMARY_MAX_SOURCE_BYTES; do
   _specialist_optional_budget_value="${!_specialist_optional_budget_name}"
   if [[ -n "$_specialist_optional_budget_value" \
         && ! "$_specialist_optional_budget_value" =~ ^[1-9][0-9]*$ ]]; then

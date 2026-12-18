@@ -167,7 +167,7 @@ replay and provider capacity have been demonstrated.
 | `system_prompt_mode` | changed | `replace` | `append` | Preserves the action-owned specialist protocol and appends repository conventions. |
 | `specialist_stream_watchdog` | retained | `true` | `true` | Stops repeated streamed blocks and permits one compact recovery. |
 | `specialist_max_truncation_continuations` | deprecated | `2` | Remove it | Durable sessions do not issue truncation-continuation turns; they checkpoint and preserve bounded unknowns instead. |
-| `specialist_planner_max_context_bytes` | retained | `60000` | `60000` | Bounds the retained change-summarizer input. The assignment-planner call is removed. |
+| `specialist_planner_max_context_bytes` | retained | `` | `60000` | Optional ceiling for the initial summary and remainder planner. Empty uses the model context budget. |
 | `specialist_packet_max_bytes` | deprecated | `90000` | Remove it | Packet mode has been removed; durable sessions ignore this compatibility input and warn when it is customized. |
 | `publish_review_comment` | retained | `false` | `"true"` when publishing | Enables managed publication for the selected publish mode. |
 | `publish_mode` | changed |  | `review_comment` | The empty default is an omission sentinel: `single` resolves to `comment`; specialist strategies resolve to `review_comment`. An explicit `comment` remains authoritative and stays a sticky comment. |

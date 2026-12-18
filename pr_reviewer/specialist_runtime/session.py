@@ -807,6 +807,14 @@ _FINISH_SCAN_SCHEMA["parameters"]["properties"]["investigation_updates"] = (
     _CHECKPOINT_SCHEMA["properties"]["investigation_updates"]
 )
 
+_NOTES_SCHEMA = {
+    "type": "string", "maxLength": 800,
+    "description": "Optional concise observations or corrections to the initial overview. "
+                   "Describe changed behavior and interactions. Omit to preserve prior notes.",
+}
+_CHECKPOINT_SCHEMA["properties"]["specialist_notes"] = _NOTES_SCHEMA
+_FINISH_SCAN_SCHEMA["parameters"]["properties"]["specialist_notes"] = _NOTES_SCHEMA
+
 _COMPACTING_CHECKPOINT_SCHEMA: dict[str, Any] = {
     **_CHECKPOINT_SCHEMA,
     "properties": {
@@ -1012,6 +1020,9 @@ def _checkpoint_shape_instruction(schema: dict[str, Any]) -> str:
         " Required keys: " + ", ".join(required) + "."
         " JSON shape starts with " + json.dumps(example) + "."
         " Field limits: " + "; ".join(bounds) + "."
+        " Optional specialist_notes (<=800 characters) replaces only your prior notes. "
+        "Keep cumulative corrections and cross-area interactions. Omit if unchanged. "
+        "The initial overview and scan notes are preserved separately."
         " Working memory replaces the previous memory: summarize cumulative conclusions,"
         " completed work and remaining uncertainty. Use investigation_updates for actionable work."
         " Update arrays are deltas: one update per target; empty update arrays mean no change."
@@ -1713,6 +1724,8 @@ class SessionResult:
     pending_candidate_drafts: tuple[Mapping[str, object], ...] = ()
     delegated_assessments: tuple[Mapping[str, object], ...] = ()
     diff_scan: Mapping[str, object] | None = None
+    scan_notes: str = ""
+    specialist_notes: str = ""
 
 
 class SpecialistSession:
@@ -1769,6 +1782,8 @@ class SpecialistSession:
         self._delegation_request_handler: Callable[[Mapping[str, object]], Mapping[str, object]] | None = None
         self._global_budget_admission_handler: Callable[[str, int], None] | None = None
         self._delegation_receipts: list[dict[str, object]] = []
+        self.scan_notes = ""
+        self.specialist_notes = ""
         self.change_overview = json.loads(json.dumps(
             _assignment_json_value(change_overview or {}),
             sort_keys=True,
@@ -2098,6 +2113,7 @@ class SpecialistSession:
                           for target in self.obligation_assessments.handles()},
         )
         payload = json.loads(prompt.split("\n", 1)[1])
+        payload.update(self._orientation_notes())
         payload["delegation_receipts"] = self._delegation_receipts
         if self._investigation_view is not None:
             payload["investigation_guidance"] = _INVESTIGATION_GUIDANCE
@@ -2375,7 +2391,7 @@ class SpecialistSession:
         receipt: dict[str, object] = {"accepted": False}
         if not self._scan_pending():
             receipt.update(code="scan_unavailable", reason="This session has no pending diff scan.")
-        elif set(arguments) - {"status", "reason", "investigation_updates"} or status not in ("complete", "partial"):
+        elif set(arguments) - {"status", "reason", "investigation_updates", "specialist_notes"} or status not in ("complete", "partial"):
             receipt.update(code="invalid_scan_result", reason="Use status complete or partial, with an optional reason.")
         elif status == "complete" and remaining:
             receipt.update(code="unread_diff", reason="Read the remaining diff or report partial with a reason.",
@@ -2397,6 +2413,7 @@ class SpecialistSession:
                     "policy_blocked_paths": sorted(self._scan_blocked),
                     "next_diff_reads": remaining[:12], "investigation_ids": [item.investigation_id for item in questions],
                 }
+                self.scan_notes = self._notes(arguments)
                 receipt.update(accepted=True, **self._scan_outcome, next=self._DEEP_REVIEW_GUIDANCE)
         self._add_tool_result(call_id, receipt, committed_receipt=receipt if receipt["accepted"] else None)
         return receipt["accepted"] is True
@@ -7286,6 +7303,7 @@ class SpecialistSession:
             if receipts:
                 self.conversation.add_user("Checkpoint investigation receipts: " + json.dumps(receipts, sort_keys=True))
         evidence_ids = list(dict.fromkeys(evidence_ids))
+        self.specialist_notes = self._notes(raw) or self.specialist_notes
         return SessionCheckpoint(
             session_id=self.session_id,
             state=SessionState.CHECKPOINT,
@@ -9066,6 +9084,7 @@ class SpecialistSession:
                 "source_evidence_id": excerpt.get("source_evidence_id", payload["source_evidence_id"]),
             } for payload in self._delegated_summary_cache.values()
                 for excerpt in payload.get("relevant_excerpts", ())),
+            scan_notes=self.scan_notes, specialist_notes=self.specialist_notes,
             diff_scan=(dict(self._scan_outcome) if self._scan_outcome else
                        {"status": "pending", **self._scan_context(),
                         "progress": self._scan_progress()} if self._scan_pending() else None),
@@ -9343,8 +9362,19 @@ class SpecialistSession:
             if lines or terminal:
                 self._scan_windows.setdefault((path, context_lines), set()).add((offset, offset + lines, terminal))
 
+    @staticmethod
+    def _notes(payload: Mapping[str, object]) -> str:
+        value = payload.get("specialist_notes")
+        return " ".join(value.split())[:800] if isinstance(value, str) else ""
+
+    def _orientation_notes(self):
+        return {key: value for key, value in (
+            ("scan_notes", self.scan_notes), ("specialist_notes", self.specialist_notes),
+        ) if value}
+
     def _investigation_checkpoint_context(self) -> dict[str, object]:
         return {
+            **self._orientation_notes(),
             **({"investigations": self._investigation_memory()} if self._investigation_view is not None else {}),
             **({"diff_scan": self._scan_context()} if self._scan_pending() else {}),
             **({"diff_scan": dict(self._scan_outcome)} if self._scan_outcome else {}),
