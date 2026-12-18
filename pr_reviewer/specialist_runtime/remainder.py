@@ -29,13 +29,18 @@ def _directory_counts(paths):
     return dict(counts.most_common(32))
 
 
+def _sample(paths):
+    if len(paths) <= 160:
+        return paths
+    return tuple(paths[i * (len(paths) - 1) // 159] for i in range(160))
+
+
 def planner_context(facts, remainder_paths, path_owners, components, boundaries, component_roots, *, max_groups):
     changes = {}
     remaining_excerpt_bytes = 24_000
     # Sample across the whole sorted manifest when it cannot be shown in full.
-    sample = remainder_paths
-    if len(remainder_paths) > 160:
-        sample = tuple(remainder_paths[i * (len(remainder_paths) - 1) // 159] for i in range(160))
+    sample = _sample(remainder_paths)
+    counts = _directory_counts(remainder_paths) if max_groups > 1 else {}
     for path in (sample[::4] if len(remainder_paths) > 160 else sample[:40]):
         row = facts.get(path)
         if not isinstance(row, Mapping):
@@ -54,7 +59,9 @@ def planner_context(facts, remainder_paths, path_owners, components, boundaries,
             remaining_excerpt_bytes -= size
     return {
         "remainder_paths": sample,
-        "directory_counts": _directory_counts(remainder_paths) if max_groups > 1 else {},
+        "directory_counts": counts,
+        "sampled_counts": {d: sum(path.startswith(d) for path in sample) for d in counts}
+                          if len(sample) < len(remainder_paths) else {},
         "omitted_remainder_path_count": max(0, len(remainder_paths) - 160),
         "paths_without_excerpts": len(remainder_paths) - len(changes),
         "remainder_changes": changes,
@@ -98,7 +105,8 @@ def _expand_groups(raw_groups, paths, max_groups):
     groups = []
     for index, group in enumerate(raw_groups):
         selected = set()
-        for selector in _rows(group):
+        selectors = group.get("paths") if isinstance(group, Mapping) else group
+        for selector in _rows(selectors):
             if not isinstance(selector, str):
                 return ()
             if selector in remaining:
@@ -110,12 +118,30 @@ def _expand_groups(raw_groups, paths, max_groups):
                 if not matches:
                     return ()
                 selected.update(matches)
-            elif selector == "<remaining>" and index == len(raw_groups) - 1 and len(group) == 1:
+            elif selector == "<remaining>" and index == len(raw_groups) - 1 and len(selectors) == 1:
                 selected.update(remaining)
             else:
                 return ()
         groups.append(tuple(sorted(selected)))
         remaining.difference_update(selected)
+    # Detect enumeration of every visible file of a sampled subtree.
+    # Only move unseen leftovers, never override another explicit selection.
+    if len(paths) > 160 and tuple(_rows(selectors)) == ("<remaining>",):
+        sample = set(_sample(paths))
+        leftovers = set(groups[-1])
+        for i, raw in enumerate(raw_groups[:-1]):
+            if isinstance(raw, Mapping) and _text(raw.get("rationale"), 300):
+                continue
+            explicit = set(raw.get("paths", ()) if isinstance(raw, Mapping) else raw)
+            for prefix, total in _directory_counts(paths).items():
+                visible = {p for p in sample if p.startswith(prefix)}
+                if len(visible) < 2 or not visible <= explicit or total == len(visible):
+                    continue
+                omitted = {p for p in leftovers if p.startswith(prefix)} - sample
+                if len(omitted) + len(visible) == total and omitted != leftovers:
+                    groups[i] = tuple(sorted((*groups[i], *omitted)))
+                    leftovers -= omitted
+        groups[-1] = tuple(sorted(leftovers))
     return tuple(groups)
 
 

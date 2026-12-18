@@ -75,6 +75,19 @@ def test_directory_groups_cover_omitted_paths_and_preserve_cross_group_checks():
         assert not refine_remainder(base, {"groups": [[bad], ["<remaining>"]]}, **kwargs).assignment_groups
 
 
+def test_sampled_directory_keeps_unseen_siblings_unless_intentionally_split():
+    scope = tuple(f"pkg/{i}" for i in range(16)) + tuple(f"other/{i}" for i in range(300))
+    base = CoverageObligation("base", "component", "repository-remainder", scope=scope)
+    context = planner_context({}, scope, {}, (), (), (), max_groups=2)
+    visible = [p for p in context["remainder_paths"] if p.startswith("pkg/")]
+    assert len(visible) == context["sampled_counts"]["pkg/"] < 16
+    for reason, expected in (("", scope[:16]), ("Separate entry points", visible)):
+        groups = [{"paths": visible, "rationale": reason}, {"paths": ["<remaining>"]}]
+        plan = refine_remainder(base, {"groups": groups}, change_facts={}, known_components=set(),
+                                component_roots=set(), max_groups=2)
+        assert any(o.origin == "component" and set(o.scope) == set(expected) for o in plan.obligations)
+
+
 def test_incomplete_split_preserves_original_scope_and_fallback_checks():
     base = CoverageObligation(
         "base", "component", "repository-remainder", owner_component_id="repository-remainder",

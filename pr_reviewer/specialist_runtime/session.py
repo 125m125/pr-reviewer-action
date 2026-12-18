@@ -7682,9 +7682,12 @@ class SpecialistSession:
                     + ", ".join(incomplete) + ". Narrow the query or line range and cite the new evidence ID.",
                 )
             hints_by_kind = {
-                "reachable_input_path": "cite retained evidence from affected_location's changed file; "
-                    "connect input and condition to causal_chain and outcome to user_visible_consequence "
-                    "using concrete shared terms (exact sentences are not required)",
+                "reachable_input_path": (
+                    "Changed-file evidence is present. Connect both input and condition to causal_chain "
+                    "and outcome to user_visible_consequence using concrete shared terms (4+ characters)."
+                    if any(retained[item].source_path == affected_location.rsplit(":", 1)[0] for item in supporting)
+                    else "Cite retained supporting evidence from affected_location's changed file."
+                ),
                 "failing_behavioral_test": "cite an actual retained test execution result "
                     "(test-result category or test runner tool), not test source or a proposed test; "
                     "name the test and its observed failure",

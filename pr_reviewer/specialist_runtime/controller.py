@@ -5227,6 +5227,32 @@ class ReviewController:
                         "to": {"record-unknown": "record_unknown", "new-session": "new_session"}[raw_kind],
                     })
                 if isinstance(self.negotiator, GatewayRoleAdapter):
+                    selected = (raw.get("target"), raw.get("merge_into"))
+                    presented = [item for item in negotiation_state.investigations
+                                 if item.investigation_id in selected]
+                    current = state.investigations.snapshot().investigations
+                    stale = any(item not in current for item in presented)
+                    if presented and (stale or (
+                        "action_revision" in raw and any(
+                            item.investigation_id == raw.get("target")
+                            and item.revision != raw["action_revision"] for item in presented
+                        )
+                    )):
+                        negotiation_state = self._negotiation_state(
+                            state, reconciliation, followup_started, excluded,
+                        )
+                        fresh = compact_negotiation_context(negotiation_state)
+                        raw = self._model_request(
+                            state, role="negotiator", request_id=f"negotiator:{attempt}:refresh",
+                            phase=RunPhase.FOLLOWUP, component=self.negotiator, method="propose",
+                            context={**role_context, "negotiation_state": fresh,
+                                     "negotiation_targets": fresh["targets"],
+                                     "revision_feedback": "Revision mismatch. Reconsider using current questions and evidence.",
+                                     "current_investigations": [
+                                         _json_value(item) for item in negotiation_state.investigations
+                                         if item.investigation_id in selected
+                                     ]},
+                        )
                     proposal = validate_compact_negotiation(raw, negotiation_state)
                 else:
                     # Trusted in-process adapters may still return the legacy

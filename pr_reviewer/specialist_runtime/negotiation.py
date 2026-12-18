@@ -1341,7 +1341,10 @@ def validate_compact_negotiation(
         if not isinstance(handle, str) or handle not in targets or kind not in targets[handle]["allowed_actions"]:
             raise NegotiationError("Select an eligible specialist question")
         source = targets[handle]
-        if type(raw.get("action_revision")) is not int or raw["action_revision"] != source["action_revision"]:
+        # Bind omissions only to the immutable snapshot shown to the scheduler.
+        # The ledger compares both revisions again under lock at application.
+        revision = raw.get("action_revision", source["action_revision"])
+        if type(revision) is not int or revision != source["action_revision"]:
             raise NegotiationError("action_revision must match the selected investigation")
         if not isinstance(reason, str) or not reason.strip():
             raise NegotiationError("Give a reason for retiring the question")
