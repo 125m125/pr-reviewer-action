@@ -17,6 +17,10 @@ def test_diff_scan_defaults_on_and_can_be_disabled_globally_or_per_component():
         {"id": "docs", "paths": ["docs/**"], "diff_scan": False},
     ]
     policy = parse_review_policy({"version": 3, "components": components})
+    assert policy.diff_scan_mode == "chunked"
+    assert parse_review_policy({"version": 3, "diff_scan_mode": "paginated"}).diff_scan_mode == "paginated"
+    with pytest.raises(ValueError, match="diff_scan_mode"):
+        parse_review_policy({"version": 3, "diff_scan_mode": False})
     assert policy.diff_scan_for("api")
     assert policy.diff_scan_for("")
     assert not policy.diff_scan_for("docs")

@@ -17,7 +17,7 @@ from .types import BudgetLimits, PhaseShares
 _V3_TOP_LEVEL_KEYS = frozenset({
     "version", "components", "recipes", "coverage_rules", "sources",
     "generated_artifacts", "verdict_policy", "publishing", "exclude",
-    "ownership_precedence", "boundaries", "diff_scan",
+    "ownership_precedence", "boundaries", "diff_scan", "diff_scan_mode",
 })
 _V1_TOP_LEVEL_KEYS = frozenset({
     "version", "components", "recipes", "generated_artifacts", "exclude",
@@ -231,6 +231,7 @@ class ReviewPolicy:
     )
 
     diff_scan: bool = True
+    diff_scan_mode: str = "chunked"
 
     def diff_scan_for(self, component_id: str) -> bool:
         return self.diff_scan and not any(
@@ -273,6 +274,7 @@ class ReviewPolicy:
             })
         return {
             "version": self.version,
+            **({"diff_scan_mode": self.diff_scan_mode} if self.diff_scan_mode != "chunked" else {}),
             **({"diff_scan": False} if not self.diff_scan else {}),
             "components": [_thaw(item) for item in self.components],
             "ownership_precedence": list(self.ownership_precedence),
@@ -824,6 +826,9 @@ def _parse_v3_policy(data: Mapping[str, Any]) -> ReviewPolicy:
         raise ValueError(f"policy contains unknown top-level keys: {', '.join(sorted(unknown))}")
     if not (set(data) - {"version"}):
         raise ValueError("review policy must define at least one configuration section")
+    mode = data.get("diff_scan_mode", "chunked")
+    if mode not in ("chunked", "paginated"):
+        raise ValueError("diff_scan_mode must be chunked or paginated")
     scan = data.get("diff_scan", True)
     if not isinstance(scan, bool):
         raise ValueError("policy diff_scan must be a boolean")
@@ -867,6 +872,7 @@ def _parse_v3_policy(data: Mapping[str, Any]) -> ReviewPolicy:
         raise ValueError("recipe ids must be unique")
     return ReviewPolicy(
         diff_scan=scan,
+        diff_scan_mode=mode,
         components=components,
         ownership_precedence=precedence,
         boundaries=boundaries,
@@ -890,6 +896,7 @@ def _parse_v3_policy(data: Mapping[str, Any]) -> ReviewPolicy:
 def _policy_sections(policy: ReviewPolicy) -> dict[str, object]:
     return {
         "diff_scan": policy.diff_scan,
+        "diff_scan_mode": policy.diff_scan_mode,
         "components": policy.components,
         "ownership_precedence": policy.ownership_precedence,
         "boundaries": policy.boundaries,
@@ -971,6 +978,7 @@ def authorize_policy_change(
             # making a base recipe silently stop matching.
             components=base_policy.components,
             diff_scan=base_policy.diff_scan,
+            diff_scan_mode=base_policy.diff_scan_mode,
             ownership_precedence=base_policy.ownership_precedence,
             boundaries=base_policy.boundaries,
             recipes=recipes,

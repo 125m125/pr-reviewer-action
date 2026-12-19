@@ -6394,6 +6394,139 @@ def test_investigation_updates_reappear_after_checkpoint_reconstruction():
     assert "The caller rejects retries." in json.dumps(session.conversation.events)
 
 
+def chunk_session(replies, execute, *, handler=lambda _: {"accepted": True}, **kwargs):
+    session = make_session(ScriptedGateway(replies), execute_tool=execute, tool_calls=24,
+                           tool_schemas=[{"name": "read_pr_diff"}, {"name": "read_file"}], **kwargs)
+    session.bind_investigation_handler(handler, lambda: (), start_scan=True, scan_mode="chunked")
+    return session
+
+
+def chunk_page(path, offset=1, more=False, size=1):
+    return {"path": path, "status": "ok", "patch": f"+chunk{offset}" + "x" * size + "\n",
+            "range": {"offset": offset, "lines": 1, "returned_lines": 1, "has_more": more}}
+
+
+def test_chunk_scan_executor_to_deep_review(monkeypatch, tmp_path):
+    import io
+    from pr_reviewer import tool_executors
+
+    class FakeProcess:
+        def __init__(self, args, **kwargs):
+            path = args[-1]
+            self.stdout = io.BytesIO((f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n-old\n+new\n").encode())
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr(tool_executors.subprocess, "Popen", FakeProcess)
+    allowed = ("a.py", "tests/test_a.py")
+
+    def execute(name, args, *, max_response_bytes, timeout_sec, deadline_at):
+        return tool_executors.execute_tool_request(
+            name, args, str(tmp_path), set(), "", (), max_response_bytes, timeout_sec,
+            base_sha="1" * 40, head_sha="2" * 40, allowed_diff_paths=allowed, deadline_at=deadline_at,
+        )
+
+    session = chunk_session([
+        tool_call_response("advance_scan", {"reason": "The caller and test agree."}),
+        checkpoint_response(inspected=[], unresolved=["OB-code","OB-tests"]),
+    ], execute)
+    catalogs = []
+    complete = session.gateway.complete
+
+    def capture(request):
+        catalogs.append({item["name"] for item in request.conversation.tool_schemas})
+        return complete(request)
+
+    session.gateway.complete = capture
+    session.explore()
+    assert catalogs[0] == {"advance_scan"}
+    assert "read_file" in catalogs[1] and "advance_scan" not in catalogs[1]
+    assert session._scan_outcome["status"] == "complete"
+    assert {record.source_path for record in session._compacted_evidence.values()} == set(allowed)
+    assert "new" in session.gateway.requests[0].messages
+    assert "The caller and test agree" in session.gateway.requests[1].messages
+
+
+def test_chunk_scan_reserves_deep_review_when_more_questions_pending():
+    def execute(name, args):
+        return {"status": "ok", "result": chunk_page("a.py")}
+
+    session = chunk_session([
+        tool_call_response("advance_scan", {"more": True, "investigation_updates": [{"question": question}]})
+        for question in ("first", "second", "third")
+    ], execute, pr_changed_files=("a.py",), model_turns=6)
+    session._run_chunk_scan()
+    assert session._scan_outcome["status"] == "partial"
+    assert session._scan_outcome["remaining_path_count"] == 1
+    assert session.budget.remaining_model_turns() == 3
+
+
+def test_chunk_scan_keeps_evidence_and_notes_and_drops_consumed_patch():
+    def execute(name, args):
+        assert name == "read_pr_diff"
+        offset = args["offset"]
+        return {"status": "ok", "result": chunk_page(args["path"], offset, offset < 3, 9000)}
+
+    session = chunk_session([
+        tool_call_response("advance_scan", {"reason": "first section settled"}),
+        tool_call_response("advance_scan", {"reason": "last section settled"}),
+    ], execute, pr_changed_files=("a.py",), max_context_tokens=10000)
+    session._run_chunk_scan()
+    assert session._scan_outcome["status"] == "complete"
+    assert session._scan_outcome["chunks"] == 2
+    assert len(session._compacted_evidence) == 3
+    first, second = session.gateway.requests
+    assert "+chunk1" in first.messages and "+chunk1" not in second.messages
+    assert "first section settled" in second.messages and "+chunk3" in second.messages
+    assert "+chunk" not in str(session.conversation.events)
+    assert "last section settled" in session.scan_notes
+    assert not session._scan_remaining()
+    assert "read_file" in {tool["name"] for tool in session.conversation.tool_schemas}
+
+
+def test_chunk_scan_batch_preserves_block_and_retries_only_rejected():
+    calls = []
+
+    def execute(name, args):
+        assert set(args["paths"]) == {"a.py", "tests/test_a.py"}
+        return {"status": "error", "result": {"patches": [
+            chunk_page("a.py"), chunk_page("other.py"),
+            {"path": "tests/test_a.py", "status": "error", "policy_blocked": True},
+        ]}}
+
+    def handler(request):
+        calls.append(request["question"])
+        return {"accepted": request["question"] != "bad", "reason": "fix question"}
+
+    session = chunk_session([
+        tool_call_response("advance_scan", {"investigation_updates": [{"question": "first"}, {"question": "bad"}]}),
+        tool_call_response("advance_scan", {"investigation_updates": [{"question": "fixed"}]}),
+    ], execute, handler=handler)
+    session._run_chunk_scan()
+    assert calls == ["first", "bad", "fixed"]
+    assert session._scan_outcome["status"] == "partial"
+    assert session._scan_outcome["policy_blocked_paths"] == ["tests/test_a.py"]
+    assert len(session._compacted_evidence) == 1
+    assert "fix question" in session.gateway.requests[-1].messages
+
+
+@pytest.mark.parametrize("bad_range", [True, False])
+def test_chunk_scan_falls_back_without_credit_for_missing_or_unacknowledged_page(bad_range):
+    def execute(name, args):
+        page = chunk_page("a.py")
+        if bad_range:
+            page["range"]["omitted_lines"] = [1]
+        return {"status": "ok", "result": page}
+
+    session = chunk_session([invalid_response(), invalid_response()], execute, pr_changed_files=("a.py",))
+    session._run_chunk_scan()
+    assert session._scan_pending()
+    assert session._scan_remaining() == [{"path": "a.py", "offset": 1}]
+    assert len(session.gateway.requests) == (0 if bad_range else 2)
+    assert not session._compacted_evidence
+
+
 def test_finish_scan_unlocks_deep_tools_in_the_same_session():
     def execute(_name, args):
         return {"status": "ok", "result": {"path": "a.py", "patch": "+new\n", "range": {

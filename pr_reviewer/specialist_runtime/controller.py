@@ -3968,6 +3968,7 @@ class ReviewController:
                     item for item in state.investigations.snapshot().investigations
                     if item.owner_assignment_id == assignment.id
                 ),
+                **({"scan_mode": state.inputs.policy.diff_scan_mode} if isinstance(session, SpecialistSession) else {}),
                 start_scan=(lease.phase is RunPhase.INITIAL and not assignment.investigation_leads
                             and state.inputs.policy.diff_scan_for(assignment.owner_component_id)),
             )

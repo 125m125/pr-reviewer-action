@@ -19,6 +19,16 @@ def test_planner_sees_remainder_excerpts_and_owned_metadata_only():
     assert "assigned contents" not in repr(context)
 
 
+def test_directory_workload_distinguishes_unmeasured_files_from_empty_diffs():
+    context = planner_context(
+        {"pkg/a": {"diff_bytes": 1100, "additions": 44, "deletions": 17}},
+        ("pkg/a", "pkg/b"), {}, (), (), (), max_groups=2,
+    )
+    assert context["directory_workload"]["pkg/"] == {
+        "diff_bytes": 1100, "additions": 44, "deletions": 17, "measured_paths": 1, "total_paths": 2,
+    }
+
+
 def test_refinement_preserves_coverage_and_rejects_foreign_paths():
     base = CoverageObligation(
         "base", "component", "repository-remainder", owner_component_id="repository-remainder",

@@ -42,6 +42,17 @@ def planner_context(facts, remainder_paths, path_owners, components, boundaries,
     # Sample across the whole sorted manifest when it cannot be shown in full.
     sample = _sample(remainder_paths)
     counts = _directory_counts(remainder_paths) if max_groups > 1 else {}
+    workload = {}
+    for prefix, total in counts.items():
+        keys = ("diff_bytes", "additions", "deletions")
+        measured = [facts[path] for path in remainder_paths if path.startswith(prefix)
+                    and isinstance(facts.get(path), Mapping)
+                    and all(type(facts[path].get(key)) is int for key in keys)]
+        if measured:
+            workload[prefix] = {
+                "measured_paths": len(measured), "total_paths": total,
+                **{key: sum(row[key] for row in measured) for key in keys},
+            }
     for path in (sample[::4] if len(remainder_paths) > 160 else sample[:40]):
         row = facts.get(path)
         if not isinstance(row, Mapping):
@@ -61,6 +72,7 @@ def planner_context(facts, remainder_paths, path_owners, components, boundaries,
     return {
         "remainder_paths": sample,
         "directory_counts": counts,
+        **({"directory_workload": workload} if workload else {}),
         "sampled_counts": {d: sum(path.startswith(d) for path in sample) for d in counts}
                           if len(sample) < len(remainder_paths) else {},
         "omitted_remainder_path_count": max(0, len(remainder_paths) - 160),

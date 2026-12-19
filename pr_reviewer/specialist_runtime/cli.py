@@ -160,6 +160,7 @@ _ROLE_SYSTEM = {
         "remainder paths in order. Group by complete package or directory prefixes first. "
         "sampled_counts shows how few files you see per directory. Never enumerate a sample as a package. "
         "For intentional individual exceptions use a group object with paths and rationale. "
+        "Use directory_workload to balance coherent groups. Totals cover only measured_paths. "
         "When remainder_paths is sampled, "
         "directory_counts covers the full remainder for the listed prefixes. Use [\"<remaining>\"] as "
         "the final group to collect all leftovers, including omitted files. No globs. "
@@ -390,7 +391,8 @@ _ROLE_SYSTEM = {
 _SPECIALIST_SYSTEM = (
     "You are one durable code-review specialist. Investigate only the immutable assignment "
     "and permitted boundaries with the advertised read-only tools. Inspect the assigned changed "
-    "diffs first with read_pr_diff, using the supplied changed_context only as bounded orientation. "
+    "diffs first. When advance_scan is offered, use the delivered chunk and advance_scan only. "
+    "Otherwise read missing diff ranges with read_pr_diff, using the supplied changed_context only as bounded orientation. "
     "Then use read_file for the minimum surrounding source, declarations, callers, or tests needed "
     "to evaluate the assigned predicates; do not start with generic whole-file exploration. "
     "A successful tool call can still be bounded or truncated. A truncation marker, omitted range, "

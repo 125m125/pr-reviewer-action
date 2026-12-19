@@ -154,6 +154,8 @@ def test_authoritative_change_facts_stay_capped_when_api_patches_are_missing(
         change_facts=change_facts,
     )
 
+    assert change_facts["facts"][paths[0]]["additions"] == 2
+    assert change_facts["facts"][paths[0]]["deletions"] == 0
     assert change_facts["included_path_count"] == 500
     assert change_facts["omitted_path_count"] == 1
     assert len(change_facts["facts"]) == 500

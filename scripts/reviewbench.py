@@ -135,7 +135,7 @@ def make_tool_audit(path):
                 sanitized[key], _ = _sanitize_value(value, key)
             except ValueError:
                 sanitized[key] = "[invalid target]"
-        event = {"initiator": "model", "session": session, "tool": tool,
+        event = {"initiator": "controller" if stage == "diff_scan" else "model", "session": session, "tool": tool,
                  "external_capable": tool in EXTERNAL_TOOLS,
                  "target": sanitized, "outcome": outcome, "stage": stage,
                  "returned_content": returned_content}
