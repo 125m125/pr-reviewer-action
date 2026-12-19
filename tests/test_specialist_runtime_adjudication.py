@@ -190,6 +190,24 @@ def test_nearby_merge_requires_two_confirmed_anchors_and_critic_proof(line, basi
     assert len(result.accepted) == expected
 
 
+@pytest.mark.parametrize("reason,expected", [("Same function.", 2), ("Replace both break sites in the loop.", 1)])
+def test_distant_same_file_merge_needs_shared_expression_and_specific_fix(reason, expected):
+    store = EvidenceStore(added_lines={"src/store.py": frozenset({41, 410})})
+    ids = [store.add_tool_result(
+        session_id=f"s{i}", tool="read_file", arguments={"path": "src/store.py", "offset": i},
+        result={"status": "ok", "content": f"for item in items: break # {i}"}, category="implementation",
+    ).id for i in (1, 2)]
+    candidates = [_candidate(name, claim=f"{name} uses `break` in `for item in items` and skips later writes",
+                             location=f"src/store.py:{line}", evidence_ids=(eid,))
+                  for name, line, eid in zip(("source", "target"), (410, 41), ids)]
+    result = _adjudicate(candidates, {"decisions": [
+        {"candidate_id": "target", "action": "keep"},
+        {"candidate_id": "source", "action": "merge", "target_id": "target",
+         "merge_basis": {"same_fix": reason, "source_evidence_id": ids[0], "target_evidence_id": ids[1]}},
+    ]}, store)
+    assert len(result.accepted) == expected
+
+
 def test_cross_batch_dedup_can_only_merge_previously_accepted_findings():
     from pr_reviewer.specialist_runtime.adjudication import merge_accepted_findings
 

@@ -4221,6 +4221,24 @@ def test_scheduler_consolidates_duplicate_and_administrative_work_before_resume(
     assert len(sessions) == 1 and sessions[0].calls == 2
 
 
+def test_scheduler_timeout_at_cutoff_cannot_start_a_fallback_investigation(tmp_path):
+    now = [0.0]
+
+    def expire(request):
+        now[0] = 90.01
+        raise TimeoutError("exploration budget consumed")
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        return _InvestigationResumeSession(assignment, evidence_store, obligations, expected_session_id)
+
+    result = _controller(tmp_path, session_factory=factory, negotiator=expire,
+                         clock=lambda: now[0]).run(_inputs(tmp_path))
+    assert now[0] > 90
+    assert not any(e.kind in {"investigation_attempt_started", "specialist_hook_timed_out"}
+                   for e in result.events)
+    assert not result.artifact["degradation"]
+
+
 def test_negotiator_failure_uses_live_budget_fallback_resume(tmp_path):
     sessions = []
 

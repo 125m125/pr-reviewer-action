@@ -120,6 +120,8 @@ def test_scheduler_only_offers_retirement_for_eligible_specialist_questions():
                "merge_into": "I2", "reason": "Same unresolved retry."}
     action, = validate_compact_negotiation(request, state).actions
     assert action.target_revision == 1 and action.estimated_turns == 0
+    with pytest.raises(NegotiationError, match="Missing merge_into"):
+        validate_compact_negotiation({k: v for k, v in request.items() if k != "merge_into"}, state)
     implicit = {k: v for k, v in request.items() if k != "action_revision"}
     assert validate_compact_negotiation(implicit, state).actions == (action,)
     assert validate_compact_negotiation(

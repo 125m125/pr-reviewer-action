@@ -581,6 +581,9 @@ _INVESTIGATION_GUIDANCE = (
     "Report it or open a separate investigation even when the original question is settled. "
     "Verify the real contract behind a mock before relying on its behavior. "
     "For answers indicating a defect, set disposition to suspected_defect or confirmed_defect. "
+    "Before no_defect, distinguish a working safeguard from missing required behavior. "
+    "If the operation never runs, silently skips work or succeeds without effect, check whether "
+    "that is itself a failure. Report it or record a separate question. "
     "To dismiss a concrete concern as no_defect, explain what evidence rules out the failure. "
     "Intent, unfinished work, documentation or passing tests alone may leave the scenario open. "
     "If the premise is unverified, name the missing fact and next check or blocker. "
@@ -1022,6 +1025,8 @@ def _checkpoint_shape_instruction(schema: dict[str, Any]) -> str:
         " Required keys: " + ", ".join(required) + "."
         " JSON shape starts with " + json.dumps(example) + "."
         " Field limits: " + "; ".join(bounds) + "."
+        " If a check passed only because required behavior is missing or ineffective, "
+        "submit the separate defect in new_candidates or preserve it in investigation_updates."
         " Optional specialist_notes (<=800 characters) replaces only your prior notes. "
         "Keep cumulative corrections and cross-area interactions. Omit if unchanged. "
         "The initial overview and scan notes are preserved separately."
@@ -3371,6 +3376,7 @@ class SpecialistSession:
         tools_enabled: bool,
         schema: dict[str, Any] | None,
         purpose: str = "unknown",
+        timeout_cap: float | None = None,
         max_output_tokens: int | None = None,
         allow_compaction: bool = True,
         allow_gateway_fallbacks: bool = True,
@@ -3480,7 +3486,8 @@ class SpecialistSession:
                     "model context limit cannot admit input and requested output"
                 )
         timeout = self.lease.request_timeout(
-            self.request_timeout_sec, now=self.clock(),
+            min(self.request_timeout_sec, timeout_cap) if timeout_cap is not None else self.request_timeout_sec,
+            now=self.clock(),
         )
         self._reserve_model_turn()
         if tools_enabled:
@@ -4646,6 +4653,11 @@ class SpecialistSession:
                 candidate_ids=(candidate.candidate_id,),
             )
         receipt: dict[str, object] = {"accepted": True, "target": next_target}
+        if candidate.investigation_id:
+            receipt["investigation_hint"] = (
+                f"Report linked to {candidate.investigation_id}. If still open, record whether "
+                "this settles it or update next_action with a distinct remaining check."
+            )
         path, line, _ = _candidate_path(candidate.affected_location)
         added = self.evidence_store.added_lines
         if added is not None and added.get(path) and line not in added[path]:
@@ -9721,14 +9733,29 @@ class SpecialistSession:
             + json.dumps({"question": question, "claim": candidate.claim,
                           "location": candidate.affected_location, "causal_chain": candidate.causal_chain,
                           "consequence": candidate.user_visible_consequence,
-                          "original_evidence_ids": candidate.supporting_evidence_ids})
+                          "original_evidence_ids": candidate.supporting_evidence_ids,
+                          "untrusted_original_excerpts": [
+                              {"id": eid, "path": record.source_path, "excerpt": record.content[:1000]}
+                              for eid in candidate.supporting_evidence_ids[:6]
+                              if (record := self.evidence_store.lookup_canonical(eid)) is not None
+                          ]})
         )
         self.state = SessionState.EXPLORING
         decision = {}
-        for step in range(5):
-            final = step == 4 or self.budget.remaining_model_turns() <= 1 or not tools
+        repair = False
+        started = self.clock()
+        reserve = min(self.lease.remaining(now=started) / 3, self.request_timeout_sec)
+        while self.budget.remaining_model_turns() and self.lease.active(now=self.clock()):
+            remaining = self.lease.remaining(now=self.clock())
+            final = (repair or self.budget.remaining_model_turns() <= 2 or not tools
+                     or not self.budget.remaining_tool_calls() or remaining <= reserve * 1.5
+                     or self._checkpoint_pressure_due())
             if final:
-                self.conversation.add_user("Conclude now with the requested JSON. Keep verification if uncertain.")
+                self.conversation.add_user(
+                    ("The last response was invalid. " if repair else "")
+                    + 'Tools are disabled. Return ONLY JSON, no tool markup. Example if uncertain: '
+                    '{"outcome":"keep_verification","evidence_ids":[],"conclusion":"Specify missing evidence."}'
+                )
             turn = self._request(
                 tools_enabled=not final, schema=None if not final else {
                     "type": "object", "properties": {
@@ -9738,17 +9765,35 @@ class SpecialistSession:
                         "conclusion": {"type": "string"},
                     }, "required": ["outcome", "evidence_ids", "conclusion"], "additionalProperties": False,
                 }, purpose="candidate-verification", allow_compaction=False,
+                timeout_cap=(remaining if repair or self.budget.remaining_model_turns() == 1 else
+                             remaining * 0.75 if final else remaining - reserve),
             )
-            if not turn.tool_calls:
-                if turn.finish_reason not in {"length", "max_tokens"}:
-                    decision = _json_object(turn.content) or {}
-                break
-            if final or any(call.get("name") not in {item["name"] for item in tools} for call in turn.tool_calls):
-                break
+            if final or not turn.tool_calls:
+                parsed = (_json_object(turn.content) if not turn.tool_calls
+                          and turn.finish_reason not in {"length", "max_tokens"}
+                          and "<tool_call" not in turn.content else None)
+                if (isinstance(parsed, dict) and parsed.get("outcome") in ("drop", "resubmit", "keep_verification")
+                        and isinstance(parsed.get("conclusion"), str) and parsed["conclusion"].strip()
+                        and isinstance(parsed.get("evidence_ids"), list)
+                        and (parsed["outcome"] == "keep_verification" or parsed["evidence_ids"])):
+                    decision = parsed
+                    break
+                decision = {"outcome": "keep_verification", "evidence_ids": [],
+                            "conclusion": "Verifier did not return a usable decision with supporting evidence."}
+                if repair:
+                    break
+                repair = True
+                continue
+            if any(call.get("name") not in {item["name"] for item in tools} for call in turn.tool_calls):
+                tools = []
+                continue
             self.conversation.add_assistant_turn(
                 reasoning=turn.reasoning, content=turn.content, calls=turn.tool_calls,
             )
-            self._execute_calls(turn.tool_calls)
+            if self._execute_calls(turn.tool_calls):
+                self.budget.reset_no_progress_streak("verification evidence")
+            elif self.budget.record_no_progress() >= self.max_no_progress_streak:
+                tools = []
             if self._tool_calls_deferred_for_checkpoint:
                 tools = []
         draft = decision.pop("new_candidate", None)

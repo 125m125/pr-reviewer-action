@@ -770,7 +770,7 @@ def _critic_response_diagnostics(value: object) -> dict[str, object]:
                 action_count += 1
                 extra_fields.update(
                     str(key) for key in row
-                    if key not in {"candidate_id", "action", "target_id", "review_thread", "verification_question"}
+                    if key not in {"candidate_id", "action", "target_id", "review_thread", "verification_question", "merge_basis"}
                 )
     return {
         "response_digest": _digest(value),
@@ -1438,12 +1438,14 @@ def _overview_text(value: object, label: str, *, limit: int) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"change overview {label} must be non-empty text")
     text = " ".join(value.split())
-    if len(text) > limit:
+    if len(text) > limit and label != "uncertainty":
         raise ValueError(f"change overview {label} exceeds its bound")
     if _PROHIBITED_OVERVIEW_CLAIM.search(text):
         raise ValueError(
             f"change overview {label} claims verdict, findings, or coverage"
         )
+    if label == "uncertainty" and len(text) > limit:
+        return text[:limit - 3].rsplit(" ", 1)[0] + "..."
     if label == "overview" and len(re.findall(r"[.!?](?:\s|$)", text)) != 1:
         raise ValueError("change overview must be exactly one sentence")
     return text
@@ -1565,6 +1567,8 @@ def _validated_change_overview(
     key_changes: list[dict[str, str]] = []
     seen_paths: set[str] = set()
     for row in raw_changes:
+        if isinstance(row, Mapping) and set(row) == {"path", "summary"}:
+            row = {**row, "component": path_components.get(str(row["path"]), "")}
         if not isinstance(row, Mapping) or set(row) != {
             "path", "component", "summary",
         }:
@@ -2943,6 +2947,8 @@ class ReviewController:
             float(state.inputs.config.model_request_timeout_sec),
             lease.remaining(now=self.clock()),
         )
+        if phase is RunPhase.FOLLOWUP and timeout <= 0:
+            return False, None
         detached_args = tuple(freeze_callback_value(args))
         state.journal.emit("specialist_hook_started", {
             "session_id": session_id, "hook": hook, "phase": phase.value,
@@ -4941,7 +4947,7 @@ class ReviewController:
             }[record.status]
             if previous is not None and previous.status is InvestigationLeadStatus.RESOLVED_CANDIDATE:
                 status = previous.status
-            if candidate_ids:
+            if candidate_ids and not (record.status == "open" and record.can_consolidate):
                 status = InvestigationLeadStatus.RESOLVED_CANDIDATE
             if any(item.outcome == "executing" for item in attempts):
                 status = InvestigationLeadStatus.SCHEDULED
@@ -5248,11 +5254,7 @@ class ReviewController:
             })
             return ()
         if not state.deadline.exploration_allowed(now=self.clock()):
-            self._degrade(state, "deadline", "exploration cutoff reached before follow-up")
-            try:
-                return (fallback_next_action(negotiation_state),)
-            except NegotiationError:
-                return ()
+            return ()
         if (
             negotiation_state.remaining_deadline_sec
             < negotiation_state.seconds_per_turn
@@ -5288,6 +5290,8 @@ class ReviewController:
                     method="propose",
                     context=role_context,
                 )
+                if not state.deadline.exploration_allowed(now=self.clock()):
+                    return ()
                 if not isinstance(raw, Mapping):
                     raise NegotiationError("negotiator result must be an object")
                 raw_kind = raw.get("kind")
@@ -5306,7 +5310,8 @@ class ReviewController:
                                  if item.investigation_id in selected]
                     current = state.investigations.snapshot().investigations
                     stale = any(item not in current for item in presented)
-                    if presented and (stale or (
+                    missing_destination = raw_kind == "merge" and not raw.get("merge_into")
+                    if presented and (missing_destination or stale or (
                         "action_revision" in raw and any(
                             item.investigation_id == raw.get("target")
                             and item.revision != raw["action_revision"] for item in presented
@@ -5321,12 +5326,18 @@ class ReviewController:
                             phase=RunPhase.FOLLOWUP, component=self.negotiator, method="propose",
                             context={**role_context, "negotiation_state": fresh,
                                      "negotiation_targets": fresh["targets"],
-                                     "revision_feedback": "Revision mismatch. Reconsider using current questions and evidence.",
+                                     "revision_feedback": (
+                                         "Missing merge_into. Choose an eligible destination from merge_targets "
+                                         "or reconsider the action." if missing_destination else
+                                         "Revision mismatch. Reconsider using current questions and evidence."
+                                     ),
                                      "current_investigations": [
                                          _json_value(item) for item in negotiation_state.investigations
                                          if item.investigation_id in selected
                                      ]},
                         )
+                    if not state.deadline.exploration_allowed(now=self.clock()):
+                        return ()
                     proposal = validate_compact_negotiation(raw, negotiation_state)
                 else:
                     # Trusted in-process adapters may still return the legacy
@@ -5366,6 +5377,8 @@ class ReviewController:
                     "action": "deterministic-fallback",
                     "reason": _bounded_error(exc),
                 })
+        if not state.deadline.exploration_allowed(now=self.clock()):
+            return ()
         try:
             action = fallback_next_action(negotiation_state)
             state.journal.emit("negotiation_adjustment", {
@@ -5675,6 +5688,8 @@ class ReviewController:
                     None,
                 )
             try:
+                if not state.deadline.exploration_allowed(now=self.clock()):
+                    return False, None
                 attempt = self._claim_investigation(state, action, assignment)
             except ValueError as exc:
                 state.journal.emit("investigation_schedule_rejected", {
@@ -5697,6 +5712,8 @@ class ReviewController:
             return f"{prefix}-{serial}"
 
         for action in actions:
+            if not state.deadline.exploration_allowed(now=self.clock()):
+                break
             state.journal.emit("negotiation_action", {
                 "kind": action.kind,
                 "session_id": action.session_id,
@@ -6487,7 +6504,7 @@ class ReviewController:
         assignment = replace(
             owner, id="verify-" + _digest(key)[:16], title="Verify one candidate premise",
             objective=question, investigation_leads=(),
-            model_turn_limit=min(5, turns, owner.model_turn_limit or config.session_limits.model_turns),
+            model_turn_limit=min(turns, owner.model_turn_limit or config.session_limits.model_turns),
             tool_call_limit=min(tools, owner.tool_call_limit or config.session_limits.tool_calls),
         )
         if assignment.id in state.assignments:
@@ -6583,7 +6600,7 @@ class ReviewController:
             state.investigations.finish(attempt, completed=True)
             state.journal.emit("candidate_verification_completed", {
                 "candidate_id": candidate.candidate_id, "investigation_id": record.investigation_id,
-                "outcome": outcome, "evidence_ids": citations,
+                "outcome": outcome, "evidence_ids": citations, "conclusion": conclusion,
             })
 
     def _verify_critic_requests(self, state, context, critic_result):
@@ -6602,7 +6619,11 @@ class ReviewController:
             key = row["candidate_id"]
             candidate = candidates[key]
             try:
-                result = self._verification_research(state, candidate, question, cutoff, discoveries)
+                pending = sum(item["action"] == "request_verification" and bool(item.get("verification_question"))
+                              for item in rows[index:])
+                start = self.clock()
+                share_end = start + (cutoff - start) / max(1, pending)
+                result = self._verification_research(state, candidate, question, share_end, discoveries)
                 if not result:
                     continue
                 outcome, citations, conclusion = result
@@ -9236,7 +9257,7 @@ class ReviewController:
                     attempt=round_index + 1,
                     excluded_obligation_ids=unproductive_obligation_ids,
                 )
-                if not actions:
+                if not actions or not state.deadline.exploration_allowed(now=self.clock()):
                     break
                 followups = self._followup_assignments(state, actions)
                 if all(action.kind in {"merge", "dismiss"} for action in actions):

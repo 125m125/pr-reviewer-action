@@ -442,6 +442,7 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
                 for item in state.assignments
             ) else {}),
             "summary": lead.summary,
+            **({"reported_candidates": len(lead.candidate_ids)} if lead.candidate_ids else {}),
             **({"supporting_paths": lead.supporting_paths} if lead.supporting_paths else {}),
             **({"boundary_change_scope": boundary_scopes[lead.lead_id]} if lead.lead_id in boundary_scopes else {}),
             "allowed_actions": tuple(dict.fromkeys(allowed_actions)),
@@ -488,6 +489,7 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             if len(group) > 1:
                 row["allowed_actions"] += ("merge",)
                 row["merge_group"] = group[0]["handle"]
+                row["merge_targets"] = tuple(peer["handle"] for peer in group if peer is not row)
     open_paths = {
         path for item in obligations for path in item.scope
     } | {
@@ -1362,6 +1364,8 @@ def validate_compact_negotiation(
         if not isinstance(reason, str) or not reason.strip():
             raise NegotiationError("Give a reason for retiring the question")
         destination = raw.get("merge_into", "")
+        if kind == "merge" and not destination:
+            raise NegotiationError("Missing merge_into. Choose a handle from merge_targets.")
         if kind == "merge" and (
             not isinstance(destination, str) or destination == handle or destination not in targets
             or targets[destination].get("merge_group") != source["merge_group"]

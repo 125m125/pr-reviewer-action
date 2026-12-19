@@ -927,7 +927,17 @@ def merge_rejection(
         if source.deduplication_key == target.deduplication_key:
             return None
         if not _merge_compatible(_candidate_from_accepted(source), _candidate_from_accepted(target), added_lines):
-            return "same-file-lacks-shared-root-evidence-or-confirmed-line"
+            # For distant sites require a specific shared expression in both
+            # claims, a common operation in the rationale and distinct anchors.
+            def expressions(finding):
+                return set(re.findall(r"`([^`\n]{4,120})`", finding.claim))
+            shared = expressions(source) & expressions(target)
+            confirmed = added_lines.get(source.affected_file, frozenset())
+            if not (source.line in confirmed and target.line in confirmed
+                    and any(len(expr.split()) >= 2 for expr in shared)
+                    and any(expr in basis.get("same_fix", "") for expr in shared)
+                    and basis.get("source_evidence_id") != basis.get("target_evidence_id")):
+                return "same-file-lacks-shared-root-evidence-or-confirmed-line"
     scope = "same-file" if same_file else "cross-file"
     if not basis:
         return f"{scope}-same-fix-and-two-citations-required"

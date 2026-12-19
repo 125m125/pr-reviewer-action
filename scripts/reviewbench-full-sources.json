@@ -1,5 +1,9 @@
 [
   {
+    "host": "vite.dev",
+    "path_prefixes": ["/guide/"]
+  },
+  {
     "host": "libtiff.gitlab.io",
     "path_prefixes": ["/libtiff/"]
   },

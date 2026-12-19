@@ -1113,6 +1113,23 @@ def test_verification_can_drop_original_and_report_a_different_supported_failure
     assert result.advertised_tools == ("read_file",)
 
 
+def test_verification_can_read_past_five_turns_and_repairs_textual_tool_call():
+    gateway = ScriptedGateway([
+        *(tool_call_response("read_file", {"path": f"module{i}.py"}) for i in range(6)),
+        invalid_response("<tool_call>read_file</tool_call>"),
+        invalid_response('{"outcome":"keep_verification","conclusion":"Missing contract","evidence_ids":[]}'),
+    ])
+    session = make_session(gateway, model_turns=8, tool_calls=10,
+                           tool_schemas=[{"name": "read_file", "parameters": {"type": "object"}}])
+    result, decision = session.verify_candidate(SimpleNamespace(
+        claim="Wrong value", affected_location="a.py:4", causal_chain="Missing check",
+        user_visible_consequence="Wrong state", supporting_evidence_ids=(),
+    ), "Is the input validated?")
+    assert result.budget.tool_calls == 6
+    assert decision["conclusion"] == "Missing contract"
+    assert "Tools are disabled" in gateway.requests[-1].messages
+
+
 def test_verification_pass_only_uses_read_tools():
     gateway = ScriptedGateway([
         tool_call_response("read_file", {"path": "a.py"}),
