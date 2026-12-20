@@ -217,7 +217,7 @@ _ROLE_SYSTEM = {
         "and recent_investigation_outcomes. When allowed, dismiss bookkeeping, wording edits, unavailable "
         "tools with no alternate route, and questions already settled by evidence. Explain why in reason. "
         "Use merge for equivalent open questions only: target is the redundant I#, add merge_into with "
-        "the surviving I# from merge_targets. Keep the more actionable next check. "
+        "the surviving I# from merge_targets. Check possible repeats flagged by compare_before_scheduling. Shared paths or references alone do not prove equivalence. If uncertain, keep both. Keep the more actionable next check. "
         'Example: {"kind":"merge","target":"I2","merge_into":"I1","action_revision":1,"reason":"Same check."} '
         "When reported_candidates is present, dismiss if the report settles the question. "
         "Only schedule a distinct remaining check. "
@@ -391,7 +391,7 @@ _ROLE_SYSTEM = {
 _SPECIALIST_SYSTEM = (
     "You are one durable code-review specialist. Investigate only the immutable assignment "
     "and permitted boundaries with the advertised read-only tools. Inspect the assigned changed "
-    "diffs first. When advance_scan is offered, use the delivered chunk and advance_scan only. "
+    "diffs first. When advance_scan is offered, scan the delivered chunk, optionally record intermediate questions with update_investigation, then advance_scan. "
     "Otherwise read missing diff ranges with read_pr_diff, using the supplied changed_context only as bounded orientation. "
     "Then use read_file for the minimum surrounding source, declarations, callers, or tests needed "
     "to evaluate the assigned predicates; do not start with generic whole-file exploration. "
@@ -1515,18 +1515,7 @@ def build_controller(
             *(path for path in pr_changed_files or () if is_lockfile(path)),
         )))
         policy = getattr(session_factory, "source_policy", SourcePolicy(()))
-        fork_state = config.environment.get(
-            "IS_FORK_PR", "unknown",
-        ).strip().lower()
-        tools_allowed = (
-            fork_state == "false"
-            or (
-                fork_state == "true"
-                and config.environment.get(
-                    "TOOL_ENABLE_FOR_FORKS", "false",
-                ).strip().lower() == "true"
-            )
-        )
+        tools_allowed = _tools_allowed(config)
         allowed_repos = tuple(dict.fromkeys(
             item.strip() for item in (
                 config.environment.get("REPO", ""),
@@ -1546,7 +1535,7 @@ def build_controller(
         if tools_allowed:
             tools.append(SPECIALIST_PR_DIFF_SCHEMA)
             tools.append(COMPACTED_EVIDENCE_SCHEMA)
-            if dependency_lookup is not None and fork_state == "false":
+            if dependency_lookup is not None and config.environment.get("IS_FORK_PR", "").strip().lower() == "false":
                 tools.append(dependency_lookup.schema())
                 changed_paths = set(pr_changed_files or ())
                 scoped_paths = (*assigned_diff_paths, *getattr(assignment, "owned_changed_paths", ()))
@@ -3111,6 +3100,41 @@ def _collect_review_threads(config, inputs, *, objection_locations=()):
     )
 
 
+def _tools_allowed(config):
+    fork = config.environment.get("IS_FORK_PR", "unknown").strip().lower()
+    return fork == "false" or (
+        fork == "true" and config.environment.get("TOOL_ENABLE_FOR_FORKS", "false").strip().lower() == "true"
+    )
+
+
+def _search_unavailable(config, policy):
+    if not config.search_url or not _tools_allowed(config):
+        return False
+    repos = [repo.strip() for key in ("REPO", "TOOL_ALLOWED_GH_API_REPOS")
+             for repo in config.environment.get(key, "").split(",") if repo.strip()]
+    tools = web_tool_schemas(config.search_url, policy, config.allow_private_search_url, allowed_repos=repos)
+    if not any(tool.get("name") == "web_search" for tool in tools):
+        return False
+    try:
+        # Fixed, non-repository query through the same endpoint and network guards as web_search.
+        SearxngSearchProvider(config.search_url, request_timeout=5,
+                              allow_private_search_url=config.allow_private_search_url).search("documentation", limit=1)
+    except Exception:
+        return True
+    return False
+
+
+def _search_notice(result, unavailable):
+    searches = [item for item in result.artifact.get("tool_activity", ()) if item.get("tool") == "web_search"]
+    if any(item.get("successful") for item in searches):
+        return result
+    if not unavailable and not any(item.get("errors") for item in searches):
+        return result
+    warning = "> **Search warning** — Web search was unavailable. External verification may be incomplete."
+    handoff = replace(result.handoff, markdown=result.handoff.markdown.rstrip() + "\n\n" + warning + "\n")
+    return replace(result, handoff=handoff)
+
+
 def run_specialist_review(
     config: CliConfig, *, snapshot_root: Path | None = None, operator_policy: Path | None = None,
     tool_audit: Any | None = None,
@@ -3167,7 +3191,12 @@ def run_specialist_review(
             path for path in workspace.inputs.tracked_paths
             if path.rsplit("/", 1)[-1] in MANIFEST_NAMES
         )
+    unavailable = snapshot_root is None and _search_unavailable(
+        config, SourcePolicy.from_review_policy(workspace.inputs.policy),
+    )
     result = controller.run(workspace.inputs)
+    if snapshot_root is None:
+        result = _search_notice(result, unavailable)
     _write_outputs(config, workspace, result)
     return 0
 

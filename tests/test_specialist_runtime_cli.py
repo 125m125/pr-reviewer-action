@@ -26,6 +26,30 @@ from pr_reviewer.specialist_runtime.types import (
 )
 
 
+def test_search_warning_respects_tool_gate_and_recovery(monkeypatch):
+    from types import SimpleNamespace
+    config = SimpleNamespace(search_url="https://example.org/search", allow_private_search_url=False,
+                             environment={"IS_FORK_PR": "true", "REPO": "a/b"})
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(args)
+        raise ConnectionRefusedError("private diagnostic")
+
+    monkeypatch.setattr(cli.SearxngSearchProvider, "search", fail)
+    policy = SimpleNamespace(has_approved_sources=True)
+    assert not cli._search_unavailable(config, policy)
+    assert not calls
+    config.environment["IS_FORK_PR"] = "false"
+    assert cli._search_unavailable(config, policy)
+    result = ReviewResult(artifact={})
+    warned = cli._search_notice(result, True)
+    assert "Search warning" in warned.handoff.markdown
+    assert "private diagnostic" not in warned.handoff.markdown
+    recovered = ReviewResult(artifact={"tool_activity": [{"tool": "web_search", "successful": 1}]})
+    assert cli._search_notice(recovered, True) is recovered
+
+
 def test_historical_collection_uses_action_root_and_immutable_identity(monkeypatch, tmp_path):
     from pr_reviewer.github_review_notes import GhReviewClient
     observed = {}
@@ -2260,8 +2284,8 @@ def test_dependency_tool_advertises_installed_backends_unless_disabled(
         for overrides, hint in (
             ({"package": "github.com/cli/go-gh/v2"}, "'package'"),
             ({"version": "v1.0.0"}, "'version'"),
-            ({"operation": "metadata"}, "'fields'"),
-            ({"path": "index.js", "query": "example"}, "'pattern'"),
+            ({"operation": "metadata", "fields": []}, "'fields'"),
+            ({"query": "example"}, "'pattern'"),
             ({"pattern": "**/*.js"}, "'query'"),
         ):
             result = session.execute_tool("inspect_dependency", {**grep, **overrides})

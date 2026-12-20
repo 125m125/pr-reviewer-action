@@ -488,6 +488,11 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             row["allowed_actions"] += ("dismiss",)
             if len(group) > 1:
                 row["allowed_actions"] += ("merge",)
+                item = ordinary[row["handle"]]
+                reference = re.match(r"^(I\d+)\b", item.question.strip())
+                if reference and any(peer is not row and peer["handle"] == reference[1]
+                                     for peer in group):
+                    row["compare_before_scheduling"] = reference[1]
                 row["merge_group"] = group[0]["handle"]
                 row["merge_targets"] = tuple(peer["handle"] for peer in group if peer is not row)
     open_paths = {

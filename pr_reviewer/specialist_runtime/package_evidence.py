@@ -25,7 +25,11 @@ PACKAGE_SCHEMA = {
         "Inspect an exact published dependency version without installing it. Request only "
         "the data needed for an unanswered question. metadata selects fields (e.g. name, "
         "homepage, repository, types, exports); find lists paths by basename or glob; "
-        "grep returns literal text matches in a glob; read returns a line slice of one file."
+        "grep returns literal text matches in a glob or path. Read returns a line slice of one file. "
+        "Only use published npm packages with their resolved version. "
+        'Examples for operation fields: {"operation":"grep","path":"index.js","query":"parse"}, '
+        '{"operation":"find","pattern":"**/*.ts"}, {"operation":"read","path":"index.js"}, '
+        '{"operation":"metadata","fields":["types"]}. Always include ecosystem, package and version.'
     ),
     "parameters": {
         "type": "object",
@@ -35,8 +39,8 @@ PACKAGE_SCHEMA = {
             "version": {"type": "string", "description": "Exact version, not a range or tag."},
             "operation": {"type": "string", "enum": ["metadata", "find", "grep", "read"]},
             "fields": {"type": "array", "items": {"type": "string"}, "maxItems": 12,
-                       "description": "Required for metadata, e.g. [\"repository\", \"types\"]."},
-            "pattern": {"type": "string", "description": "Required for find and grep. File basename or glob, e.g. **/*.d.ts."},
+                       "description": "Optional for metadata (defaults to name, version, repository, types, main), e.g. [\"repository\", \"types\"]."},
+            "pattern": {"type": "string", "description": "Required for find. For grep supply pattern or path. File basename or glob, e.g. **/*.d.ts."},
             "query": {"type": "string", "description": "Required for grep. Literal, case-sensitive text to find."},
             "path": {"type": "string", "description": "Required for read. Exact package-relative file, e.g. package.json."},
             "start_line": {"type": "integer", "minimum": 1},
@@ -122,14 +126,25 @@ class NpmPackageAdapter:
 
     def _invoke(self, args, directory, timeout):
         # A separate cwd prevents checkout-local .npmrc and workspace discovery.
-        with tempfile.TemporaryFile() as output:
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             result = subprocess.run(
                 [self.executable, *args], cwd=directory, stdin=subprocess.DEVNULL,
-                stdout=output, stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+                stdout=output, stderr=errors, timeout=timeout, check=False,
                 env={**os.environ, "npm_config_ignore_scripts": "true"},
             )
             if result.returncode:
-                raise PackageInspectionError(f"npm {args[0]} failed for this exact version; check the package and version")
+                # Classify npm errors without exposing raw stderr, registry URLs or credentials.
+                errors.seek(0)
+                diagnostic = errors.read(16384).upper()
+                if any(code in diagnostic for code in (b"E404", b"ETARGET")):
+                    detail = "package or exact version unavailable. Check the registry name and resolved lockfile version"
+                elif any(code in diagnostic for code in (b"ENOTFOUND", b"EAI_AGAIN", b"ECONN", b"ETIMEDOUT", b"ENETUNREACH")):
+                    detail = "registry connection failed. Retry later or use local evidence"
+                elif any(code in diagnostic for code in (b"E401", b"E403")):
+                    detail = "registry denied access. Use local evidence"
+                else:
+                    detail = "registry request failed. Check the coordinate and registry availability"
+                raise PackageInspectionError(f"npm {args[0]} failed: {detail}")
             if output.tell() > _METADATA_MAX:
                 raise PackageInspectionError(f"npm {args[0]} output exceeds the inspection size limit")
             output.seek(0)
@@ -213,6 +228,11 @@ class PackageEvidence:
         if operation not in ("metadata", "find", "grep", "read"):
             raise PackageInspectionError("'operation' must be metadata, find, grep, or read")
         fields, pattern, query, path = (args.get(key) for key in ("fields", "pattern", "query", "path"))
+        if operation == "metadata" and "fields" not in args:
+            fields = ["name", "version", "repository", "types", "main"]
+        exact_grep = operation == "grep" and not pattern and _safe_path(path)
+        if exact_grep:
+            pattern = path
         if operation == "metadata" and not (
             isinstance(fields, list) and 0 < len(fields) <= 12
             and all(isinstance(field, str) and 0 < len(field) <= 80 for field in fields)
@@ -268,7 +288,7 @@ class PackageEvidence:
             _remaining(timeout, deadline)
             if not _safe_path(relative):
                 continue
-            if operation == "read":
+            if operation == "read" or exact_grep:
                 if relative != path:
                     continue
                 found_path = True
@@ -316,6 +336,6 @@ class PackageEvidence:
                     result["truncated"] = True
             if operation == "read" or len(rows) >= limit:
                 break
-        if operation == "read" and not found_path:
+        if (operation == "read" or exact_grep) and not found_path:
             raise PackageInspectionError("file not found in this published package; use find to check the published paths")
         return result

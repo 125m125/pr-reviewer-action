@@ -32,7 +32,9 @@ justify them, not to enumerate every file.
 
 ## Diff scan
 
-Initial specialists receive their assigned diff in chunks by default (`"diff_scan_mode": "chunked"`). The controller groups neighbouring paths, follows longer files across pages and checks that the rendered request leaves room for the response. The specialist calls `advance_scan` with concrete `investigation_updates` or a brief reason for opening none. It can submit another batch for the same chunk with `more: true`. Each batch accepts up to eight updates.
+Initial specialists receive their assigned diff in chunks by default (`"diff_scan_mode": "chunked"`). The controller groups neighbouring paths, follows longer files across pages and checks that the rendered request leaves room for the response. The specialist calls `advance_scan` with new `investigations` or a brief reason for opening none. Each new question needs a changed `path`, a `question` and a `next_action`. For complex chunks, the specialist can record intermediate work via `update_investigation` before advancing. It can submit another batch for the same chunk with `more: true`. Each batch accepts up to eight updates.
+
+Within a chunk, new receipts and corrections follow the original diff so the model server can reuse its prompt cache. If context is tight, repairs receive just the rejected entries and feedback. Acknowledged chunks remain delivered even when individual questions fail validation. Accepted questions survive, and deep review receives a warning if a repair fails.
 
 Each new chunk replaces the previous diff in the prompt. The same specialist keeps the initial overview, bounded scan notes and investigation records. Retained evidence can be reopened by ID. Acknowledging a chunk records delivery only and grants no obligation coverage. After the scan the specialist gets the full review tools.
 

@@ -8,6 +8,16 @@ import pytest
 from scripts import reviewbench, reviewbench_batch
 
 
+@pytest.mark.parametrize("choices, expected", [([True], True), ([None], None), ([False], False)])
+def test_search_retry_skip_or_cancel(monkeypatch, choices, expected):
+    import sys
+    ready = iter([False, True])
+    monkeypatch.setattr(reviewbench_batch, "search_ready", lambda *_: next(ready))
+    box = SimpleNamespace(askyesnocancel=lambda *_: choices.pop())
+    monkeypatch.setitem(sys.modules, "tkinter", SimpleNamespace(messagebox=box))
+    assert reviewbench_batch.check_search([], "image") is expected
+
+
 def test_export_retains_unanchored_findings_and_accepts_empty_review(tmp_path):
     pr = {"repo": "https://github.com/acme/example", "pr_number": 1,
           "base": "a" * 40, "head": "b" * 40}
@@ -140,6 +150,7 @@ def test_batch_records_and_forwards_the_per_case_review_deadline(tmp_path, monke
     }]), encoding="utf-8")
     output = tmp_path / "run"
     output.mkdir()
+    monkeypatch.setattr(reviewbench_batch, "check_search", lambda *_: True)
     shutdown_events = []
 
     @contextmanager
@@ -204,6 +215,7 @@ def test_full_batch_keeps_completed_findings_when_cancelled(tmp_path, monkeypatc
     monkeypatch.setattr(reviewbench_batch, "finish", lambda config: pytest.fail("shutdown after cancellation"))
     monkeypatch.setattr(reviewbench_batch, "prompt_token", lambda: "dummy-token")
     monkeypatch.setattr(reviewbench_batch.subprocess, "check_output", lambda *a, **k: "/test/try-agent.sh")
+    monkeypatch.setattr(reviewbench_batch, "check_search", lambda *_: True)
     cases = []
     stopped = []
 

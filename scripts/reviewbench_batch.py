@@ -68,6 +68,38 @@ def prompt_token():
         root.destroy()
 
 
+def search_ready(wsl, image):
+    # Use the same DNS, routing, JSON response and provider guards as the actual reviewer.
+    probe = (
+        "from pr_reviewer.specialist_runtime.web_evidence import SearxngSearchProvider; "
+        "import sys; SearxngSearchProvider(sys.argv[1], request_timeout=5, "
+        "allow_private_search_url=True).search('documentation', limit=1)"
+    )
+    try:
+        subprocess.run(
+            [*wsl, "--exec", "bash", "-c", 'exec docker "$@"', "probe",
+             "run", "--rm", "--pull=never", "--entrypoint", "python", image, "-c", probe, SEARCH_URL],
+            timeout=25, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def check_search(wsl, image):
+    while not search_ready(wsl, image):
+        from tkinter import messagebox
+        choice = messagebox.askyesnocancel(
+            "ReviewBench search check failed",
+            f"Could not verify SearXNG at {SEARCH_URL} from the reviewer image. "
+            "Check Docker, the image tag and SearXNG.\n\n"
+            "Yes — retry the check\nNo — run without web search\nCancel — stop before starting reviews",
+        )
+        if choice is not True:
+            return choice
+    return True
+
+
 def batch(
     reviewbench, output, indices, distribution, *, review_deadline_minutes,
     shutdown_after_run=False, image=IMAGE, source_policy=None,
@@ -109,6 +141,13 @@ def batch(
                "test_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(), "cases": rows}
     save_summary(output, summary)
     with stay_awake():
+        search = check_search(wsl, image)
+        if search is None:
+            summary["status"] = "cancelled"
+            save_summary(output, summary)
+            return 1
+        summary["search_url"] = SEARCH_URL if search else ""
+        save_summary(output, summary)
         token = prompt_token()
         if token is None:
             summary["status"] = "cancelled"
@@ -135,7 +174,7 @@ def batch(
                     "-e", "RB_BATCH_ATTEMPT",
                     "-e", f"TOOL_ALLOWED_GH_API_REPOS={dependencies}",
                     "-e", f"RB_SOURCE_POLICY={source_policy}",
-                    "-e", f"SEARCH_URL={SEARCH_URL}", "-e", "ALLOW_PRIVATE_SEARCH_URL=true",
+                    "-e", "SEARCH_URL=" + summary["search_url"], "-e", "ALLOW_PRIVATE_SEARCH_URL=true",
                     "-e", "SPECIALIST_DEPENDENCY_LOOKUP=true",
                     "-e", f"SPECIALIST_MAX_TOKENS={REVIEWBENCH_OUTPUT_TOKENS}",
                     "-e", f"SPECIALIST_PLANNER_MAX_TOKENS={REVIEWBENCH_OUTPUT_TOKENS}",

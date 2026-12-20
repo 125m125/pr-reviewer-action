@@ -6440,7 +6440,7 @@ def test_chunk_scan_executor_to_deep_review(monkeypatch, tmp_path):
 
     session.gateway.complete = capture
     session.explore()
-    assert catalogs[0] == {"advance_scan"}
+    assert catalogs[0] == {"advance_scan", "update_investigation"}
     assert "read_file" in catalogs[1] and "advance_scan" not in catalogs[1]
     assert session._scan_outcome["status"] == "complete"
     assert {record.source_path for record in session._compacted_evidence.values()} == set(allowed)
@@ -6460,6 +6460,55 @@ def test_chunk_scan_reserves_deep_review_when_more_questions_pending():
     assert session._scan_outcome["status"] == "partial"
     assert session._scan_outcome["remaining_path_count"] == 1
     assert session.budget.remaining_model_turns() == 3
+
+
+def test_chunk_scan_intermediate_update_preserves_cached_prefix():
+    update = {"question": "Can switching lose edits?", "path": "a.py", "next_action": "Read cleanup."}
+    seen = []
+    session = chunk_session([
+        tool_call_response("update_investigation", update),
+        tool_call_response("advance_scan", {"investigations": [
+            dict(update, question="Does cleanup run on exit?")]}),
+    ], lambda *_: {"status": "ok", "result": chunk_page("a.py")},
+        handler=lambda args: seen.append(args) or {"accepted": True, "investigation_id": "I1", "revision": 1},
+        pr_changed_files=("a.py",))
+    session._run_chunk_scan()
+    first, second = [json.loads(r.messages) for r in session.gateway.requests]
+    assert second[:len(first)] == first
+    assert second[-1]["role"] == "tool"
+    assert len(seen) == 2
+    assert session._scan_outcome["status"] == "complete"
+
+
+def test_chunk_scan_compact_repair_keeps_feedback_without_diff(monkeypatch):
+    def admit(args):
+        return {"accepted": "question" in args, "reason": "provide question"}
+
+    session = chunk_session([
+        tool_call_response("advance_scan", {"investigations": [{"path": "a.py"}]}),
+        tool_call_response("advance_scan", {"investigations": [
+            {"path": "a.py", "question": "Can switching lose edits?", "next_action": "Read cleanup."}]}),
+    ], lambda *_: {"status": "ok", "result": chunk_page("a.py")},
+        handler=admit, pr_changed_files=("a.py",))
+    monkeypatch.setattr(session, "_chunk_fits", lambda prompt, **kw: len(prompt.events) == 1)
+    session._run_chunk_scan()
+    first, repair = session.gateway.requests
+    assert "+chunk1" in first.messages and "+chunk1" not in repair.messages
+    assert "provide question" in repair.messages
+    assert session._scan_outcome["dropped_updates"] == 0
+
+
+def test_chunk_scan_failed_question_repair_does_not_invalidate_delivery():
+    session = chunk_session([
+        tool_call_response("advance_scan", {"investigations": [{"path": "a.py"}]}),
+        invalid_response(),
+    ], lambda *_: {"status": "ok", "result": chunk_page("a.py")},
+        handler=lambda args: {"accepted": False, "reason": "missing question"}, pr_changed_files=("a.py",))
+    session._run_chunk_scan()
+    assert session._scan_outcome["status"] == "complete"
+    assert session._scan_outcome["dropped_updates"] == 1
+    assert "scan_warning" in session.conversation.events[0]["content"]
+    assert not session._scan_remaining()
 
 
 def test_chunk_scan_keeps_evidence_and_notes_and_drops_consumed_patch():

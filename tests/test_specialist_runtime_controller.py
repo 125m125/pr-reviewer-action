@@ -4197,13 +4197,16 @@ def test_scheduler_consolidates_duplicate_and_administrative_work_before_resume(
 
     def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
         session = _InvestigationResumeSession(assignment, evidence_store, obligations, expected_session_id)
-        session.questions = ("Can callers retry?", "Can the caller replay?", "Was the receipt recorded?")
+        session.questions = ("Can callers retry?", "I1: Can the caller replay?", "Was the receipt recorded?")
         sessions.append(session)
         return session
 
     def negotiate(request):
         state = request.context["negotiation_state"]
         if "I2" in state.eligible_investigation_ids:
+            from pr_reviewer.specialist_runtime.negotiation import compact_negotiation_context
+            rows = compact_negotiation_context(state)["targets"]
+            assert next(row for row in rows if row["handle"] == "I2")["compare_before_scheduling"] == "I1"
             return {"kind": "merge", "target": "I2", "action_revision": 1,
                     "merge_into": "I1", "reason": "Same retry path and check."}
         if "I3" in state.eligible_investigation_ids:
@@ -4219,6 +4222,27 @@ def test_scheduler_consolidates_duplicate_and_administrative_work_before_resume(
     assert duplicate["status"] == "merged" and duplicate["merged_into"] == "I1"
     assert admin["status"] == "dismissed" and "receipt" in admin["scheduler_reason"]
     assert len(sessions) == 1 and sessions[0].calls == 2
+
+
+def test_exhausted_obligation_leaves_other_questions_schedulable(tmp_path, monkeypatch):
+    from pr_reviewer.specialist_runtime.negotiation import NegotiationAction
+
+    rounds = []
+
+    def negotiate(self, state, reconciliation, **kwargs):
+        rounds.append(tuple(item.status for item in state.investigations.snapshot().investigations))
+        if len(rounds) > 1:
+            return ()
+        target = reconciliation.uncovered_obligation_ids[0]
+        return (NegotiationAction("record_unknown", (target,), (), 0, "No local evidence", 0),)
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        return _InvestigationResumeSession(assignment, evidence_store, obligations, expected_session_id)
+
+    monkeypatch.setattr(ReviewController, "_negotiate", negotiate)
+    result = _controller(tmp_path, session_factory=factory).run(_inputs(tmp_path))
+    assert len(rounds) == 2, result.artifact["degradation"]
+    assert "open" in rounds[1]
 
 
 def test_scheduler_timeout_at_cutoff_cannot_start_a_fallback_investigation(tmp_path):

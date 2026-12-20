@@ -46,6 +46,8 @@ With the reviewer image built and Qwen 4 and SearXNG running, launch from PowerS
   --review-deadline-minutes 50
 ```
 
+The launcher checks SearXNG from the selected local Docker image with a fixed `documentation` query before asking for credentials. If the check fails, choose **Yes** to retry, **No** to disable web search for this batch or **Cancel** to exit without starting reviews or requesting shutdown. A disabled search has an empty `search_url` in the summary.
+
 Enter the read-only public-repository token in the masked dialog. The launcher holds the Windows sleep inhibitor until the batch finishes or you cancel. Each case gets a fresh work directory and a reviewer deadline that includes finalization. The reviewer can finish early when the scheduler has no eligible follow-ups. The batch enables SearXNG, the configured dependency repositories, and exact-version npm inspection through the public npm registry. `summary.json` tracks progress and failures, and `findings/` holds the successful candidate files for judging.
 
 For all 25 cases in the predefined test set, use `--all`. The launcher orders them by total lines added and removed, then by number of changed files. The default reviewer deadline is 120 minutes per case. The batch continues until it completes or you press **Ctrl+C** in PowerShell. Ctrl+C stops the active attempt and preserves completed results. Use a fresh `--output` directory for another run.
