@@ -9241,7 +9241,6 @@ class ReviewController:
                         InvestigationLeadStatus.SCHEDULED,
                     }
                 }
-                before_statuses = dict(reconciliation.snapshot.obligation_statuses)
                 before_uncovered = set(reconciliation.uncovered_obligation_ids)
                 before_covered = {
                     obligation_id
@@ -9375,10 +9374,16 @@ class ReviewController:
                     key: value.status
                     for key, value in state.investigation_leads.items()
                 }
+                # Partial coverage retains its evidence even when negotiation exhausts
+                # the remaining gap. Retire that gap independently of the ledger status.
+                retired_gaps = {
+                    key for action in actions if action.kind == "record_unknown"
+                    for key in action.obligation_ids if key in before_uncovered
+                } - unproductive_obligation_ids
+                unproductive_obligation_ids.update(retired_gaps)
                 made_progress = (
-                    bool(after_covered - before_covered)
-                    or any(status == ObligationStatus.EXHAUSTED and before_statuses.get(key) != status
-                           for key, status in reconciliation.snapshot.obligation_statuses)
+                    bool(retired_gaps)
+                    or bool(after_covered - before_covered)
                     or bool(new_records)
                     or before_lead_statuses != after_lead_statuses
                     or before_investigations != state.investigations.snapshot().investigations

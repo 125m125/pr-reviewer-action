@@ -39,7 +39,7 @@ PACKAGE_SCHEMA = {
             "version": {"type": "string", "description": "Exact version, not a range or tag."},
             "operation": {"type": "string", "enum": ["metadata", "find", "grep", "read"]},
             "fields": {"type": "array", "items": {"type": "string"}, "maxItems": 12,
-                       "description": "Optional for metadata (defaults to name, version, repository, types, main), e.g. [\"repository\", \"types\"]."},
+                       "description": "Optional for metadata (defaults to name, version, repository, gitHead, source, types, main), e.g. [\"repository\", \"types\"]."},
             "pattern": {"type": "string", "description": "Required for find. For grep supply pattern or path. File basename or glob, e.g. **/*.d.ts."},
             "query": {"type": "string", "description": "Required for grep. Literal, case-sensitive text to find."},
             "path": {"type": "string", "description": "Required for read. Exact package-relative file, e.g. package.json."},
@@ -229,7 +229,7 @@ class PackageEvidence:
             raise PackageInspectionError("'operation' must be metadata, find, grep, or read")
         fields, pattern, query, path = (args.get(key) for key in ("fields", "pattern", "query", "path"))
         if operation == "metadata" and "fields" not in args:
-            fields = ["name", "version", "repository", "types", "main"]
+            fields = ["name", "version", "repository", "gitHead", "source", "types", "main"]
         exact_grep = operation == "grep" and not pattern and _safe_path(path)
         if exact_grep:
             pattern = path
@@ -334,6 +334,7 @@ class PackageEvidence:
                     break
                 if len(line) > 1000:
                     result["truncated"] = True
+                    result["line_clipped"] = True
             if operation == "read" or len(rows) >= limit:
                 break
         if (operation == "read" or exact_grep) and not found_path:

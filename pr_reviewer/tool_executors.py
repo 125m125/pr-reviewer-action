@@ -163,14 +163,17 @@ def _resolve_workspace_path(path, workspace_root):
     if not resolved.is_relative_to(root):
         return None, "Path escapes workspace root"
 
-    if SENSITIVE_PATH_RE.search(resolved.name):
-        return None, f"Sensitive file blocked: {resolved.name}"
+    error = _workspace_path_denial(resolved)
+    return (None, error) if error else (resolved, None)
 
+
+def _workspace_path_denial(resolved):
+    if SENSITIVE_PATH_RE.search(resolved.name):
+        return f"Sensitive file blocked: {resolved.name}"
     for deny in GH_DENY_SUBSTRINGS:
         if deny in str(resolved):
-            return None, f"Path denied: {deny}"
-
-    return resolved, None
+            return f"Path denied: {deny}"
+    return None
 
 def read_file(path, workspace_root, offset=None, limit=None, include_line_numbers=False, max_response_bytes=12000):
     """Read a file, optionally a 1-based line window, with path protection.
@@ -900,14 +903,18 @@ def execute_tool_request(
                 raise ValueError(
                     "Immutable PR patch requires valid controller base and head object IDs"
                 )
-            resolved, err = _resolve_workspace_path(path, workspace_root)
+            # This reads a literal path from two immutable Git trees. Resolving
+            # through the checkout would instead authorize and diff a link target.
+            if (not isinstance(path, str) or "\x00" in path or "\\" in path
+                    or Path(path).anchor or any(part in {"", ".", ".."} for part in path.split("/"))):
+                raise ValueError("Invalid repository-relative diff path")
+            err = _workspace_path_denial(Path(workspace_root).resolve() / path)
             if err:
                 if err.startswith("Sensitive file blocked:"):
                     tool_result.update(status="error", result={"error": err, "policy_blocked": True})
                     return tool_result
                 raise ValueError(err)
-            root = Path(workspace_root).resolve()
-            normalized_path = resolved.relative_to(root).as_posix()
+            normalized_path = path
             allowed = {
                 candidate.replace("\\", "/").strip("/")
                 for candidate in allowed_diff_paths
@@ -922,7 +929,7 @@ def execute_tool_request(
             offset = max(_opt_int(args.get("offset")) or 1, 1)
             limit = max(1, min(_opt_int(args.get("limit")) or 400, 400))
             diff_args = [
-                "git", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-color",
+                "git", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
                 "--find-renames", f"--unified={context_lines}",
                 f"{base_sha}...{head_sha}", "--", normalized_path,
             ]

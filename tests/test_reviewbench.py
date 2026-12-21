@@ -112,6 +112,7 @@ def test_full_source_policy_adds_only_the_curated_doc_paths(tmp_path):
     full_file = reviewbench.source_policy_file({"RB_SOURCE_POLICY": "full"}, tmp_path)
     full = SourcePolicy.from_review_policy(load_review_policy(full_file))
     for url in (
+        "https://git-scm.com/docs/git-push",
         "https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api",
         "https://docs.github.com/en/rest/pulls/pulls",
         "https://livewire.laravel.com/docs/3.x/navigate",
@@ -227,7 +228,7 @@ def test_full_batch_keeps_completed_findings_when_cancelled(tmp_path, monkeypatc
         cases.append(index)
         assert "RB_SOURCE_POLICY=full" in argv
         repo_arg = next(arg for arg in argv if arg.startswith("TOOL_ALLOWED_GH_API_REPOS="))
-        assert {"cli/go-gh", "microsoft/winget-cli", "contributor-assistant/github-action", "npm/cli", "actions/deploy-pages"} <= set(
+        assert {"git/git", "reatom/reatom", "cli/go-gh", "microsoft/winget-cli", "contributor-assistant/github-action", "npm/cli", "actions/deploy-pages"} <= set(
             repo_arg.split("=", 1)[1].split(",")
         )
         if index == 2:

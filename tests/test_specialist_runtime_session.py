@@ -2633,6 +2633,33 @@ def test_real_fetch_navigation_and_delegated_quote_round_trip(tmp_path):
 
 
 
+@pytest.mark.parametrize("wrong_id", [False, True])
+def test_delegated_summary_alias_preserves_verified_source_and_repairs_conflicts(wrong_id):
+    selection = {"start_line": 1, "end_line": 1, "explanation": "Declaration"}
+    if wrong_id:
+        selection["source_evidence_id"] = "evidence:unknown"
+    gateway = ScriptedGateway([
+        invalid_response(json.dumps({"summary": "Enabled", "excerpts": [selection]})),
+        delegated_summary_response(start_line=1, end_line=1),
+    ])
+    session = make_session(gateway, tool_schemas=[{"name": "read_file"}])
+    session._execute_calls(({
+        "id": "delegate", "name": DELEGATE_TOOL_SUMMARY_NAME,
+        "arguments": json.dumps({
+            "tool_requests": [{"tool_name": "read_file", "arguments": {"path": "a.py"}}],
+            "target": "feature toggle", "question": "Is it enabled?",
+        }),
+    },))
+    assert len(gateway.requests) == 1 + wrong_id
+    prompt = session._delegated_summary_conversation(target="test", question="Check?", source_evidence_id="E1", source="")
+    assert "relevant_excerpts" in prompt.system
+    if wrong_id:
+        assert "source ID conflicts" in gateway.requests[1].messages
+    visible = json.loads(session.conversation.events[-1]["content"])
+    assert visible["source_truncated"] is False
+    assert visible["relevant_excerpts"][0]["text"] == "contents:a.py"
+
+
 def test_delegated_summary_repairs_an_invalid_source_range_once():
     gateway = ScriptedGateway([
         delegated_summary_response(start_line=99, end_line=99),

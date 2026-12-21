@@ -1,5 +1,9 @@
 [
   {
+    "host": "git-scm.com",
+    "path_prefixes": ["/docs/"]
+  },
+  {
     "host": "vite.dev",
     "path_prefixes": ["/guide/"]
   },

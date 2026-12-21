@@ -4224,7 +4224,8 @@ def test_scheduler_consolidates_duplicate_and_administrative_work_before_resume(
     assert len(sessions) == 1 and sessions[0].calls == 2
 
 
-def test_exhausted_obligation_leaves_other_questions_schedulable(tmp_path, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+def test_exhausted_obligation_leaves_other_questions_schedulable(tmp_path, monkeypatch, partial):
     from pr_reviewer.specialist_runtime.negotiation import NegotiationAction
 
     rounds = []
@@ -4232,8 +4233,12 @@ def test_exhausted_obligation_leaves_other_questions_schedulable(tmp_path, monke
     def negotiate(self, state, reconciliation, **kwargs):
         rounds.append(tuple(item.status for item in state.investigations.snapshot().investigations))
         if len(rounds) > 1:
+            assert kwargs["excluded_obligation_ids"]
             return ()
         target = reconciliation.uncovered_obligation_ids[0]
+        if partial:
+            # Simulate the evidence-preserving no-op in CoverageLedger.close_obligation.
+            monkeypatch.setattr(state.coverage, "close_obligation", lambda *_: None)
         return (NegotiationAction("record_unknown", (target,), (), 0, "No local evidence", 0),)
 
     def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
