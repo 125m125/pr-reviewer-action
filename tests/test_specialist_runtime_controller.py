@@ -3276,8 +3276,36 @@ def test_controller_local_store_preserves_large_delegated_reference(tmp_path):
     assert "END_OF_REFERENCE" in json.dumps(received)
 
 
-@pytest.mark.parametrize("clock,exclude_target", [(89.5, False), (0.0, True)])
-def test_negotiator_stops_cleanly_without_an_executable_request(tmp_path, clock, exclude_target):
+def test_negotiation_uses_wall_time_and_preserves_a_specialist_lease(tmp_path):
+    now = [0.0]
+    inputs = _inputs(tmp_path)
+    inputs = replace(inputs, config=replace(inputs.config, model_request_timeout_sec=100))
+    state = _RunState(
+        inputs=inputs, journal=EventJournal(), evidence=EvidenceStore(),
+        deadline=RunDeadline(0.0, 100, inputs.config.phase_shares),
+    )
+    calls = []
+
+    def negotiate(request):
+        calls.append((request.timeout_sec, request.lease.deadline_at))
+        now[0] += 37  # Includes prompt processing, even without token telemetry.
+        return {"kind": "resume"}
+
+    controller = _controller(tmp_path, negotiator=negotiate, clock=lambda: now[0])
+    assert controller._request_negotiation(state, "negotiator:1", {}, 10) == {"kind": "resume"}
+    assert calls == [(70, 70)]
+    assert state.negotiation_durations == [37]
+    assert controller._request_negotiation(state, "negotiator:1:refresh", {}, 10) is None
+    assert len(calls) == 1
+    event = state.journal.snapshot()[-1]
+    assert event.payload["action"] == "deterministic-fallback"
+    assert event.payload["estimated_seconds"] == 37
+    assert event.payload["remaining_seconds"] == 53
+    assert event.payload["specialist_reserve_seconds"] == 20
+
+
+@pytest.mark.parametrize("clock,exclude_target", [(89.5, False), (0.0, True), (87.5, False)])
+def test_negotiator_skips_model_without_an_executable_request(tmp_path, clock, exclude_target):
     called = False
 
     def negotiator(_request):
@@ -3321,9 +3349,13 @@ def test_negotiator_stops_cleanly_without_an_executable_request(tmp_path, clock,
         state, reconciliation, excluded_obligation_ids=(target,) if exclude_target else (),
     )
 
-    assert actions == ()
     assert called is False
     assert state.degradations == []
+    if clock == 87.5:  # Enough for a deterministic action, too little for the model plus reserve.
+        assert len(actions) == 1
+        assert any(item.payload.get("action") == "deterministic-fallback" for item in state.journal.snapshot())
+        return
+    assert actions == ()
     assert any(
         item.kind == "negotiation_adjustment"
         and item.payload.get("action") == "stop"
@@ -3565,6 +3597,7 @@ def test_gateway_negotiator_receives_compact_targets_and_only_offers_unknown_for
     ).run(inputs)
 
     assert len(requests) == 1
+    assert "negotiation_targets" not in requests[0]
     assert all("obligation_id" not in target for target in requests[0]["negotiation_state"]["targets"])
     assert all(target["allowed_actions"] == ["record_unknown"] or target["allowed_actions"] == ("record_unknown",)
                for target in requests[0]["negotiation_state"]["targets"])
@@ -4074,6 +4107,11 @@ def test_rejected_draft_research_reaches_owner_once_with_full_payload(tmp_path):
 
         def apply_investigation_lead_feedback(self, target, lead, prior_work):
             seen.append(prior_work["rejected_draft"]["draft"]["manual_validation"])
+            premature = self.open_investigation({
+                "investigation_id": lead.investigation_id, "revision": 1,
+                "status": "answered", "conclusion": "The defect was already recorded.",
+            })
+            assert not premature["accepted"] and premature["code"] == "unreported_draft"
             receipt = self.open_investigation({
                 "investigation_id": lead.investigation_id, "revision": 1,
                 "status": "answered", "conclusion": "The caller deduplicates deliveries.",

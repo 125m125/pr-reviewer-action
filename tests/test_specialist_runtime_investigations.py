@@ -3,6 +3,22 @@ import pytest
 from pr_reviewer.specialist_runtime import investigations
 
 
+def test_repeated_question_after_expansion_reuses_only_exact_registered_scopes():
+    ledger = investigations.InvestigationLedger("head")
+
+    def ask(*paths):
+        return ledger.open("owner", question="Who reads it?", next_action="Read caller",
+                           affected_paths=paths, source_key=("question", "owner", "who reads it?", *sorted(paths)))
+
+    initial = ask("setting.py")
+    expanded = ledger.update("owner", initial.investigation_id, initial.revision,
+                             additional_paths=("caller.py",))
+    assert ask("caller.py", "setting.py") is expanded
+    assert ask("setting.py") is expanded
+    assert ask("caller.py") != expanded
+    assert ask("setting.py", "other.py") != expanded
+
+
 def test_legacy_projections_keep_independent_actions_and_supporting_paths():
     ledger = investigations.InvestigationLedger("head")
     first = ledger.open(

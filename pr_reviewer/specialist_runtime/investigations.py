@@ -154,6 +154,12 @@ class InvestigationLedger:
                     and not set(updated.evidence_ids).difference(current.evidence_ids)
                     and not _new_read_route(current, updated)):
                 raise ValueError("Reopening an exhausted or blocked question requires new evidence or a new readable source path")
+            if (updated.affected_paths != current.affected_paths
+                    and current.source_key[:2] == ("question", owner)):
+                # Keep the original receipt valid and index the expanded scope.
+                # Never displace a separately opened investigation.
+                expanded = (*current.source_key[:3], *sorted(updated.affected_paths))
+                self._source_ids.setdefault(expanded, investigation_id)
             return self._record(replace(updated, revision=current.revision + 1))
 
     def consolidate(

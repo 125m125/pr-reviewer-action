@@ -202,6 +202,11 @@ def main():
         notes = [{**note, "message": note["markdown"]} for note in result if note["kind"] == "finding"]
         runtime = json.loads((artifacts / "specialist-run-status.json").read_text(encoding="utf-8"))
         if runtime["evaluation_status"] not in {"complete", "incomplete"}:
+            if runtime["evaluation_status"] == "degraded":
+                write_json(artifacts / "degraded-findings.json", {
+                    "evaluation_status": "degraded", "scored": False,
+                    "pr": pr, "agent": env["RB_AGENT"], "findings": notes,
+                })
             raise RuntimeError(f"Reviewer evaluation status: {runtime['evaluation_status']}")
         scored, omitted = export_findings(output, pr, env["RB_AGENT"], notes,
                                           head_line_counts(repo, pr["head"], notes))

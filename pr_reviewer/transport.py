@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -212,14 +213,27 @@ def run_chat_request(
 
     try:
         command = curl_args + ["--data", f"@{payload_path}"]
-        if streaming and stream_watchdog is not None:
-            completed = safe_run_streaming(
-                command,
-                timeout_sec + 5,
-                stream_watchdog,
-            )
-        else:
-            completed = safe_run(command, timeout_sec + 5)
+        # Only retry a failed connection. Replaying a timeout or partial stream
+        # could run a second inference while the first is still executing.
+        deadline = time.monotonic() + timeout_sec
+        remaining = timeout_sec
+        for delay in (1, 2, None):
+            if streaming and stream_watchdog is not None:
+                completed = safe_run_streaming(command, remaining + 5, stream_watchdog)
+            else:
+                completed = safe_run(command, remaining + 5)
+            if (delay is None or getattr(completed, "returncode", None) != 7
+                    or getattr(completed, "interrupted", False)
+                    or getattr(completed, "timed_out", False)
+                    or (completed.stdout or "").strip() not in ("", "000")
+                    or deadline - time.monotonic() <= delay + 0.1):
+                break
+            time.sleep(delay)
+            remaining = deadline - time.monotonic()
+            if remaining < 0.1:
+                break
+            command = command.copy()
+            command[command.index("--max-time") + 1] = f"{remaining:.3f}"
     finally:
         for cleanup_path in (payload_path, auth_config_path):
             if cleanup_path is None:

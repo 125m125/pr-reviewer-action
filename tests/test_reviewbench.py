@@ -64,6 +64,42 @@ def test_tool_audit_keeps_denied_targets_without_credentials(tmp_path):
     assert malformed["target"] == {"url": "[invalid target]"}
 
 
+def test_degraded_review_keeps_diagnostic_findings_out_of_scored_output(tmp_path, monkeypatch):
+    output = tmp_path / "answer.json"
+    monkeypatch.setenv("RB_OUT", str(output))
+    monkeypatch.setenv("RB_REPO", str(tmp_path))
+    monkeypatch.setenv("RB_DIFF", "diff")
+    monkeypatch.setenv("RB_AGENT", "test")
+    monkeypatch.setattr(reviewbench, "load_case", lambda env: ({"head": "abc"}, {}))
+    monkeypatch.setattr(reviewbench, "write_snapshot", lambda *args: None)
+    monkeypatch.setattr(reviewbench, "review_config", lambda *args: SimpleNamespace(
+        default_model="test", temperature=0, reasoning_effort="high"))
+
+    def run(config, snapshot_root, **kwargs):
+        reviewbench.write_json(snapshot_root / "review-notes.json", [
+            {"kind": "finding", "markdown": "Preserve this claim", "line": None},
+            {"kind": "verification_request", "markdown": "Other note"},
+        ])
+        reviewbench.write_json(snapshot_root / "specialist-run-status.json", {"evaluation_status": "degraded"})
+
+    monkeypatch.setattr(reviewbench, "run_specialist_review", run)
+    with pytest.raises(RuntimeError, match="degraded"):
+        reviewbench.main()
+    assert not output.exists()
+    diagnostic = json.loads((tmp_path / "reviewer/degraded-findings.json").read_text())
+    assert diagnostic["scored"] is False
+    assert [item["message"] for item in diagnostic["findings"]] == ["Preserve this claim"]
+    assert json.loads((tmp_path / "attempt-status.json").read_text())["status"] == "failed"
+
+
+def test_placeholder_repository_feedback_and_verified_sources():
+    from pr_reviewer.platform import _validate_endpoint
+    error = _validate_endpoint("repos/{owner}/{repo}/contents", (), "org/repo")["error"]
+    assert "Replace" in error and "git_grep" in error
+    assert {"pytorch/pytorch", "microsoft/winget-pkgs", "biolink/resource-ingest-guide-schema"} <= set(
+        reviewbench_batch.FULL_RUN_DEPENDENCIES.split(","))
+
+
 def test_verified_repository_rename_only_routes_to_explicitly_allowed_destination(tmp_path):
     from pr_reviewer.platform import _validate_endpoint
 

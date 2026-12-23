@@ -182,7 +182,12 @@ class PackageEvidence:
     def schema(self):
         properties = dict(PACKAGE_SCHEMA["parameters"]["properties"])
         properties["ecosystem"] = {"type": "string", "enum": sorted(self.adapters)}
-        return {**PACKAGE_SCHEMA, "parameters": {**PACKAGE_SCHEMA["parameters"], "properties": properties}}
+        return {**PACKAGE_SCHEMA,
+                "description": ("Supported ecosystems: " + ", ".join(sorted(self.adapters))
+                                + ". Use real coordinates from that ecosystem's manifest or lockfile. "
+                                "For other ecosystems use permitted upstream source or documentation. "
+                                + PACKAGE_SCHEMA["description"]),
+                "parameters": {**PACKAGE_SCHEMA["parameters"], "properties": properties}}
 
     def applies_to_assignment(self, assigned_paths, changed_paths, tracked_manifests) -> bool:
         """Match package changes in scope, including a lockfile omitted from its source assignment."""

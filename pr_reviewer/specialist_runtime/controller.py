@@ -1838,6 +1838,7 @@ class _RunState:
     admitted_specialist_request_events: set[tuple[str, str]] = field(default_factory=set)
     request_attempt_journal: RequestAttemptJournal | None = None
     request_attempts: dict[str, RequestAttempt] = field(default_factory=dict)
+    negotiation_durations: list[float] = field(default_factory=list)
     request_attempt_ids_by_session: dict[str, set[str]] = field(default_factory=dict)
     candidates: dict[str, CandidateFinding] = field(default_factory=dict)
     candidate_occurrences: dict[str, CandidateFinding] = field(default_factory=dict)
@@ -2999,6 +3000,7 @@ class ReviewController:
         attempt_admission: Callable[[], None] | None = None,
         max_attempts: int = 2,
         timeout_cap: float | None = None,
+        reserve_sec: float = 0.0,
     ) -> object:
         state.journal.emit("model_request_started", {
             "request_id": request_id,
@@ -3007,6 +3009,10 @@ class ReviewController:
         })
         try:
             lease = state.deadline.lease_for(phase)
+            if reserve_sec:
+                # Bound the gateway's absolute deadline as well as the callback,
+                # including any structured-response correction attempt.
+                lease = replace(lease, deadline_at=lease.deadline_at - reserve_sec)
 
             def remaining() -> float:
                 return lease.remaining(now=self.clock())
@@ -3463,6 +3469,16 @@ class ReviewController:
                         revision = int(revision)
                     if type(revision) is not int or revision < 1:
                         raise ValueError("Use the revision from the investigation receipt")
+                    if (investigation_id in state.research_drafts and status == "answered"
+                            and disposition != "no_defect"
+                            and not any(item.investigation_id == investigation_id
+                                        for item in handle.candidate_findings)):
+                        code, fields = "unreported_draft", ["disposition"]
+                        raise ValueError(
+                            "Draft still unreported. Submit a linked report_candidate first, "
+                            "or use disposition no_defect with a reason if disproved. "
+                            "If verification is incomplete, use status blocked with the missing premise."
+                        )
                     if status in {"answered", "blocked", "exhausted"} and not conclusion:
                         code, fields = "missing_conclusion", ["conclusion"]
                         raise ValueError("Give a concrete conclusion when answering or pausing a question")
@@ -4877,7 +4893,7 @@ class ReviewController:
             if record is None:
                 record = state.investigations.open(
                     assignment.id, question=f"Can retained or additional evidence establish this defect? {claim}",
-                    next_action="Verify the rejected draft and resubmit or explain the outcome. "
+                    next_action="Unreported draft. Resubmit with this investigation ID, explicitly disprove it or record a blocker. "
                                 + mask_runtime_text(str(entry["reason"]), limit=400),
                     affected_paths=(path,), parent_investigation_id=parent.investigation_id if parent else None,
                     obligation_ids=parent.obligation_ids if parent else (),
@@ -5216,6 +5232,42 @@ class ReviewController:
             ),
         )
 
+    def _request_negotiation(
+        self, state: _RunState, request_id: str, context: Mapping[str, object],
+        seconds_per_turn: float,
+    ) -> Mapping[str, object] | None:
+        # A negotiation includes prompt processing, generation and any repair.
+        # Use the recent upper quartile so a single slow round ages out quickly.
+        recent = sorted(state.negotiation_durations[-8:])
+        estimate = max(1.0, recent[(3 * len(recent) - 1) // 4]) if recent else seconds_per_turn
+        reserve = 2 * seconds_per_turn  # follow-up investigation and checkpoint
+        started = self.clock()
+        remaining = state.deadline.remaining_for_exploration(now=started)
+        timing = {
+            "request_id": request_id, "sample_count": len(recent),
+            "estimated_seconds": estimate, "specialist_reserve_seconds": reserve,
+            "remaining_seconds": remaining,
+        }
+        if remaining <= estimate + reserve:
+            state.journal.emit("negotiation_adjustment", {
+                **timing, "component": "negotiator", "action": "deterministic-fallback",
+                "reason": "insufficient time for negotiation and specialist work",
+            })
+            return None
+        try:
+            raw = self._model_request(
+                state, role="negotiator", request_id=request_id, phase=RunPhase.FOLLOWUP,
+                component=self.negotiator, method="propose", context=context, reserve_sec=reserve,
+            )
+        finally:
+            elapsed = self.clock() - started
+            if isfinite(elapsed) and elapsed > 0:
+                state.negotiation_durations.append(elapsed)
+                state.journal.emit("negotiation_timing", {**timing, "elapsed_seconds": elapsed})
+        if not isinstance(raw, Mapping):
+            raise NegotiationError("negotiator result must be an object")
+        return raw
+
     def _negotiate(
         self, state: _RunState, reconciliation: CoverageReconciliation,
         *, attempt: int = 1, excluded_obligation_ids: Iterable[str] = (),
@@ -5268,11 +5320,29 @@ class ReviewController:
                 "reason": "no model turn fits the remaining exploration deadline",
             })
             return ()
+
+        def deterministic_fallback() -> tuple[NegotiationAction, ...]:
+            if not state.deadline.exploration_allowed(now=self.clock()):
+                return ()
+            # A failed request can consume most of the available time.
+            live = self._negotiation_state(state, reconciliation, followup_started, excluded)
+            if live.remaining_deadline_sec < live.seconds_per_turn:
+                return ()
+            try:
+                action = fallback_next_action(live)
+                state.journal.emit("negotiation_adjustment", {
+                    "component": "negotiator", "action": action.kind,
+                    "obligation_ids": action.obligation_ids,
+                })
+                return (action,)
+            except NegotiationError as exc:
+                self._degrade(state, "negotiator", _bounded_error(exc))
+                return ()
+
         if self.negotiator is not None:
             try:
                 role_context: dict[str, object] = {
                     "negotiation_state": compact_context,
-                    "negotiation_targets": compact_context["targets"],
                     "pr_metadata": state.inputs.pr_metadata,
                     "policy": state.inputs.policy,
                     "change_overview": change_overview_orientation(
@@ -5284,19 +5354,14 @@ class ReviewController:
                 # only the compact target projection above.
                 if not isinstance(self.negotiator, GatewayRoleAdapter):
                     role_context["negotiation_state"] = negotiation_state
-                raw = self._model_request(
-                    state,
-                    role="negotiator",
-                    request_id=f"negotiator:{max(1, attempt)}",
-                    phase=RunPhase.FOLLOWUP,
-                    component=self.negotiator,
-                    method="propose",
-                    context=role_context,
+                    role_context["negotiation_targets"] = compact_context["targets"]
+                raw = self._request_negotiation(
+                    state, f"negotiator:{max(1, attempt)}", role_context, negotiation_state.seconds_per_turn,
                 )
+                if raw is None:
+                    return deterministic_fallback()
                 if not state.deadline.exploration_allowed(now=self.clock()):
                     return ()
-                if not isinstance(raw, Mapping):
-                    raise NegotiationError("negotiator result must be an object")
                 raw_kind = raw.get("kind")
                 if raw_kind is None and isinstance(raw.get("actions"), list):
                     action_items = raw["actions"]
@@ -5324,11 +5389,10 @@ class ReviewController:
                             state, reconciliation, followup_started, excluded,
                         )
                         fresh = compact_negotiation_context(negotiation_state)
-                        raw = self._model_request(
-                            state, role="negotiator", request_id=f"negotiator:{attempt}:refresh",
-                            phase=RunPhase.FOLLOWUP, component=self.negotiator, method="propose",
+                        raw = self._request_negotiation(
+                            state, f"negotiator:{attempt}:refresh",
+                            seconds_per_turn=negotiation_state.seconds_per_turn,
                             context={**role_context, "negotiation_state": fresh,
-                                     "negotiation_targets": fresh["targets"],
                                      "revision_feedback": (
                                          "Missing merge_into. Choose an eligible destination from merge_targets "
                                          "or reconsider the action." if missing_destination else
@@ -5339,6 +5403,8 @@ class ReviewController:
                                          if item.investigation_id in selected
                                      ]},
                         )
+                        if raw is None:
+                            return deterministic_fallback()
                     if not state.deadline.exploration_allowed(now=self.clock()):
                         return ()
                     proposal = validate_compact_negotiation(raw, negotiation_state)
@@ -5380,18 +5446,7 @@ class ReviewController:
                     "action": "deterministic-fallback",
                     "reason": _bounded_error(exc),
                 })
-        if not state.deadline.exploration_allowed(now=self.clock()):
-            return ()
-        try:
-            action = fallback_next_action(negotiation_state)
-            state.journal.emit("negotiation_adjustment", {
-                "component": "negotiator", "action": action.kind,
-                "obligation_ids": action.obligation_ids,
-            })
-            return (action,)
-        except NegotiationError as exc:
-            self._degrade(state, "negotiator", _bounded_error(exc))
-            return ()
+        return deterministic_fallback()
 
     def _queue_review_threads(self, state: _RunState) -> None:
         """Optional leads only after independent exploration, never hard obligations."""
@@ -5642,8 +5697,18 @@ class ReviewController:
             item for item in scan.get("next_diff_reads", ())
             if item.get("path") in lead.affected_paths
         ]
+        related = [
+            {"id": item.investigation_id, "status": item.status,
+             "question": mask_runtime_text(item.question, limit=180),
+             "conclusion": mask_runtime_text(item.conclusion, limit=250)}
+            for item in state.investigations.snapshot().investigations
+            if item.investigation_id != lead.investigation_id and item.conclusion
+            and item.status in {"answered", "blocked", "exhausted"}
+            and set(item.affected_paths).intersection(lead.affected_paths)
+        ]
         return {
             "investigation_question": mask_runtime_text(lead.summary, limit=1000),
+            **({"untrusted_prior_conclusions": related[-4:]} if related else {}),
             **({"participant_notes": [
                 row for row in self._with_notes(state, assignment).get("untrusted_specialist_notes", ())
                 if row["assignment"] in {item.id for item in participants}
@@ -5662,7 +5727,8 @@ class ReviewController:
                 "Prior candidates and assessment explanations are unverified claims, not facts or coverage proof. "
                 "You may contradict them. Answer only the missing question; do not restart the whole "
                 "investigation. Prior observations are not local candidate update or withdrawal targets. "
-                "Use retained source evidence to verify claims and avoid restating an existing defect."
+                "Use retained source evidence to verify claims and avoid restating an existing defect. "
+                "Only the candidates list indicates prior admission. A conclusion alone cannot establish admission."
                 + (" The dispositions and omitted paths reflect accepted coverage state. A prior hypothesis "
                    "resolution does not close this coverage gap; do not recheck it without contradictory evidence."
                    if boundary_id else "")

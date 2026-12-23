@@ -1091,7 +1091,8 @@ def test_optional_anchor_repair_preserves_full_candidate(line, expected):
     assert session.candidate_findings == (replace(original, affected_location="a.py:4"),)
 
 
-def test_verification_can_drop_original_and_report_a_different_supported_failure():
+@pytest.mark.parametrize("repair", ["none", "valid", "malformed", "different"])
+def test_verification_can_drop_original_and_report_a_different_supported_failure(repair):
     gateway = ScriptedGateway([])
     session = make_session(gateway, tool_schemas=[{"name": "read_file", "parameters": {"type": "object"}}])
     record = seed_successful_tool_exchange(session, call_id="verification", path="a.py", content="contents:a.py")
@@ -1099,18 +1100,48 @@ def test_verification_can_drop_original_and_report_a_different_supported_failure
     for key in ("candidate_id", "root_cause_fingerprint", "related_obligation_ids"):
         draft.pop(key)
     draft["supporting_evidence_ids"] = [record.id]
+    submitted = draft if repair == "none" else {**draft, "consequence_support": {"supported": True}}
     gateway.responses.append(invalid_response(json.dumps({
         "outcome": "drop", "conclusion": "The original branch is unreachable.",
-        "evidence_ids": [record.id], "new_candidate": draft,
+        "evidence_ids": [record.id], "new_candidate": submitted,
     })))
+    if repair != "none":
+        fixed = {**draft, "claim": "Unrelated" if repair == "different" else draft["claim"]}
+        gateway.responses.append(invalid_response("bad" if repair == "malformed" else json.dumps(fixed)))
     result, decision = session.verify_candidate(SimpleNamespace(
         claim="Wrong value", affected_location="a.py:4", causal_chain="Missing check",
         user_visible_consequence="Wrong state", supporting_evidence_ids=(), related_obligation_ids=("OB-code",),
     ), "Can the branch run?")
     assert decision["outcome"] == "drop"
+    assert len(gateway.requests) == (1 if repair == "none" else 2)
+    if repair != "none":
+        assert not gateway.requests[-1].tools_enabled
+    diagnostic = result.report["defect_synthesis"]
+    if repair in ("malformed", "different"):
+        assert diagnostic["status"] == "unreported"
+        assert diagnostic["claim"] == draft["claim"]
+        assert not session.candidate_findings
+        return
+    assert diagnostic["status"] == ("accepted" if repair == "none" else "repaired")
     finding, = session.candidate_findings
     assert finding.claim == draft["claim"] and finding.related_obligation_ids == ("OB-code",)
     assert result.advertised_tools == ("read_file",)
+
+
+def test_supplementary_candidate_text_is_preserved_without_replacing_proof():
+    session = make_session(ScriptedGateway([]))
+    record = seed_successful_tool_exchange(session, call_id="extras", path="a.py", content="contents:a.py")
+    draft = json.loads(candidate_checkpoint_response(["extra"]).text)["new_candidates"][0]
+    draft.update(trigger="Retry", expected="One change", actual="Two changes",
+                 remediation="Guard the write", supporting_evidence_ids=[record.id])
+    draft["consequence_support"].pop("kind")
+    receipt, admitted = session._admit_candidate({**draft, "causal_chain": ""})
+    assert not admitted and "Unreported" in receipt["report_status"]
+    assert not session._admit_candidate({**draft, "consequence_support": {"actual": "Two changes"}})[1]
+    assert session._admit_candidate(draft)[1]
+    finding, = session.candidate_findings
+    assert "Guard the write" in finding.manual_validation
+    assert "Two changes" in finding.manual_validation
 
 
 def test_verification_can_read_past_five_turns_and_repairs_textual_tool_call():

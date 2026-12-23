@@ -24,6 +24,7 @@
     "path_prefixes": [
       "/en/actions/using-workflows/workflow-syntax-for-github-actions",
       "/en/pages/getting-started-with-github-pages/using-custom-actions-for-deployment",
+      "/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages",
       "/en/rest/commits/commits",
       "/en/rest/pulls/pulls",
       "/en/rest/using-the-rest-api/using-pagination-in-the-rest-api"

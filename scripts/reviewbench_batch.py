@@ -24,7 +24,8 @@ DEPENDENCIES = "dotnet/sdk,dotnet/runtime,dotnet/dotnet-docker,nodejs/node,ruby/
 FULL_RUN_DEPENDENCIES = (
     "cli/go-gh,microsoft/winget-cli,contributor-assistant/github-action,npm/cli,actions/deploy-pages,"
     "JetBrains/kotlin,devcontainers/images,laravel/framework,anthropics/claude-code,github/docs,python/cpython,"
-    "maplibre/maplibre-gl-js,Textualize/rich,WiseLibs/better-sqlite3,biolink/biolink-model,git/git,reatom/reatom"
+    "maplibre/maplibre-gl-js,Textualize/rich,WiseLibs/better-sqlite3,biolink/biolink-model,git/git,reatom/reatom,"
+    "microsoft/winget-pkgs,biolink/resource-ingest-guide-schema,pytorch/pytorch"
 )
 IMAGE = "pr-reviewer-action-reviewbench:local"
 DEFAULT_REVIEW_DEADLINE_MINUTES = 120

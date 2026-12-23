@@ -130,6 +130,9 @@ def _validate_endpoint(endpoint, allowed_repos, current_repo):
     caller is responsible for picking the host and issuing the request —
     this function makes the security decisions for **both** backends.
     """
+    if isinstance(endpoint, str) and ("{owner}" in endpoint or "{repo}" in endpoint):
+        return {"error": "Replace {owner} and {repo} with the actual allowed repository owner and name. "
+                         "For the review target use local read_file or git_grep."}
     if not GH_SAFE_PATH_RE.match(endpoint or ""):
         return {"error": "Endpoint contains disallowed characters"}
 
