@@ -62,6 +62,13 @@ def test_npm_lookup_is_field_selective_and_reads_only_requested_text():
     assert read("grep", path="lib/widget.d.ts", query="class Widget")["matches"][0]["line"] == 2
     assert read("find", pattern="widget.d.ts")["paths"] == ["lib/widget.d.ts"]
     assert read("grep", pattern="**/*.d.ts", query="class Widget")["matches"][0]["line"] == 2
+    assert read("grep", path="**/*.d.ts", query="class Widget")["matches"][0]["line"] == 2
+    with pytest.raises(ValueError, match="use 'pattern' instead of 'path'"):
+        read("grep", path="lib/*.d.ts", query="class Widget")
+    with pytest.raises(ValueError, match="read an exact returned path"):
+        read("read", path="**/*.d.ts")
+    with pytest.raises(ValueError, match="requires 'pattern'"):
+        read("grep", path="**/../*.d.ts", query="class Widget")
     assert read("read", path="lib/widget.d.ts", start_line=2)["lines"][0]["text"].startswith("export")
     from pr_reviewer.specialist_runtime.evidence import EvidenceStore
 

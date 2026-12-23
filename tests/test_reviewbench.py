@@ -64,6 +64,27 @@ def test_tool_audit_keeps_denied_targets_without_credentials(tmp_path):
     assert malformed["target"] == {"url": "[invalid target]"}
 
 
+def test_verified_repository_rename_only_routes_to_explicitly_allowed_destination(tmp_path):
+    from pr_reviewer.platform import _validate_endpoint
+
+    env = {"RB_NWO": "acme/example", "RB_MODEL_BASE_URL": "http://model/v1", "RB_CONFIG_MODEL": "test"}
+    baseline = reviewbench.review_config(env, tmp_path, tmp_path, "a" * 40)
+    full = reviewbench.review_config({**env, "RB_SOURCE_POLICY": "full"}, tmp_path, tmp_path, "a" * 40)
+    allowed = ("reatom/reatom",)
+    request = {"repository": "artalar/reatom", "path": "src/createAtom.ts", "ref": "b" * 40}
+    route = full.canonical_github_arguments
+    assert baseline.canonical_github_arguments("read_remote_file", request, allowed) == request
+    assert route("read_remote_file", request, ()) == request
+    assert route("read_remote_file", request, allowed) == {**request, "repository": allowed[0]}
+    assert request["repository"] == "artalar/reatom"
+    for endpoint in ("repos/artalar/reatom/contents/packages/core-v2/src", "/Artalar/Reatom/commits/abc",
+                     "search/code?q=repo:artalar/reatom+createAtom", "search/code?q=createAtom+repo%3Aartalar%2Freatom"):
+        result = route("gh_api", {"endpoint": endpoint}, allowed)
+        assert _validate_endpoint(result["endpoint"], allowed, "")["repo_key"] == allowed[0]
+    for endpoint in ("repos/artalar/reatom-fork/contents", "repos/other/project/contents/artalar/reatom"):
+        assert route("gh_api", {"endpoint": endpoint}, allowed)["endpoint"] == endpoint
+
+
 def test_search_can_be_enabled_by_the_reviewbench_operator(tmp_path):
     from pr_reviewer.conversation import web_tool_schemas
     from pr_reviewer.specialist_runtime.policy import load_review_policy
@@ -77,6 +98,7 @@ def test_search_can_be_enabled_by_the_reviewbench_operator(tmp_path):
     ):
         config = reviewbench.review_config({**env, **settings}, tmp_path, tmp_path, "a" * 40)
         assert (config.max_tokens, config.planner_max_tokens) == (8192, 8192)
+        assert config.runtime.max_followup_sessions == 16
         catalog = web_tool_schemas(config.search_url, policy, config.allow_private_search_url)
         assert any(tool["name"] == "web_search" for tool in catalog) is expected
 

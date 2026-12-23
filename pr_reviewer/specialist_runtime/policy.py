@@ -318,7 +318,7 @@ class RuntimeConfig:
     phase_shares: PhaseShares = field(default_factory=PhaseShares)
     concurrency: int = 1
     max_sessions: int = 8
-    max_followup_sessions: int = 2
+    max_followup_sessions: int = 16
     max_total_model_turns: int = 320
     max_total_tool_calls: int = 640
     remediator_max_evidence_chars: int = 32_000
@@ -369,7 +369,7 @@ class RuntimeConfig:
                 "SPECIALIST_MAX_SESSIONS", 8, alias="SPECIALIST_MAX_INITIAL_PASSES"
             ),
             max_followup_sessions=setting(
-                "SPECIALIST_MAX_FOLLOWUP_SESSIONS", 2, alias="SPECIALIST_MAX_FOLLOWUP_PASSES"
+                "SPECIALIST_MAX_FOLLOWUP_SESSIONS", 16, alias="SPECIALIST_MAX_FOLLOWUP_PASSES"
             ),
             max_total_model_turns=setting(
                 "SPECIALIST_MAX_TOTAL_MODEL_TURNS", 320,

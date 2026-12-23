@@ -320,7 +320,7 @@ Only three inputs are required: `github_token`, `ai_base_url`, and `ai_model`. E
 | `specialist_phase_shares` | JSON percentage allocation for planning, initial, follow-up, and finalization; must total 100 | No | `{"planning":10,"initial":60,"followup":20,"finalization":10}` |
 | `specialist_concurrency` | Maximum concurrent specialist sessions | No | `1` |
 | `specialist_max_sessions` | Maximum initial specialist sessions | No | `8` |
-| `specialist_max_followup_sessions` | Maximum bounded follow-up specialist sessions | No | `2` |
+| `specialist_max_followup_sessions` | Maximum new exploration follow-up sessions. Critic verification has two separate sessions per review, subject to the same global time, turn and tool budgets. The artifact records skipped requests as `candidate_verification_skipped` events. | No | `16` |
 | `specialist_max_model_turns_per_session` | Lifetime model-turn limit for one logical specialist session | No | `64` |
 | `specialist_max_tool_calls_per_session` | Lifetime read-only tool-call limit for one logical specialist session | No | `128` |
 | `specialist_max_total_model_turns` | Global model-turn lease shared by all specialist sessions in one review | No | `320` |
@@ -331,7 +331,7 @@ Only three inputs are required: `github_token`, `ai_base_url`, and `ai_model`. E
 | `specialist_planner_max_tool_calls` | Deprecated no-op. Planning roles have no tools. Use `specialist_max_tool_calls_per_session` for specialists | No | `2` |
 | `specialist_planner_max_tokens` | Completion-token ceiling for the change summarizer and remainder planner | No | `2048` |
 | `specialist_max_initial_passes` | Deprecated one-release alias for `specialist_max_sessions` | No | `6` |
-| `specialist_max_followup_passes` | Deprecated one-release alias for `specialist_max_followup_sessions` | No | `2` |
+| `specialist_max_followup_passes` | Deprecated one-release alias for `specialist_max_followup_sessions` | No | `16` |
 | `specialist_max_tool_calls_per_pass` | Deprecated one-release alias for `specialist_max_tool_calls_per_session` | No | `128` |
 | `specialist_tool_mode` | `native_loop` uses durable read-only specialist sessions; `packet` is deprecated | No | `native_loop` |
 | `specialist_planner_model` | Model for the change summarizer and remainder planner. Empty inherits `ai_model` | No | `""` |

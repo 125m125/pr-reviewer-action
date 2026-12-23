@@ -118,9 +118,9 @@ inputs:
     required: false
     default: "8"
   specialist_max_followup_sessions:
-    description: Maximum bounded follow-up specialist sessions for one review run.
+    description: Maximum new exploration follow-up sessions per review. Critic verification has two separate slots.
     required: false
-    default: "2"
+    default: "16"
   specialist_max_model_turns_per_session:
     description: Lifetime model-turn limit for one logical specialist session, including resume and recovery.
     required: false
@@ -164,7 +164,7 @@ inputs:
   specialist_max_followup_passes:
     description: Deprecated one-release alias for specialist_max_followup_sessions.
     required: false
-    default: "2"
+    default: "16"
   specialist_max_tool_calls_per_pass:
     description: Deprecated one-release alias for specialist_max_tool_calls_per_session.
     required: false

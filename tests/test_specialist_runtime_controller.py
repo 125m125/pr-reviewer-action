@@ -2079,7 +2079,7 @@ class _SuccessfulSession:
     ("resubmit", "keep", "keep"), ("resubmit", "request_verification", "request_verification"),
     ("resubmit", "reject", "reject"), ("drop", None, "reject"),
     ("keep_verification", None, "request_verification"), ("failed", None, "request_verification"),
-    ("bad_id", None, "request_verification"), ("no_slot", None, "request_verification"),
+    ("bad_id", None, "request_verification"),
     ("no_question", None, "request_verification"), ("search_only", None, "request_verification"),
 ])
 def test_one_verification_round_preserves_unresolved_requests(tmp_path, outcome, second, expected):
@@ -2119,18 +2119,56 @@ def test_one_verification_round_preserves_unresolved_requests(tmp_path, outcome,
                              "verification_question": "" if outcome == "no_question" else question}]}
 
     inputs = _inputs(tmp_path)
-    if outcome == "no_slot":
-        inputs = replace(inputs, config=replace(inputs.config, max_followup_sessions=0))
+    inputs = replace(inputs, config=replace(inputs.config, max_sessions=1, max_followup_sessions=0))
     result = _controller(tmp_path, critic=critic, session_factory=factory).run(inputs)
     if outcome != "failed":
         assert not [event.payload for event in result.events if event.kind == "candidate_verification_failed"]
-    expected_calls = ["critic"] if outcome in ("no_slot", "no_question") else ["critic", "specialist"]
+    expected_calls = ["critic"] if outcome == "no_question" else ["critic", "specialist"]
+    skips = [e.payload["reason"] for e in result.events if e.kind == "candidate_verification_skipped"]
+    assert skips == (["missing_question"] if outcome == "no_question" else [])
     assert calls == expected_calls + (["critic"] if second else [])
     if expected == "request_verification" and outcome != "no_question":
         assert any(question in note.markdown for note in result.notes)
     assert bool(result.artifact["accepted_candidates"]) == (expected == "keep")
     assert bool(result.artifact["rejected_candidates"]) == (expected == "reject")
     assert any(note.kind.value == "verification_request" for note in result.notes) == (expected == "request_verification")
+
+
+def test_critic_verification_caps_sessions_independently_and_retains_skipped_request(tmp_path):
+    class Verifier(_SuccessfulSession):
+        def explore(self):
+            result = super().explore()
+            original, = self.candidate_findings
+            self.candidate_findings = tuple(
+                replace(original, candidate_id=f"issue-{i}", claim=f"Retry violates contract {i}",
+                        affected_location=f"src/worker.py:{i}", root_cause_fingerprint=f"cause-{i}")
+                for i in (7, 8, 9)
+            )
+            return replace(result, checkpoint=replace(result.checkpoint, candidate_finding_ids=tuple(
+                item.candidate_id for item in self.candidate_findings
+            )))
+
+        def verify_candidate(self, candidate, premise):
+            return SessionResult(
+                session_id=self.session_id, state=SessionState.COMPLETE,
+                checkpoint=SessionCheckpoint(session_id=self.session_id, state=SessionState.COMPLETE),
+                budget=BudgetUsage(model_turns=1),
+            ), {"outcome": "keep_verification", "conclusion": "Evidence insufficient."}
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        return Verifier(assignment, evidence_store, obligations, expected_session_id)
+
+    def critic(request):
+        return {"actions": [{"candidate_id": item.candidate_id, "action": "request_verification",
+                             "verification_question": f"Can {item.candidate_id} occur?"}
+                            for item in request.context["candidates"]]}
+
+    result = _controller(tmp_path, critic=critic, session_factory=factory).run(_inputs(tmp_path))
+    events = result.artifact["events"]
+    assert sum(e["kind"] == "candidate_verification_started" for e in events) == 2
+    skipped, = [e["payload"] for e in events if e["kind"] == "candidate_verification_skipped"]
+    assert skipped["reason"] == "verification_session_limit"
+    assert any(skipped["candidate_id"] in note.markdown for note in result.notes)
 
 
 @pytest.mark.parametrize("decision", ["keep", "request_verification"])

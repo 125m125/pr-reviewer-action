@@ -135,7 +135,7 @@ replay and provider capacity have been demonstrated.
 | `specialist_phase_shares` | added | `{"planning":10,"initial":60,"followup":20,"finalization":10}` | Keep the default before tuning from artifacts | The four percentages must total 100 and prevent one phase consuming the run. |
 | `specialist_concurrency` | added | `1` | `1` | Sequential execution is the reproducible baseline; raise only after confirming provider capacity and deterministic replay behavior. |
 | `specialist_max_sessions` | added | `8` | `8` | Bounds initial specialist assignments. |
-| `specialist_max_followup_sessions` | added | `2` | `2` | Bounds reassignment/critic follow-up. |
+| `specialist_max_followup_sessions` | added | `16` | `2` | Bounds exploration follow-ups. Critic verification has two separate slots. |
 | `specialist_max_model_turns_per_session` | added | `64` | `64` | Caps lifetime turns for each logical session, including recovery. |
 | `specialist_max_tool_calls_per_session` | added | `128` | `128` | Allows multi-call evidence turns without exhausting tools before the 64-turn lifetime bound; actual calls remain controller-accounted. |
 | `specialist_max_total_model_turns` | added | `320` | `320` | Bounds total provider turns across all admitted specialists so raising the session cap does not multiply review cost. |
@@ -144,7 +144,7 @@ replay and provider capacity have been demonstrated.
 | `specialist_max_recoveries_per_session` | added | `1` | `1` | Allows one bounded reconstruction without endless retrying. |
 | `specialist_config_file` | deprecated | `.github/ai-review-specialists.json` | Remove after explicit v3 migration | Not a runtime fallback; `review_policy_file` is required. |
 | `specialist_max_initial_passes` | deprecated | `6` | Replace with `specialist_max_sessions: "8"` | Legacy alias, not the current session limit. |
-| `specialist_max_followup_passes` | deprecated | `2` | Replace with `specialist_max_followup_sessions: "2"` | Legacy alias, not the current follow-up limit. |
+| `specialist_max_followup_passes` | deprecated | `16` | Replace with `specialist_max_followup_sessions: "2"` to preserve the old limit | Legacy alias for exploration follow-ups. |
 | `specialist_max_tool_calls_per_pass` | deprecated | `128` | Replace with `specialist_max_tool_calls_per_session: "128"` | Legacy alias; the new limit is lifetime-per-session. |
 | `specialist_tool_mode` | retained | `native_loop` | `native_loop` | Uses durable read-only specialist sessions; `packet` is deprecated. |
 | `specialist_planner_max_tool_calls` | deprecated | `2` | Remove it; use `specialist_max_tool_calls_per_session` for evidence gathering | No initial assignment-planner call runs; this compatibility input is a no-op. |

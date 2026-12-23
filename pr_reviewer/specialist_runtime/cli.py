@@ -590,6 +590,31 @@ class CliConfig:
     system_prompt: str
     deprecation_warnings: tuple[str, ...] = ()
     test_results_file: Path | None = None
+    github_repository_aliases: tuple[tuple[str, str], ...] = ()
+
+    def canonical_github_arguments(self, name, arguments, allowed_repos):
+        """Resolve operator-verified renames before normal tool authorization."""
+        if not self.github_repository_aliases or name not in ("read_remote_file", "gh_api"):
+            return arguments
+        field = "repository" if name == "read_remote_file" else "endpoint"
+        value = arguments.get(field)
+        if not isinstance(value, str):
+            return arguments
+        allowed = {repo.casefold() for repo in allowed_repos}
+        for old, new in self.github_repository_aliases:
+            if new.casefold() not in allowed:
+                continue
+            if field == "repository" and value.casefold() == old.casefold():
+                return {**arguments, field: new}
+            if field == "endpoint":
+                if value.lstrip("/").startswith("search/code?"):
+                    scope = re.escape(old).replace("/", "(?:/|%2F)")
+                    match = re.search(r"(?:[?&]q=|\+|%20)repo(?::|%3A)(" + scope + r")(?=\+|%20|&|$)", value, re.I)
+                else:
+                    match = re.match(r"^/?(?:repos/)?(" + re.escape(old) + r")(?=/|\?|$)", value, re.I)
+                if match:
+                    return {**arguments, field: value[:match.start(1)] + new + value[match.end(1):]}
+        return arguments
 
     @classmethod
     def from_env(
@@ -602,7 +627,7 @@ class CliConfig:
         warnings: list[str] = []
         aliases = (
             ("SPECIALIST_MAX_SESSIONS", "8", "SPECIALIST_MAX_INITIAL_PASSES", "6"),
-            ("SPECIALIST_MAX_FOLLOWUP_SESSIONS", "2", "SPECIALIST_MAX_FOLLOWUP_PASSES", "2"),
+            ("SPECIALIST_MAX_FOLLOWUP_SESSIONS", "16", "SPECIALIST_MAX_FOLLOWUP_PASSES", "16"),
             ("SPECIALIST_MAX_TOOL_CALLS_PER_SESSION", "128", "SPECIALIST_MAX_TOOL_CALLS_PER_PASS", "128"),
         )
         for current, current_default, alias, alias_default in aliases:
@@ -1621,6 +1646,7 @@ def build_controller(
                 and any(item.get("name") == "web_search" for item in tools)
                 else None
             )
+            arguments = config.canonical_github_arguments(name, arguments, allowed_repos)
             return execute_tool_request(
                 name, arguments, str(config.workspace), allowed_repos,
                 config.environment.get("REPO", ""), tuple(rule.host for rule in policy.rules),

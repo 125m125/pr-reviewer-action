@@ -42,7 +42,7 @@ PACKAGE_SCHEMA = {
                        "description": "Optional for metadata (defaults to name, version, repository, gitHead, source, types, main), e.g. [\"repository\", \"types\"]."},
             "pattern": {"type": "string", "description": "Required for find. For grep supply pattern or path. File basename or glob, e.g. **/*.d.ts."},
             "query": {"type": "string", "description": "Required for grep. Literal, case-sensitive text to find."},
-            "path": {"type": "string", "description": "Required for read. Exact package-relative file, e.g. package.json."},
+            "path": {"type": "string", "description": "Exact package-relative file for read or grep, e.g. package.json. For globs use grep or find with pattern."},
             "start_line": {"type": "integer", "minimum": 1},
             "limit": {"type": "integer", "minimum": 1, "maximum": 50},
         },
@@ -233,6 +233,8 @@ class PackageEvidence:
         exact_grep = operation == "grep" and not pattern and _safe_path(path)
         if exact_grep:
             pattern = path
+            # A recursive glob in path is a common spelling of a pattern grep.
+            exact_grep = not path.startswith("**/")
         if operation == "metadata" and not (
             isinstance(fields, list) and 0 < len(fields) <= 12
             and all(isinstance(field, str) and 0 < len(field) <= 80 for field in fields)
@@ -338,5 +340,10 @@ class PackageEvidence:
             if operation == "read" or len(rows) >= limit:
                 break
         if (operation == "read" or exact_grep) and not found_path:
+            if any(char in path for char in "*?["):
+                raise PackageInspectionError(
+                    "'path' selects one exact file. For a glob use 'pattern' instead of 'path' "
+                    "with grep (keep 'query') or find, then read an exact returned path."
+                )
             raise PackageInspectionError("file not found in this published package; use find to check the published paths")
         return result

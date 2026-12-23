@@ -168,7 +168,10 @@ def review_config(env, repo, artifacts, head):
         "AI_NO_REASONING_EFFORT": env.get("AI_NO_REASONING_EFFORT", "off"),
         "MODEL_CONTEXT_TOKENS": env.get("RB_CONFIG_CONTEXT_TOKENS", "131072"),
     }
-    return replace(CliConfig.from_env(settings, workspace=repo), artifact_root=artifacts)
+    # Published @reatom/core-v2 metadata still names the previous GitHub owner.
+    aliases = (("artalar/reatom", "reatom/reatom"),) if env.get("RB_SOURCE_POLICY") == "full" else ()
+    return replace(CliConfig.from_env(settings, workspace=repo), artifact_root=artifacts,
+                   github_repository_aliases=aliases)
 
 
 def main():

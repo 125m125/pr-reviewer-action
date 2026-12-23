@@ -195,6 +195,7 @@ from pr_reviewer.transport import is_model_endpoint_unavailable
 # large set of cited evidence cannot hide the changed lines required to verify
 # an exact suggestion.
 _REMEDIATION_EVIDENCE_LIMIT = 16_000
+_MAX_CRITIC_VERIFICATIONS = 2
 _REMEDIATION_RECORD_LIMIT = 6_000
 _REMEDIATION_VALIDATION_DIFF_LIMIT = 16_000
 
@@ -1822,6 +1823,7 @@ class _RunState:
     interaction_checks: tuple[tuple[str, tuple[str, ...], str], ...] = ()
     change_overview: Mapping[str, object] = field(default_factory=dict)
     assignments: dict[str, Assignment] = field(default_factory=dict)
+    critic_verifications_started: int = 0
     ownership: dict[str, SessionOwnership] = field(default_factory=dict)
     sessions: dict[str, object] = field(default_factory=dict)
     assignment_sessions: dict[str, str] = field(default_factory=dict)
@@ -6484,23 +6486,33 @@ class ReviewController:
 
     def _verification_research(self, state, candidate, question, cutoff, discoveries):
         """Schedule one bounded read-only investigation after the collectors have closed."""
+        def skip(reason):
+            state.journal.emit("candidate_verification_skipped", {
+                "candidate_id": candidate.candidate_id, "reason": reason,
+            })
+
+        if state.critic_verifications_started >= _MAX_CRITIC_VERIFICATIONS:
+            return skip("verification_session_limit")
         original = state.sessions.get(candidate.collector_session_id)
         now = self.clock()
         turns, tools = self._remaining_global_budget(state)
         config = state.inputs.config
-        followups = len(set(state.assignments) - {item.id for item in state.plan.assignments})
-        if (followups >= config.max_followup_sessions
-                or len(state.assignments) >= config.max_sessions + config.max_followup_sessions):
-            return None
-        if (not isinstance(original, _IsolatedSessionHandle) or turns < 2 or not tools
-                or candidate.collector_session_id in state.quarantined_session_ids or cutoff <= now):
-            return None
+        if cutoff <= now:
+            return skip("verification_deadline")
+        if turns < 2:
+            return skip("insufficient_model_turns")
+        if not tools:
+            return skip("tool_budget_exhausted")
+        if candidate.collector_session_id in state.quarantined_session_ids:
+            return skip("collector_quarantined")
+        if not isinstance(original, _IsolatedSessionHandle):
+            return skip("collector_unavailable")
         path = candidate.affected_location.split(":", 1)[0]
         if path not in state.inputs.changed_files:
-            return None
+            return skip("outside_changed_files")
         key = ("critic_verification", candidate.candidate_id)
         if state.investigations.by_source(key):
-            return None
+            return skip("already_investigated")
         owner = original.assignment
         assignment = replace(
             owner, id="verify-" + _digest(key)[:16], title="Verify one candidate premise",
@@ -6509,7 +6521,7 @@ class ReviewController:
             tool_call_limit=min(tools, owner.tool_call_limit or config.session_limits.tool_calls),
         )
         if assignment.id in state.assignments:
-            return None
+            return skip("assignment_exists")
         record = state.investigations.open(
             owner.id, question=question, affected_paths=(path,), next_action=question,
             obligation_ids=candidate.related_obligation_ids, evidence_ids=candidate.supporting_evidence_ids,
@@ -6521,6 +6533,7 @@ class ReviewController:
         session_id = self._session_identity(state, assignment)
         lease = SessionLease(RunPhase.FINALIZATION, cutoff)
         outcome, conclusion, citations = "keep_verification", "Verification remains unresolved.", ()
+        state.critic_verifications_started += 1
         state.journal.emit("candidate_verification_started", {
             "candidate_id": candidate.candidate_id, "investigation_id": record.investigation_id,
             "session_id": session_id, "question": question,
@@ -6530,13 +6543,13 @@ class ReviewController:
             handle = self._create_isolated_session(state, assignment, lease, snapshot, session_id, None)
             verify = getattr(handle.session, "verify_candidate", None)
             if not callable(verify):
-                return None
+                return skip("verification_unsupported")
             result, decision = CALLBACK_POOL.run(
                 lambda: verify(candidate, question), timeout_sec=lease.remaining(now=self.clock()),
                 name="candidate-verification",
             )
             if not lease.active(now=self.clock()):
-                return None
+                return skip("verification_lease_expired")
             handle._validate_result(result)
             handle._validate_owned_outputs(result)
             self._retain_session_result(state, assignment.id, session_id, result)
@@ -6623,7 +6636,8 @@ class ReviewController:
                 pending = sum(item["action"] == "request_verification" and bool(item.get("verification_question"))
                               for item in rows[index:])
                 start = self.clock()
-                share_end = start + (cutoff - start) / max(1, pending)
+                slots = _MAX_CRITIC_VERIFICATIONS - state.critic_verifications_started
+                share_end = start + (cutoff - start) / max(1, min(pending, slots))
                 result = self._verification_research(state, candidate, question, share_end, discoveries)
                 if not result:
                     continue
@@ -6643,6 +6657,11 @@ class ReviewController:
                 limit = getattr(self.critic, "max_context_bytes", None) or 160_000
                 single = self._expand_critic_evidence(single, retained, limit)
                 if self._critic_context_bytes(single) > limit or self.clock() >= cutoff:
+                    state.journal.emit("candidate_verification_skipped", {
+                        "candidate_id": key,
+                        "reason": "recheck_context_limit" if self._critic_context_bytes(single) > limit
+                        else "recheck_deadline",
+                    })
                     continue
                 response = self._model_request(
                     state, role="critic", request_id=f"critic:verification:{index + 1}",
@@ -6799,6 +6818,12 @@ class ReviewController:
                     self._degrade(state, "critic", _bounded_error(exc))
                 critic_result = self._conservative_critic(candidates)
                 fallback_candidate_ids.update(item.candidate_id for item in candidates)
+        for row in _critic_rows(critic_result):
+            if row["action"] == "request_verification" and (critic_context is None or not row.get("verification_question")):
+                state.journal.emit("candidate_verification_skipped", {
+                    "candidate_id": row["candidate_id"],
+                    "reason": "critic_unavailable" if critic_context is None else "missing_question",
+                })
         if critic_context is not None and any(row.get("verification_question") for row in _critic_rows(critic_result)):
             candidates, critic_result, reassessed = self._verify_critic_requests(state, critic_context, critic_result)
             if reassessed:
