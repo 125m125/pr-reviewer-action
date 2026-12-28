@@ -3333,8 +3333,15 @@ class ReviewController:
             state.assignments[assignment_id], state.obligations, session_id=session_id,
         )
         key = (assignment_id, session_id)
-        state.session_result_sequence += 1
+        previous = state.session_results.get(key)
         state.session_results[key] = result
+        # A final report is not a newer assessment. Preserve the ordering of
+        # accepted checkpoints when replaying them during finalization.
+        if (previous is not None and key in state.session_result_revisions
+                and getattr(getattr(previous, "checkpoint", None), "obligation_assessments", ())
+                == getattr(getattr(result, "checkpoint", None), "obligation_assessments", ())):
+            return
+        state.session_result_sequence += 1
         state.session_result_revisions[key] = state.session_result_sequence
 
     def _admit_global_specialist_budget(
@@ -4050,6 +4057,14 @@ class ReviewController:
         assert state.coverage is not None
         assignment_items = tuple(assignments)
         wave_snapshot = WaveSnapshot(state.evidence.snapshot(), state.coverage.snapshot())
+        if phase is RunPhase.FOLLOWUP and not assignment_items:
+            # Administrative decisions still need coverage reconciliation,
+            # but there is no specialist batch to start or account for.
+            return WaveResult(
+                phase=phase, results=(), failures=(), not_started=(),
+                cancelled_assignment_ids=(), in_flight_assignment_ids=(),
+                evidence_ids=(), coverage_projection=(),
+            ), wave_snapshot
         expected_ids = {}
         existing_handles = {}
         snapshots = {}
@@ -4556,6 +4571,13 @@ class ReviewController:
             cls._accepted_checkpoint_assessments(state)
         ):
             if assessment.obligation_id in participant_ids:
+                prior = accepted.get(assessment.obligation_id)
+                if prior:
+                    # Only combine citations from validated assessments of this
+                    # same participant. Never inherit a disposition or path claim.
+                    assessment = replace(assessment, evidence_ids=tuple(dict.fromkeys((
+                        *assessment.evidence_ids, *prior.evidence_ids,
+                    ))))
                 accepted[assessment.obligation_id] = assessment
         return accepted
 
@@ -4646,6 +4668,18 @@ class ReviewController:
             )
         return outcome
 
+    @staticmethod
+    def _boundary_checks(state: _RunState) -> tuple[dict, ...]:
+        """Retain unresolved facts for humans after specialist scheduling ends."""
+        return tuple({
+            "question": f"Verify {item.boundary_id} compatibility: {item.missing_fact}",
+            "reason": item.reason,
+            "related_obligation_ids": tuple(
+                o.id for o in state.obligations if o.evaluator_owned and o.boundary_id == item.boundary_id
+            ),
+        } for item in state.boundary_evaluations.values()
+            if item.outcome != "supported" and item.missing_fact)
+
     def _evaluate_boundaries(
         self, state: _RunState, *, phase: RunPhase = RunPhase.FOLLOWUP,
     ) -> None:
@@ -4704,7 +4738,10 @@ class ReviewController:
             old_lead = state.investigation_leads.get(lead_id)
             tracked = (state.investigations.get(old_lead.investigation_id)
                        if old_lead and old_lead.investigation_id else None)
-            if tracked is not None and (supported or outcome.followup_kind != "repository_evidence"):
+            can_schedule = phase is RunPhase.FOLLOWUP and outcome.followup_kind == "repository_evidence"
+            if tracked is not None and (supported or not can_schedule) and (
+                supported or tracked.status == "open"
+            ):
                 state.investigations.update(
                     tracked.owner_assignment_id, tracked.investigation_id, tracked.revision,
                     status="answered" if supported else "blocked",
@@ -4713,7 +4750,7 @@ class ReviewController:
             if supported:
                 if old_lead is not None:
                     state.investigation_leads[lead_id] = replace(old_lead, status=InvestigationLeadStatus.RESOLVED_NO_ISSUE, resolution_reason=outcome.reason)
-            elif outcome.followup_kind != "repository_evidence":
+            elif not can_schedule:
                 if old_lead is not None:
                     state.investigation_leads[lead_id] = replace(
                         old_lead, status=InvestigationLeadStatus.BLOCKED,
@@ -4804,7 +4841,9 @@ class ReviewController:
                     "boundary_id": boundary.id, "interaction": interaction,
                     "outcome": outcome.outcome, "input_fingerprint": outcome.input_fingerprint,
                 })
-            self._update_boundary_investigations(state, combined, context, outcome)
+            self._update_boundary_investigations(
+                state, combined, context, outcome, allow_new=phase is RunPhase.FOLLOWUP,
+            )
             outcomes.append(outcome)
         severity_order = {"incompatible": 3, "potential_contradiction": 2, "insufficient_evidence": 1, "supported": 0}
         aggregate = max(outcomes, key=lambda outcome: severity_order[outcome.outcome])
@@ -4833,7 +4872,7 @@ class ReviewController:
 
     def _update_boundary_investigations(
         self, state: _RunState, combined: CoverageObligation, context: Mapping[str, object],
-        outcome: BoundaryEvaluation,
+        outcome: BoundaryEvaluation, *, allow_new: bool = True,
     ) -> None:
         boundary_id = outcome.boundary_id
         records = state.investigations.snapshot().investigations
@@ -4843,7 +4882,7 @@ class ReviewController:
                           if item.source_key[:2] == ("boundary", boundary_id) and item.source_key[2] in names)
         missing_groups = tuple(item for item in groups if item["missing_participants"])
         pending_keys = set()
-        if outcome.followup_kind == "repository_evidence":
+        if allow_new and outcome.followup_kind == "repository_evidence":
             targeted_groups = missing_groups or groups
             for group in targeted_groups:
                 interaction = group["interaction"]
@@ -5488,6 +5527,12 @@ class ReviewController:
                     proposal = select_compact_followup_wave(
                         raw, negotiation_state, limit=wave_limit,
                         conflicts=lambda action: self._followup_conflict_keys(state, action),
+                        diagnose=lambda index, code, reason: state.journal.emit(
+                            "negotiation_action_diagnostic", {
+                                "round": attempt, "index": index, "code": code,
+                                "reason": _mask_runtime_text(reason)[:350],
+                            },
+                        ),
                     )
                     state.journal.emit("negotiation_wave_admitted", {
                         "limit": wave_limit,
@@ -5533,11 +5578,15 @@ class ReviewController:
                 # fallback below can still produce a bounded follow-up, so a
                 # malformed optional proposal must not make the whole review
                 # appear materially degraded.
+                fallback = deterministic_fallback()
                 state.journal.emit("recovery", {
                     "component": "negotiator",
                     "action": "deterministic-fallback",
                     "reason": _bounded_error(exc),
+                    "selected": fallback[0].kind if fallback else "",
+                    "investigation_id": fallback[0].investigation_id if fallback else "",
                 })
+                return fallback
         return deterministic_fallback()
 
     def _followup_conflict_keys(self, state: _RunState, action: NegotiationAction) -> set[tuple[str, str]]:
@@ -7687,6 +7736,7 @@ class ReviewController:
             and lead.summary.strip()
         )[:2]
         human_focus = tuple(dict.fromkeys((
+            *(check["question"][:240] for check in self._boundary_checks(state)),
             *unresolved_lead_focus, *human_focus,
         )))[:3]
         tracked_paths = tuple(dict.fromkeys((
@@ -8274,7 +8324,10 @@ class ReviewController:
                 state.obligations,
                 state.blocking_obligation_ids,
             )
-            state.coverage_verification_requests = coverage_verification_requests
+            state.coverage_verification_requests = (
+                *coverage_verification_requests,
+                *self._boundary_checks(state),
+            )
             state.notes = build_review_notes(
                 state.review, state.evidence, state.effective_publishing_mode,
                 obligations=obligation_map, changed_files=state.inputs.changed_files,
@@ -9645,7 +9698,8 @@ class ReviewController:
                     item.session_result.session_id for item in followup.results
                 }
                 attempted_lead_ids = dict.fromkeys(
-                    lead_id for action in actions if not action.investigation_id for lead_id in action.lead_ids
+                    lead_id for action in actions if not action.investigation_id
+                    and action.kind != "record_unknown" for lead_id in action.lead_ids
                 )
                 for lead_id, lead in tuple(state.investigation_leads.items()):
                     if (lead.kind != "review_thread" or lead_id not in open_lead_ids

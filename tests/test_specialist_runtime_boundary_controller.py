@@ -35,6 +35,13 @@ def test_missing_crossing_side_queues_one_question_for_its_component(tmp_path):
     controller = ReviewController(clock=lambda: 0, artifact_output_root=tmp_path)
     state.assignments = {item.id: item for item in controller._plan(state).assignments}
     owners = {item.owner_component_id: item.id for item in state.assignments.values()}
+    # A report-only finalization of the older session cannot displace newer work.
+    for sid in ("old", "new", "old"):
+        controller._retain_session_result(
+            state, owners["a"], sid,
+            SimpleNamespace(checkpoint=SessionCheckpoint(sid, SessionState.CHECKPOINT)),
+        )
+    assert state.session_result_revisions[owners["a"], "old"] < state.session_result_revisions[owners["a"], "new"]
     witness = state.evidence.add_tool_result(
         session_id="a", tool="read_file", arguments={"path": paths[0]},
         result={"status": "ok", "content": "encode(request.id)"},
@@ -348,5 +355,10 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
                 "suggested_investigation": "Check encoding of numeric request identifiers."}
 
     monkeypatch.setattr(controller_module, "build_boundary_context", distinct_question)
+    before = state.investigations.snapshot().investigations
+    controller._evaluate_boundaries(state, phase=controller_module.RunPhase.FINALIZATION)
+    assert state.investigations.snapshot().investigations == before
+    assert controller._boundary_checks(state)
+    state.boundary_evaluations.clear()
     controller._evaluate_boundaries(state)
     assert state.investigation_leads[lead_id].status is InvestigationLeadStatus.OPEN

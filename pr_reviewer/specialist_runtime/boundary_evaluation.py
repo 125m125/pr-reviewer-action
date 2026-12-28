@@ -115,6 +115,13 @@ def build_boundary_context(
     }
     crossing_evidence: dict[str, dict[str, set[str]]] = {}
     for investigation in investigations:
+        # Controller-issued boundary leads already identify the boundary.
+        # Supply their sources without manufacturing participant attestations.
+        if interaction is None and investigation.source_key[:2] == ("lead", f"boundary:{boundary.id}"):
+            cited_ids.update(
+                key for key in investigation.evidence_ids if key in records_by_id
+                and _source_diagnostic(records_by_id[key], expected_head_sha) is None
+            )
         for crossing in investigation.boundary_crossings:
             if crossing.boundary_id != boundary.id or crossing.participant_id not in participants:
                 continue

@@ -1441,44 +1441,70 @@ def select_compact_followup_wave(
     *,
     limit: int,
     conflicts: Callable[[NegotiationAction], set[tuple[str, str]]],
+    diagnose: Callable[[int, str, str], None] | None = None,
 ) -> NegotiationProposal:
     """Admit independent, feasible actions in model preference order."""
     rows = raw.get("actions")
     if set(raw) != {"actions"} or not isinstance(rows, list) or not rows:
         raise NegotiationError("parallel proposal must contain a non-empty actions array")
     accepted: list[NegotiationAction] = []
+    decisions: list[NegotiationAction] = []
     deferred: list[NegotiationAction] = []
     proposed_targets: set[str] = set()
     reserved: set[tuple[str, str]] = set()
-    # The model may offer alternatives, but validation work is bounded too.
-    for row in rows[:2 * limit]:
+    decision_keys: set[tuple[str, str]] = set()
+    # Administrative decisions share the immutable target catalogue but do
+    # not consume specialist slots. Bound work even for malformed proposals.
+    for index, row in enumerate(rows[:2 * limit + 8]):
+        def explain(code: str, reason: str) -> None:
+            if diagnose is not None:
+                diagnose(index, code, reason)
+
         if not isinstance(row, Mapping):
+            explain("invalid_action", "Expected an action object")
             continue
         try:
             action, = validate_compact_negotiation(row, state).actions
-        except NegotiationError:
-            continue
-        if action.kind in {"record_unknown", "merge", "dismiss"}:
-            if not accepted:
-                return NegotiationProposal(actions=(action,))
+            if action.kind == "record_unknown" and action.obligation_ids:
+                alternative = high_risk_followup(state, action.obligation_ids)
+                if alternative is not None:
+                    explain("high_risk_override", "An executable check remains for this gap")
+                    action = alternative
+        except NegotiationError as exc:
+            explain("invalid_action", str(exc))
             continue
         targets = set((*action.lead_ids, *action.obligation_ids))
+        targets.update(key for key in (action.investigation_id, action.merge_into) if key)
         if proposed_targets.intersection(targets):
+            explain("target_conflict", "Another action already targets this item or merge destination")
             continue
-        proposed_targets.update(targets)
         keys = conflicts(action)
         if action.session_id:
             keys.add(("session", action.session_id))
-        keys.update(("target", target) for target in (*action.obligation_ids, *action.lead_ids))
-        if (len(accepted) >= limit or reserved.intersection(keys)
-                or _validate_feasibility((*accepted, action), state)):
+        keys.update(("target", target) for target in targets)
+        if decision_keys.intersection(keys):
+            explain("decision_conflict", "An earlier decision may invalidate this action")
+            continue
+        if action.kind in {"record_unknown", "merge", "dismiss"}:
+            if len(decisions) >= 8 or reserved.intersection(keys):
+                explain("decision_limit" if len(decisions) >= 8 else "work_conflict",
+                        "Decision exceeds the administrative allowance or overlaps scheduled work")
+                continue
+            proposed_targets.update(targets)
+            decision_keys.update(keys)
+            decisions.append(action)
+            continue
+        proposed_targets.update(targets)
+        errors = _validate_feasibility((*accepted, action), state)
+        if len(accepted) >= limit or reserved.intersection(keys) or errors:
+            explain("deferred", "; ".join(errors) or "No independent execution slot available")
             deferred.append(action)
             continue
         reserved.update(keys)
         accepted.append(action)
-    if not accepted:
+    if not accepted and not decisions:
         raise NegotiationError("parallel proposal contained no feasible actions")
-    return NegotiationProposal(actions=tuple(accepted), deferred=tuple(deferred))
+    return NegotiationProposal(actions=tuple(decisions + accepted), deferred=tuple(deferred))
 
 
 def revalidate_deferred_followup(
