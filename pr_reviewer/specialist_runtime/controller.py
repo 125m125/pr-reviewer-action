@@ -151,6 +151,7 @@ from .negotiation import (
     SessionResources,
     compact_negotiation_context,
     fallback_next_action,
+    high_risk_followup,
     validate_compact_negotiation,
     validate_negotiation,
 )
@@ -3552,6 +3553,16 @@ class ReviewController:
                         supporting_paths=supporting,
                     )
                 else:
+                    if (needs_action and not disposition and not conclusion
+                            and re.match(r"\s*blocked\s*:", next_action, re.IGNORECASE)):
+                        prior = state.investigations.repeated_blocker(
+                            owner, question, affected_paths=affected, supporting_paths=supporting,
+                            obligation_ids=targets, evidence_ids=evidence_ids, boundary_crossings=crossings,
+                        )
+                        if prior:
+                            return {"accepted": True, "investigation_id": prior.investigation_id,
+                                    "revision": prior.revision, "status": prior.status, "duplicate": True,
+                                    "warning": "Blocker already recorded. Update this ID with new evidence or a new readable path."}
                     record = state.investigations.open(
                         owner, question=question, next_action=next_action, affected_paths=affected,
                         supporting_paths=supporting, obligation_ids=targets, evidence_ids=evidence_ids,
@@ -5423,8 +5434,8 @@ class ReviewController:
                     and actions[0].kind == "record_unknown"
                     and bool(actions[0].obligation_ids)
                 ):
-                    alternative = fallback_next_action(negotiation_state)
-                    if alternative.kind != "record_unknown":
+                    alternative = high_risk_followup(negotiation_state, actions[0].obligation_ids)
+                    if alternative is not None:
                         state.journal.emit("negotiation_adjustment", {
                             "component": "negotiator",
                             "action": alternative.kind,
@@ -5432,7 +5443,8 @@ class ReviewController:
                                 "high-risk target retained a feasible bounded "
                                 "investigation"
                             ),
-                            "obligation_ids": alternative.obligation_ids,
+                            "obligation_ids": actions[0].obligation_ids,
+                            "investigation_id": alternative.investigation_id,
                         })
                         return (alternative,)
                 return actions

@@ -23,6 +23,7 @@ from pr_reviewer.specialist_runtime.negotiation import (
     SessionResources,
     compact_negotiation_context,
     fallback_next_action,
+    high_risk_followup,
     validate_compact_negotiation,
     validate_negotiation,
 )
@@ -56,6 +57,29 @@ def obligation(
         unresolved_policy=unresolved_policy,
         scope=(path,),
     )
+
+
+def test_unknown_override_requires_a_feasible_route_for_the_same_high_risk_gap():
+    work = InvestigationLedger("head").open(
+        "A1", question="Can it retry?", next_action="Read caller", affected_paths=("tests/test_a.py",),
+        obligation_ids=("OB1",), source_key=("question", "A1", "retry"),
+    )
+    lead = InvestigationLead(
+        work.investigation_id, work.question, work.affected_paths, (), work.next_action,
+        "none", "S1", investigation_id=work.investigation_id,
+    )
+    state = replace(state_for(covered=("OB2",), investigation_leads=(lead,)),
+                    investigations=(work,), investigations_only=True,
+                    eligible_investigation_ids=frozenset({work.investigation_id}))
+    assert high_risk_followup(state, ("OB1",)).investigation_id == work.investigation_id
+    assert high_risk_followup(state, ("OB2",)) is None
+    normal = replace(state, obligations=(obligation("OB1"), state.obligations[1]))
+    assert high_risk_followup(normal, ("OB1",)) is None
+    stale = replace(state, investigation_leads=(replace(lead, attempt_count=1),))
+    assert high_risk_followup(stale, ("OB1",)) is None
+    blocked = replace(state, investigation_leads=(replace(lead, next_action="Blocked: no CI access"),))
+    assert high_risk_followup(blocked, ("OB1",)) is None
+    assert fallback_next_action(blocked).kind == "record_unknown"
 
 
 def test_negotiator_only_offers_unattempted_durable_questions_for_an_obligation():

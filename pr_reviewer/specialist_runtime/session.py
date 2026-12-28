@@ -579,15 +579,15 @@ _INVESTIGATION_GUIDANCE = (
     "Scan the assigned diff for changed behavior and connections before committing to a deep dive. "
     "Use update_investigation for concrete questions that need to survive a checkpoint or handoff. "
     "Usually pursue one question at a time and link shared evidence where it applies. "
-    "Before opening work, reuse an existing question about the same failure. In deep review, "
-    "gather evidence or resolve questions between planning turns. Do not schedule work about "
-    "tool receipts, candidate wording, duplicate IDs or the scheduler itself. If no readable "
-    "route remains, record the blocker once and move on. "
+    "Update the existing investigation_id for the same failure. Avoid 'I1: ...' recaps. "
+    "In deep review, gather evidence or resolve questions between planning turns. Never schedule "
+    "receipt, wording, ID or scheduler checks. Record blockers once. Reopen only with new evidence or a new readable path. "
     "If answering one question uncovers another failure, trace its effect on the change. "
     "Report it or open a separate investigation even when the original question is settled. "
-    "When a conclusion depends on an external API, distinguish verified runtime behavior from assumptions. "
-    "Mocks, names and types alone cannot verify dispatch or side effects. Check the resolved implementation, "
-    "documentation or established usage and cite the source. If unsure, record the missing premise. "
+    "Could different external API behavior reverse a finding or dismissal? Even if confident, verify "
+    "that premise via implementation, docs, real tests or demonstrated usage. Cite and reuse matching "
+    "version evidence. Mocks, names and types alone cannot verify dispatch or side effects. "
+    "Preserve concrete concerns with any missing premise. "
     "For answers indicating a defect, set disposition to suspected_defect or confirmed_defect. "
     "Before no_defect, distinguish a working safeguard from missing required behavior. "
     "If the operation never runs, silently skips work or succeeds without effect, check whether "
@@ -1064,8 +1064,8 @@ def _checkpoint_shape_instruction(schema: dict[str, Any]) -> str:
         " Optional specialist_notes (<=800 characters) replaces only your prior notes. "
         "Keep cumulative corrections and cross-area interactions. Omit if unchanged. "
         "The initial overview and scan notes are preserved separately."
-        " Working memory replaces the previous memory: summarize cumulative conclusions,"
-        " completed work and remaining uncertainty. Use investigation_updates for actionable work."
+        " Replace memory with cumulative results, steps and uncertainty. In investigation_updates"
+        " reuse investigation_id. Mark blockers once with status blocked."
         " Update arrays are deltas: one update per target; empty update arrays mean no change."
         " Assessed path state is (previous assessed_paths + new assessed_paths) minus explicit omitted_paths."
         " Omitted evidence is not proof of coverage. An unresolved or partially_covered update may"
@@ -1421,10 +1421,7 @@ def _candidate_retention_signal(text: str) -> _CandidateRetentionSignal:
                 if candidate_id:
                     candidate_ids.append(candidate_id)
                     if not str(_normalize_candidate_claim(value).get("claim") or "").strip():
-                        if repair_key := _claim_repair_key(value):
-                            missing_claims.append((candidate_id, repair_key))
-                        else:
-                            unidentified_shapes += 1
+                        missing_claims.append((candidate_id, _claim_repair_key(value)))
                 else:
                     unidentified_shapes += 1
             else:
@@ -1481,7 +1478,9 @@ def _candidate_retention_lost(
     admitted.update(accounted_candidate_ids)
     return bool(
         set(signal.candidate_ids) - admitted
-        or signal.missing_claims
+        # A rejected draft with a recorded identity is an admission problem.
+        # Only unaccounted drafts or unreadable state imply lost memory.
+        or (checkpoint is None and signal.missing_claims)
         or signal.unidentified_shapes
         or signal.omitted_candidate_ids
     )
@@ -3243,10 +3242,27 @@ class SpecialistSession:
         entries = correction.get(field, [])
         if not isinstance(entries, list) or len(entries) > 1:
             return False
-        if any(value != [] for key, value in correction.items() if key != field):
+        memory = {
+            "unresolved", "unknowns", "working_summary", "completed_steps",
+            "inspected", "evidence_ids", "specialist_notes", "hypotheses",
+            "invariants_evaluated", "proposed_next_actions",
+        }
+        if any(value != [] for key, value in correction.items() if key != field and key not in memory):
             return False
-        if field == "new_candidates" or not entries:
+        if not entries:
             return True
+        if field == "new_candidates":
+            draft = entries[0]
+            if not isinstance(draft, Mapping):
+                return False
+            original = rejection.payload
+            if original.get("candidate_id") and draft.get("candidate_id"):
+                return original["candidate_id"] == draft["candidate_id"]
+            return (
+                (bool(original.get("claim")) and original["claim"] == draft.get("claim"))
+                or not original.get("affected_location")
+                or original["affected_location"] == draft.get("affected_location")
+            )
         return (
             isinstance(entries[0], Mapping)
             and self._candidate_id_from_reference(entries[0].get("candidate_id"))
@@ -6888,32 +6904,26 @@ class SpecialistSession:
                         correction_invalid_count += 1
                     else:
                         correction_raw = _json_object(correction.content)
-                        proposed_corrections: set[tuple[str, str]] = set()
-                        if isinstance(correction_raw, Mapping):
-                            for kind, key in (
-                                ("candidate-update", "candidate_updates"),
-                                ("candidate-new", "new_candidates"),
-                            ):
-                                values = correction_raw.get(key, [])
-                                if isinstance(values, list):
-                                    proposed_corrections.update(
-                                        (kind, candidate_id)
-                                        for value in values
-                                        if isinstance(value, Mapping)
-                                        if (candidate_id := str(
-                                            value.get("candidate_id") or ""
-                                        ).strip())
-                                    )
+                        candidate_repair = False
                         previous_versions = {
                             item.target: item.assessment_version
                             for item in self.obligation_assessments.assessments()
                         }
                         correction_text = correction.content
-                        if correction_group[0].kind != "obligation":
-                            if (isinstance(correction_raw, Mapping)
-                                    and not self._candidate_correction_in_scope(correction_raw, correction_group[0])):
+                        target = correction_group[0]
+                        if target.kind != "obligation":
+                            if not isinstance(correction_raw, Mapping) or not self._candidate_correction_in_scope(
+                                correction_raw, target,
+                            ):
                                 correction_text = ""
                                 correction_errors.append("candidate correction exceeded the rejected draft scope")
+                            else:
+                                # A model may repeat the checkpoint. Never replay its memory,
+                                # coverage decisions or sibling changes during a focused repair.
+                                field = "new_candidates" if target.kind == "candidate-new" else "candidate_updates"
+                                entries = correction_raw.get(field, [])
+                                correction_text = json.dumps({"unresolved": [], field: entries})
+                                candidate_repair = bool(entries)
                         elif (isinstance(correction_raw, Mapping)
                               and any(correction_raw.get(field) for field in ("new_candidates", "candidate_updates"))):
                             correction_text = ""
@@ -6954,10 +6964,15 @@ class SpecialistSession:
                                 self._last_checkpoint_evidence_receipts
                             )
                             correction_valid_count += 1
-                            rejected_corrections = {
-                                (item.kind, item.target)
-                                for item in self._last_checkpoint_rejections
-                            }
+                            if candidate_repair and not self._last_checkpoint_rejections:
+                                # Anonymous repairs may be assigned a fresh ID. The receipt
+                                # must refer to the original rejection, even for N2 and up.
+                                accepted_corrections.add((target.kind, target.target))
+                                if target.kind == "candidate-new":
+                                    self._resolve_missing_claim(target.payload, focused=True)
+                                    lead = (target.diagnostic or {}).get("lead")
+                                    if lead and self._rejected_drafts.get(lead, {}).get("draft") == target.payload:
+                                        self.retire_research_drafts((lead,))
                             group_correction_rejections = tuple(
                                 self._last_checkpoint_rejections
                             )
@@ -6967,9 +6982,6 @@ class SpecialistSession:
                             rejected_correction_changes.extend(
                                 f"{item.target}:{item.reason}"[:300]
                                 for item in group_correction_rejections
-                            )
-                            accepted_corrections.update(
-                                proposed_corrections - rejected_corrections
                             )
                         else:
                             correction_invalid_count += 1
@@ -7173,16 +7185,26 @@ class SpecialistSession:
             payload, sort_keys=True, separators=(",", ":"), default=str,
         ).encode("utf-8")).hexdigest()
 
-    def _resolve_missing_claim(self, value: Mapping[str, Any]) -> None:
+    def _resolve_missing_claim(self, value: Mapping[str, Any], *, focused: bool = False) -> None:
         """Only an admitted correction settles one unambiguous incomplete draft."""
         signal = self._candidate_retention_signal
-        if not signal.missing_claims or not (key := _claim_repair_key(value)):
+        if not signal.missing_claims:
             return
-        matches = [pair for pair in signal.missing_claims if pair[1] == key]
-        if len(matches) == 1 and matches[0][0] in self._rejected_candidate_ids:
+        if focused:
+            matches = [(_candidate_retention_id(value), _claim_repair_key(value))]
+        elif key := _claim_repair_key(value):
+            matches = [pair for pair in signal.missing_claims if pair[1] == key]
+        else:
+            return
+        if len(matches) == 1 and (focused or matches[0][0] in self._rejected_candidate_ids):
             self._candidate_retention_signal = replace(
                 signal, missing_claims=tuple(pair for pair in signal.missing_claims if pair != matches[0]),
             )
+            if not focused:
+                self.retire_research_drafts(tuple(
+                    lead for lead, entry in self._rejected_drafts.items()
+                    if _candidate_retention_id(entry["draft"]) == matches[0][0]
+                ))
 
     def _retain_checkpoint_candidates(
         self, raw: Mapping[str, Any], retained: Mapping[str, EvidenceRecord],
@@ -8334,8 +8356,10 @@ class SpecialistSession:
             for value in _tool_string_list(arguments.get("supporting_evidence_ids"))
             if (resolved := _resolve_retained_evidence_id(value, retained)) is not None
         ))[:8]
+        # Two incomplete drafts can point to the same line before either has a claim.
+        subject = str(arguments.get("claim") or "").strip() or _candidate_retention_id(arguments)
         identity = hashlib.sha256(
-            (str(arguments.get("claim") or "").strip() + "\0" + str(arguments.get("affected_location") or "").strip()).encode("utf-8", "replace")
+            (subject + "\0" + str(arguments.get("affected_location") or "").strip()).encode("utf-8", "replace")
         ).hexdigest()[:12]
         lead = f"L-candidate-{identity}"
         previous = self._rejected_drafts.get(lead)
@@ -9665,7 +9689,8 @@ class SpecialistSession:
             "material_candidate_signal": signal.is_material,
             "candidate_ids": signal.candidate_ids,
             "candidate_ids_seen": len(signal.candidate_ids),
-            "unidentified_candidate_shapes": signal.unidentified_shapes + len(signal.missing_claims),
+            "unidentified_candidate_shapes": signal.unidentified_shapes,
+            "unresolved_missing_claim_ids": tuple(key for key, _ in signal.missing_claims),
             "omitted_candidate_ids": signal.omitted_candidate_ids,
             "initial_error": str(initial_error)[:300],
             "repair_error": str(repair_error)[:300],

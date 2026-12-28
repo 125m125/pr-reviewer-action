@@ -1,5 +1,6 @@
 """Run-local questions and the attempts made to answer them."""
 
+import re
 from dataclasses import dataclass, replace
 from threading import RLock
 
@@ -95,6 +96,35 @@ class InvestigationLedger:
         self._records[investigation.investigation_id] = investigation
         self._revisions.append(investigation)
         return investigation
+
+    def repeated_blocker(
+        self, owner: str, question: str, *, affected_paths: tuple[str, ...],
+        supporting_paths: tuple[str, ...], obligation_ids: tuple[str, ...],
+        evidence_ids: tuple[str, ...], boundary_crossings: tuple[BoundaryCrossing, ...],
+    ) -> Investigation | None:
+        """Recognize explicit 'I12/I7: ...' recaps without merging similar questions."""
+        prefix = r"^((?:I\d+/)*I\d+):\s*"
+        match = re.match(prefix, question.strip())
+        if not match:
+            return None
+
+        def subject(text: str) -> str:
+            return " ".join(re.sub(prefix, "", text.strip()).split())
+
+        with self._lock:
+            for reference in match[1].split("/"):
+                prior = self._records.get(reference)
+                if (prior and prior.owner_assignment_id == owner
+                        and prior.source_key[:1] == ("question",)
+                        and prior.status in {"blocked", "exhausted"}
+                        and subject(prior.question) == subject(question)
+                        and set(affected_paths) == set(prior.affected_paths)
+                        and set(supporting_paths).issubset(prior.supporting_paths)
+                        and set(obligation_ids).issubset(prior.obligation_ids)
+                        and set(evidence_ids).issubset(prior.evidence_ids)
+                        and set(boundary_crossings).issubset(prior.boundary_crossings)):
+                    return prior
+        return None
 
     def open(
         self, owner: str, *, question: str, next_action: str,

@@ -545,7 +545,7 @@ def test_controller_keeps_reported_leads_and_ignores_legacy_actions(tmp_path):
     assert snapshot.revisions == snapshot.investigations
 
 
-def test_controller_admits_questions_only_for_active_owned_paths(tmp_path):
+def _question_submission(tmp_path):
     from types import SimpleNamespace
 
     controller = _controller(tmp_path)
@@ -574,6 +574,28 @@ def test_controller_admits_questions_only_for_active_owned_paths(tmp_path):
     def submit(request):
         return controller._admit_investigation_update(state, handle, request)
 
+    return controller, state, submit, first
+
+
+def test_blocked_reference_only_reuses_same_scope_without_new_route(tmp_path):
+    _, _, submit, first = _question_submission(tmp_path)
+    second = submit({**first, "supporting_paths": [], "question": "Is the default unchanged?"})
+    blocked = submit({"investigation_id": second["investigation_id"], "revision": 1,
+                      "status": "blocked", "conclusion": "Defaults unavailable."})
+    recap = {"question": f'{second["investigation_id"]}/I99: Is the default unchanged?',
+             "path": "src/worker.py", "next_action": "Blocked: defaults unavailable."}
+    repeat = submit(recap)
+    assert repeat["duplicate"] and repeat["investigation_id"] == second["investigation_id"]
+    assert repeat["revision"] == blocked["revision"]
+    for changed in ({"supporting_paths": ["docs/api.md"]},
+                    {"question": "I1: Is the default unchanged?", "next_action": "Inspect local fallback."},
+                    {"question": "I1: Is the timeout unchanged?"}):
+        separate = submit({**recap, **changed})
+        assert separate["accepted"] and separate["investigation_id"] != second["investigation_id"]
+
+
+def test_controller_admits_questions_only_for_active_owned_paths(tmp_path):
+    controller, state, submit, first = _question_submission(tmp_path)
     assert not submit({**first, "affected_paths": ["docs/api.md"]})["accepted"]
     assert not submit({**first, "evidence_ids": ["unknown"]})["accepted"]
     accepted = submit(first)

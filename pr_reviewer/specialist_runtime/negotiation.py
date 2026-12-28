@@ -40,7 +40,10 @@ _QUESTION_STATUSES = {ObligationStatus.EXHAUSTED, ObligationStatus.BLOCKED}
 _OPEN_STATUSES = {ObligationStatus.PENDING, ObligationStatus.UNRESOLVED, ObligationStatus.PARTIALLY_COVERED}
 
 
-def _requires_human_action(action: str) -> bool:
+def _non_executable_action(action: str) -> bool:
+    # Checkpoint summaries sometimes put an explicit blocker in next_action.
+    if re.match(r"\s*blocked\s*:", action, re.IGNORECASE):
+        return True
     # Only explicit human interaction or remediation: inspecting intent/history
     # and checking evidence for a candidate remain executable review work.
     return action.startswith("Policy configuration blocked:") or bool(re.match(
@@ -396,7 +399,7 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             for obligation_id in tracked.obligation_ids
         )
         allowed_actions = ["record_unknown"]
-        if route_blocked or _requires_human_action(lead.next_action):
+        if route_blocked or _non_executable_action(lead.next_action):
             pass
         elif lead.lead_id in reserved_delegations:
             if (
@@ -450,7 +453,7 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             "attempt_count": lead.attempt_count,
             "evidence_delta": lead.last_evidence_delta,
             "retained_evidence_count": len(lead.evidence_ids),
-            "next_actions": () if route_blocked or _requires_human_action(lead.next_action) else (lead.next_action,),
+            "next_actions": () if route_blocked or _non_executable_action(lead.next_action) else (lead.next_action,),
             "required_capability": lead.required_capability,
         })
     has_feasible_high_risk = any(
@@ -630,7 +633,7 @@ def _filter_actions(
         action for action in dict.fromkeys(" ".join(item.split()) for item in actions)
         if action and action != "candidate_updates"
         and (obligation_id, action.casefold()) not in state.attempted_obligation_actions
-        and not _requires_human_action(action)
+        and not _non_executable_action(action)
         and not _blocked_source_action(action, obligation_id, state)
     )
 
@@ -1401,23 +1404,44 @@ def validate_compact_negotiation(
     return NegotiationProposal((replace(action, question=" ".join(question.split())),))
 
 
+def high_risk_followup(state: NegotiationState, obligation_ids: tuple[str, ...]) -> NegotiationAction | None:
+    """Only override an unknown for a concrete route on the very same high-risk gap."""
+    at_risk = {item.id for item in state.obligations
+               if item.id in obligation_ids and item.risk_tier in {"high", "critical"}}
+    if not at_risk:
+        return None
+    for target in compact_negotiation_context(state)["targets"]:
+        if not target["next_actions"] or target["risk_tier"] not in {"high", "critical"}:
+            continue
+        work = next((item for item in state.investigations
+                     if item.investigation_id == target["handle"]), None)
+        if (work is None or work.status != "open" or not at_risk.intersection(work.obligation_ids)
+                or (target["attempt_count"] and not target["evidence_delta"])):
+            continue
+        if action := _research_action(state, target):
+            return action
+    return None
+
+
+def _research_action(state: NegotiationState, target: Mapping[str, object]) -> NegotiationAction | None:
+    for kind in ("resume", "consult", "new_session"):
+        if kind in target["allowed_actions"]:
+            return validate_compact_negotiation({
+                "kind": kind,
+                "target": target["handle"],
+                "reason": "Deterministic fallback selected the highest-risk feasible bounded investigation.",
+            }, state).actions[0]
+    return None
+
+
 def fallback_next_action(state: NegotiationState) -> NegotiationAction:
     """Choose one stable, narrow next action for the highest-risk uncovered work."""
     targets = compact_negotiation_context(state)["targets"]
     if not targets:
         raise NegotiationError("no uncovered mandatory obligations remain")
     for target in targets:
-        for kind in ("resume", "consult", "new_session"):
-            if kind not in target["allowed_actions"]:
-                continue
-            return validate_compact_negotiation({
-                "kind": kind,
-                "target": target["handle"],
-                "reason": (
-                    "Deterministic fallback selected the highest-risk feasible "
-                    "bounded investigation."
-                ),
-            }, state).actions[0]
+        if action := _research_action(state, target):
+            return action
     target = next(
         item for item in targets
         if "record_unknown" in item["allowed_actions"]

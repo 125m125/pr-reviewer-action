@@ -9181,8 +9181,8 @@ def test_actual_result_growth_is_deferred_and_replayed_without_execution_or_budg
     assert session.budget.snapshot().tool_rejections == 0
 
 
-@pytest.mark.parametrize("location,degraded", [("a.py:4", False), ("a.py:5", True)])
-def test_missing_claim_only_reconciled_by_matching_admitted_correction(location, degraded):
+@pytest.mark.parametrize("location,accepted", [("a.py:4", True), ("a.py:5", False)])
+def test_missing_claim_only_reconciled_by_matching_admitted_correction(location, accepted):
     gateway = ScriptedGateway([])
     session = make_session(gateway)
     record = seed_successful_tool_exchange(session, call_id="proof", path="a.py", content="contents:a.py")
@@ -9192,11 +9192,44 @@ def test_missing_claim_only_reconciled_by_matching_admitted_correction(location,
     claim = draft.pop("claim")
     initial = checkpoint_response(inspected=["a.py"], unresolved=["OB-tests"], new_candidates=[draft])
     corrected = {**draft, "claim": claim, "affected_location": location}
-    repaired = checkpoint_response(inspected=["a.py"], unresolved=["OB-tests"], new_candidates=[corrected])
-    gateway.responses.extend([initial, repaired, repaired])
-    result = session.explore()
-    assert result.degraded is degraded
+    repaired = checkpoint_response(
+        inspected=["a.py"], unresolved=["OB-tests"], new_candidates=[corrected],
+        working_summary="Ignore this echo", unknowns=["unrelated"], specialist_notes="ignore",
+    )
+    gateway.responses.extend([initial, repaired])
+    result = session.request_checkpoint("controller-request")
+    assert not result.degraded
+    assert len(gateway.requests) == 2
+    assert len(session.candidate_findings) == int(accepted)
+    assert result.checkpoint.working_summary == "The checkpoint retains the current working state."
+    assert "unrelated" not in result.checkpoint.unknowns
+    diagnostic = result.finalization_diagnostics[-1]
+    assert not diagnostic["retention_unknown"]
+    assert bool(diagnostic["unresolved_missing_claim_ids"]) != accepted
+    assert bool(session._defect_leads) != accepted
+
+
+def test_focused_repair_only_retires_its_own_anonymous_draft_on_shared_line():
+    gateway = ScriptedGateway([])
+    session = make_session(gateway)
+    record = seed_successful_tool_exchange(session, call_id="proof", path="a.py", content="contents:a.py")
+    drafts = json.loads(candidate_checkpoint_response(["first", "second"]).text)["new_candidates"]
+    for draft in drafts:
+        draft.pop("candidate_id")
+        draft.pop("claim")
+        draft["supporting_evidence_ids"] = [record.id]
+    corrected = {**drafts[1], "claim": "The changed branch exposes the second issue."}
+    gateway.responses.extend([
+        checkpoint_response(inspected=["a.py"], unresolved=["OB-tests"], new_candidates=drafts),
+        checkpoint_response(inspected=[], unresolved=[]),
+        checkpoint_response(inspected=[], unresolved=["OB-tests"], new_candidates=[corrected]),
+    ])
+    result = session.request_checkpoint("controller-request")
+    assert not result.degraded
     assert len(session.candidate_findings) == 1
+    assert len(session._defect_leads) == 1
+    assert next(iter(session._rejected_drafts.values()))["draft"] == drafts[0]
+    assert len(result.finalization_diagnostics[-1]["unresolved_missing_claim_ids"]) == 1
 
 
 def test_malformed_checkpoint_salvages_intact_draft_before_memory_repair():

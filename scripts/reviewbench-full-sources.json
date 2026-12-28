@@ -1,5 +1,21 @@
 [
   {
+    "host": "koza.monarchinitiative.org",
+    "path_prefixes": ["/Ingests/", "/Usage/CLI/"]
+  },
+  {
+    "host": "developer.mozilla.org",
+    "path_prefixes": ["/en-US/docs/Web/HTTP/Reference/Headers/Last-Modified"]
+  },
+  {
+    "host": "manpages.debian.org",
+    "path_prefixes": ["/bookworm/iputils-ping/ping.8.en.html"]
+  },
+  {
+    "host": "docs.kernel.org",
+    "path_prefixes": ["/networking/ip-sysctl.html"]
+  },
+  {
     "host": "git-scm.com",
     "path_prefixes": ["/docs/"]
   },
@@ -23,6 +39,8 @@
     "host": "docs.github.com",
     "path_prefixes": [
       "/en/actions/using-workflows/workflow-syntax-for-github-actions",
+      "/en/actions/reference/workflows-and-actions/workflow-syntax",
+      "/en/rest/pulls/reviews",
       "/en/pages/getting-started-with-github-pages/using-custom-actions-for-deployment",
       "/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages",
       "/en/rest/commits/commits",

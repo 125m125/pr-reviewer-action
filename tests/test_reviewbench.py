@@ -96,8 +96,13 @@ def test_placeholder_repository_feedback_and_verified_sources():
     from pr_reviewer.platform import _validate_endpoint
     error = _validate_endpoint("repos/{owner}/{repo}/contents", (), "org/repo")["error"]
     assert "Replace" in error and "git_grep" in error
-    assert {"pytorch/pytorch", "microsoft/winget-pkgs", "biolink/resource-ingest-guide-schema"} <= set(
-        reviewbench_batch.FULL_RUN_DEPENDENCIES.split(","))
+    dependencies = set(reviewbench_batch.FULL_RUN_DEPENDENCIES.split(","))
+    assert {
+        "pytorch/pytorch", "microsoft/winget-pkgs", "biolink/resource-ingest-guide-schema",
+        "skylot/jadx", "test-unit/test-unit", "dotnet/docfx", "openai/codex", "monarch-initiative/koza",
+        "biolink/biolink-model-toolkit", "livewire/livewire", "changesets/action", "github/rest-api-description",
+    } <= dependencies
+    assert dependencies.isdisjoint({"biolink/koza", "monarch-initiative/bmt"})
 
 
 def test_verified_repository_rename_only_routes_to_explicitly_allowed_destination(tmp_path):
@@ -173,6 +178,13 @@ def test_full_source_policy_adds_only_the_curated_doc_paths(tmp_path):
         "https://git-scm.com/docs/git-push",
         "https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api",
         "https://docs.github.com/en/rest/pulls/pulls",
+        "https://docs.github.com/en/rest/pulls/reviews",
+        "https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax",
+        "https://koza.monarchinitiative.org/Ingests/transform/",
+        "https://koza.monarchinitiative.org/Usage/CLI/",
+        "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Last-Modified",
+        "https://manpages.debian.org/bookworm/iputils-ping/ping.8.en.html",
+        "https://docs.kernel.org/networking/ip-sysctl.html",
         "https://livewire.laravel.com/docs/3.x/navigate",
         "https://livewire.laravel.com/docs/4.x/upgrading",
         "https://learn.microsoft.com/en-us/windows/package-manager/package/manifest",
@@ -194,6 +206,8 @@ def test_full_source_policy_adds_only_the_curated_doc_paths(tmp_path):
     assert not full.classify("https://pandas.pydata.org/docs/user_guide/index.html").approved
     assert not full.classify("https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages").approved
     assert not full.classify("https://docs.github.com/en/get-started").approved
+    assert not full.classify("https://docs.kernel.org/").approved
+    assert not full.classify("https://koza.monarchinitiative.org/").approved
     assert not full.classify("https://livewire.laravel.com/").approved
     assert not full.classify("https://aka.ms/winget-manifest.installer.1.12.0.schema.json").approved
     with pytest.raises(ValueError, match="source policy"):
