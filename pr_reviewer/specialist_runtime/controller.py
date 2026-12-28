@@ -152,6 +152,8 @@ from .negotiation import (
     compact_negotiation_context,
     fallback_next_action,
     high_risk_followup,
+    revalidate_deferred_followup,
+    select_compact_followup_wave,
     validate_compact_negotiation,
     validate_negotiation,
 )
@@ -4042,34 +4044,67 @@ class ReviewController:
         state: _RunState,
         assignments: Iterable[Assignment],
         phase: RunPhase,
+        *,
+        refill=None,
     ) -> tuple[WaveResult, WaveSnapshot]:
         assert state.coverage is not None
         assignment_items = tuple(assignments)
         wave_snapshot = WaveSnapshot(state.evidence.snapshot(), state.coverage.snapshot())
-        expected_ids = {
-            assignment.id: self._session_identity(state, assignment)
-            for assignment in assignment_items
-        }
-        existing_handles = {
-            assignment.id: state.sessions.get(expected_ids[assignment.id])
-            for assignment in assignment_items
-        }
-        for assignment in assignment_items:
-            state.journal.emit("specialist_initializing", {
-                "assignment_id": assignment.id,
-                "session_id": expected_ids[assignment.id],
-                "phase": phase.value,
-                "resumed": isinstance(
-                    existing_handles[assignment.id], _IsolatedSessionHandle,
-                ),
-            })
+        expected_ids = {}
+        existing_handles = {}
+        snapshots = {}
+        all_assignments: dict[str, Assignment] = {}
+
+        def prepare(items, snapshot):
+            ids = {item.id: self._session_identity(state, item) for item in items}
+            if len(set(ids.values())) != len(items):
+                raise ValueError("a wave cannot run the same assignment or durable session twice")
+            for assignment in items:
+                session_id = ids[assignment.id]
+                expected_ids[assignment.id] = session_id
+                existing_handles[assignment.id] = state.sessions.get(session_id)
+                snapshots[assignment.id] = snapshot
+                all_assignments[assignment.id] = assignment
+                state.journal.emit("specialist_initializing", {
+                    "assignment_id": assignment.id, "session_id": session_id, "phase": phase.value,
+                    "resumed": isinstance(existing_handles[assignment.id], _IsolatedSessionHandle),
+                })
+
+        prepare(assignment_items, wave_snapshot)
+        admitted: set[int] = set()
+
+        def refill_wave(finished, reserved):
+            if finished:
+                with state.admission_lock:
+                    snapshot = WaveSnapshot(state.evidence.snapshot(), state.coverage.snapshot())
+                    partial = WaveResult(
+                        phase=phase, results=finished, failures=(), not_started=(),
+                        cancelled_assignment_ids=(), in_flight_assignment_ids=(),
+                        evidence_ids=(), coverage_projection=(),
+                    )
+                    self._admit_wave_results(state, partial, snapshot, expected_ids, existing_handles, ())
+                    admitted.update(id(item.session_result) for item in finished)
+                    reconciled = self._reconcile(state, partial, snapshot)
+                    # A freed session can immediately pick up another investigation.
+                    # Settle its previous attempt against this checkpoint before reuse.
+                    completed = {item.assignment_id: item.session_result for item in finished}
+                    self._settle_investigation_attempts(
+                        state, completed, pending=set(state.assignments).difference(completed),
+                    )
+            else:
+                reconciled = None
+            additions = tuple(refill(finished, reserved, reconciled))
+            if additions:
+                prepare(additions, WaveSnapshot(state.evidence.snapshot(), state.coverage.snapshot()))
+            return additions
+
         scheduler = self.scheduler_type(
             deadline=state.deadline,
             session_factory=lambda assignment, lease, snapshot: self._create_isolated_session(
                 state,
                 assignment,
                 lease,
-                snapshot,
+                snapshots[assignment.id],
                 expected_ids[assignment.id],
                 existing_handles[assignment.id]
                 if isinstance(existing_handles[assignment.id], _IsolatedSessionHandle)
@@ -4081,7 +4116,24 @@ class ReviewController:
             request_attempt_journal=state.request_attempt_journal,
             clock=self.clock,
         )
-        result = scheduler.run_wave(assignment_items, phase)
+        result = scheduler.run_wave(assignment_items, phase, **({"refill": refill_wave} if refill else {}))
+        if admitted:
+            snapshot = WaveSnapshot(state.evidence.snapshot(), state.coverage.snapshot())
+            unadmitted = replace(result, results=tuple(
+                item for item in result.results if id(item.session_result) not in admitted
+            ))
+        else:
+            snapshot, unadmitted = wave_snapshot, result
+        self._admit_wave_results(state, unadmitted, snapshot, expected_ids, existing_handles,
+                                 all_assignments.values(), retained_assignment_ids={
+                                     item.assignment_id for item in result.results
+                                 })
+        return result, wave_snapshot
+
+    def _admit_wave_results(
+        self, state, result, wave_snapshot, expected_ids, existing_handles,
+        assignment_items, *, retained_assignment_ids=(),
+    ) -> None:
         self._admit_wave_request_attempts(state, result.request_attempts)
         assignment_by_id = state.assignments
         for item in result.results:
@@ -4158,10 +4210,7 @@ class ReviewController:
                 "session_id": session_id or "",
                 "reason": "in_flight_after_wave_cutoff; retained_for_checkpoint_recovery",
             })
-        retained_assignments = {
-            item.assignment_id
-            for item in result.results
-        } | set(result.in_flight_assignment_ids)
+        retained_assignments = set(retained_assignment_ids) | set(result.in_flight_assignment_ids)
         for assignment in assignment_items:
             if assignment.id in retained_assignments or existing_handles[assignment.id] is not None:
                 continue
@@ -4179,7 +4228,6 @@ class ReviewController:
                     "content_hash": record.content_hash,
                     "status": record.status,
                 })
-        return result, wave_snapshot
 
     def _resume_pending_diff_scans(
         self, state: _RunState, reconciliation: CoverageReconciliation,
@@ -5089,6 +5137,21 @@ class ReviewController:
             "child_assignment_id": child_id, "request_id": lead_id,
         })
 
+    @staticmethod
+    def _estimated_seconds_per_turn(state: _RunState) -> float:
+        # The timeout is a hard ceiling, not the expected cost of every turn.
+        durations = [
+            item.terminal_at - item.started_at
+            for item in state.request_attempts.values()
+            if item.status == "completed" and item.terminal_at is not None
+            and isfinite(item.terminal_at - item.started_at)
+            and item.terminal_at > item.started_at
+        ]
+        return min(
+            float(state.inputs.config.model_request_timeout_sec),
+            max(1.0, median(durations) if durations else 60.0),
+        )
+
     def _negotiation_state(
         self,
         state: _RunState,
@@ -5170,18 +5233,7 @@ class ReviewController:
             and state.assignments[lead.child_assignment_id].model_turn_limit == 0
             for lead in state.investigation_leads.values()
         )
-        # The timeout is a hard ceiling, not the expected cost of every turn.
-        durations = [
-            item.terminal_at - item.started_at
-            for item in state.request_attempts.values()
-            if item.status == "completed" and item.terminal_at is not None
-            and isfinite(item.terminal_at - item.started_at)
-            and item.terminal_at > item.started_at
-        ]
-        seconds_per_turn = min(
-            float(state.inputs.config.model_request_timeout_sec),
-            max(1.0, median(durations) if durations else 60.0),
-        )
+        seconds_per_turn = self._estimated_seconds_per_turn(state)
         # Earlier follow-ups can collect a useful anchor after the thread was queued.
         evidence = state.evidence.snapshot()
         threads = {f"review-thread:{thread['target']}": thread for thread in state.inputs.review_threads}
@@ -5282,6 +5334,7 @@ class ReviewController:
     def _negotiate(
         self, state: _RunState, reconciliation: CoverageReconciliation,
         *, attempt: int = 1, excluded_obligation_ids: Iterable[str] = (),
+        deferred: list[NegotiationAction] | None = None,
     ) -> tuple[NegotiationAction, ...]:
         excluded = frozenset(excluded_obligation_ids)
         open_leads = sum(
@@ -5350,6 +5403,9 @@ class ReviewController:
                 self._degrade(state, "negotiator", _bounded_error(exc))
                 return ()
 
+        wave_limit = min(state.inputs.config.concurrency, remaining_turns, remaining_tools)
+        if wave_limit > 1:
+            compact_context["protocol"] = "propose a ranked wave of independent follow-up actions"
         if self.negotiator is not None:
             try:
                 role_context: dict[str, object] = {
@@ -5359,6 +5415,7 @@ class ReviewController:
                     "change_overview": change_overview_orientation(
                         self._with_notes(state),
                     ),
+                    **({"followup_wave_limit": wave_limit} if wave_limit > 1 else {}),
                 }
                 # Keep the typed state available to in-process integrations for
                 # backwards compatibility.  Gateway-backed model roles receive
@@ -5384,22 +5441,26 @@ class ReviewController:
                         "to": {"record-unknown": "record_unknown", "new-session": "new_session"}[raw_kind],
                     })
                 if isinstance(self.negotiator, GatewayRoleAdapter):
-                    selected = (raw.get("target"), raw.get("merge_into"))
+                    rows = raw.get("actions") if wave_limit > 1 else None
+                    choices = ([row for row in rows[:2 * wave_limit] if isinstance(row, Mapping)]
+                               if isinstance(rows, list) else [raw])
+                    selected = tuple(row.get(key) for row in choices for key in ("target", "merge_into"))
                     presented = [item for item in negotiation_state.investigations
                                  if item.investigation_id in selected]
                     current = state.investigations.snapshot().investigations
                     stale = any(item not in current for item in presented)
-                    missing_destination = raw_kind == "merge" and not raw.get("merge_into")
-                    if presented and (missing_destination or stale or (
-                        "action_revision" in raw and any(
-                            item.investigation_id == raw.get("target")
-                            and item.revision != raw["action_revision"] for item in presented
-                        )
-                    )):
+                    missing_destination = any(row.get("kind") == "merge" and not row.get("merge_into")
+                                              for row in choices)
+                    wrong_revision = any(
+                        item.investigation_id == row.get("target") and item.revision != row["action_revision"]
+                        for row in choices if "action_revision" in row for item in presented
+                    )
+                    if presented and (missing_destination or stale or wrong_revision):
                         negotiation_state = self._negotiation_state(
                             state, reconciliation, followup_started, excluded,
                         )
                         fresh = compact_negotiation_context(negotiation_state)
+                        fresh["protocol"] = compact_context["protocol"]
                         raw = self._request_negotiation(
                             state, f"negotiator:{attempt}:refresh",
                             seconds_per_turn=negotiation_state.seconds_per_turn,
@@ -5418,6 +5479,25 @@ class ReviewController:
                             return deterministic_fallback()
                     if not state.deadline.exploration_allowed(now=self.clock()):
                         return ()
+                if wave_limit > 1 and "actions" in raw and (
+                    isinstance(self.negotiator, GatewayRoleAdapter)
+                    or isinstance(raw["actions"], list) and any(
+                        isinstance(row, Mapping) and "target" in row for row in raw["actions"]
+                    )
+                ):
+                    proposal = select_compact_followup_wave(
+                        raw, negotiation_state, limit=wave_limit,
+                        conflicts=lambda action: self._followup_conflict_keys(state, action),
+                    )
+                    state.journal.emit("negotiation_wave_admitted", {
+                        "limit": wave_limit,
+                        "proposed": len(raw["actions"]),
+                        "admitted": len(proposal.actions),
+                        "deferred": len(proposal.deferred),
+                    })
+                    if deferred is not None:
+                        deferred.extend(proposal.deferred)
+                elif isinstance(self.negotiator, GatewayRoleAdapter):
                     proposal = validate_compact_negotiation(raw, negotiation_state)
                 else:
                     # Trusted in-process adapters may still return the legacy
@@ -5459,6 +5539,158 @@ class ReviewController:
                     "reason": _bounded_error(exc),
                 })
         return deterministic_fallback()
+
+    def _followup_conflict_keys(self, state: _RunState, action: NegotiationAction) -> set[tuple[str, str]]:
+        keys: set[tuple[str, str]] = set()
+        owner = state.ownership.get(action.session_id) if action.session_id else None
+        if owner is not None:
+            keys.add(("assignment", owner.assignment_id))
+        obligation_ids = set(action.obligation_ids)
+        if action.investigation_id:
+            investigation = state.investigations.get(action.investigation_id)
+            keys.update(("target", key) for key in investigation.obligation_ids)
+            keys.update(("boundary", crossing.boundary_id) for crossing in investigation.boundary_crossings)
+        for lead_id in action.lead_ids:
+            lead = state.investigation_leads[lead_id]
+            batch = self._review_thread_batch(state, lead) if lead.kind == "review_thread" else (lead,)
+            keys.update(("target", item.lead_id) for item in batch)
+            keys.update(("path", path) for item in batch for path in item.affected_paths)
+            obligation_ids.update(lead.delegated_obligation_ids)
+            if lead.child_assignment_id:
+                keys.add(("assignment", lead.child_assignment_id))
+            if lead_id.startswith("boundary:"):
+                keys.add(("boundary", lead_id.removeprefix("boundary:")))
+        for item in state.obligations:
+            if item.id in obligation_ids:
+                keys.add(("target", item.id))
+                keys.update(("path", path) for path in item.scope)
+                if item.boundary_id:
+                    keys.add(("boundary", item.boundary_id))
+        return keys
+
+    def _drain_followup_queue(self, state, actions, deferred, excluded_obligation_ids, round_number):
+        """Refill from the current proposal only; the outer loop owns fresh proposals."""
+        assignments = []
+        reservations = {}
+        finished_work = []
+        settled = None
+        check_index = 0
+
+        def schedule(action):
+            keys = self._followup_conflict_keys(state, action)
+            items = self._followup_assignments(state, (action,))
+            for item in items:
+                reservations[item.id] = keys | {("assignment", item.id)}
+            assignments.extend(items)
+            return items
+
+        for action in actions:
+            schedule(action)
+
+        def revalidate(action, reconciled, occupied):
+            with state.admission_lock:
+                if min(self._remaining_global_budget(state)) <= occupied:
+                    return None
+                followup_started = len(set(state.assignments) - {item.id for item in state.plan.assignments})
+                current_state = self._negotiation_state(state, reconciled, followup_started, excluded_obligation_ids)
+                return revalidate_deferred_followup(action, current_state)
+
+        def refill(finished, active, reconciliation):
+            nonlocal settled, check_index
+            if reconciliation is not None:
+                settled = reconciliation
+            for item in finished:
+                checkpoint = item.session_result.checkpoint
+                keys = set(reservations.pop(item.assignment_id, ()))
+                keys.update(
+                    ("path", record.source_path)
+                    for evidence_id in checkpoint.evidence_ids
+                    if (record := state.evidence.lookup_canonical(evidence_id)) is not None
+                    and record.is_usable_for_coverage and record.source_path
+                )
+                finished_work.append((keys, _mask_runtime_text(checkpoint.working_summary)[:650]))
+            if not deferred or settled is None:
+                return ()
+            busy = set().union(*(reservations.get(key, set()) for key in active))
+            open_slots = max(0, state.inputs.config.concurrency - len(active))
+            additions = []
+            waiting = []
+            for action in deferred:
+                if not state.deadline.exploration_allowed(now=self.clock()):
+                    break
+                keys = self._followup_conflict_keys(state, action)
+                if len(additions) >= open_slots or keys.intersection(busy):
+                    waiting.append(action)
+                    continue
+                occupied = len(active) + len(additions)
+                try:
+                    current = revalidate(action, settled, occupied)
+                except NegotiationError as exc:
+                    state.journal.emit("negotiation_deferred_dropped", {
+                        "targets": (*action.obligation_ids, *action.lead_ids), "reason": _bounded_error(exc),
+                    })
+                    continue
+                if current is None:
+                    waiting.append(action)
+                    continue
+                changed = tuple(summary for touched, summary in finished_work
+                                if any(key[0] in {"path", "target", "boundary"} for key in keys.intersection(touched)))
+                if changed:
+                    check_index += 1
+                    if self.negotiator is None:
+                        continue
+                    try:
+                        question = (state.investigations.get(current.investigation_id).question
+                                    if current.investigation_id else current.question or current.reason)
+                        decision = self._request_negotiation(
+                            state, request_id=f"negotiator:recheck:{round_number}:{check_index}",
+                            seconds_per_turn=self._estimated_seconds_per_turn(state),
+                            context={"revalidate_followup": {
+                                "kind": current.kind, "original_question": _mask_runtime_text(question)[:500],
+                                "paths": tuple(sorted(value for kind, value in keys if kind == "path"))[:8],
+                                "completed_conclusions": changed[-3:],
+                            }},
+                        )
+                    except Exception as exc:
+                        state.journal.emit("negotiation_deferred_dropped", {"reason": _bounded_error(exc)})
+                        continue
+                    run = isinstance(decision, Mapping) and set(decision) == {"decision"} and decision["decision"] == "run"
+                    state.journal.emit("negotiation_deferred_rechecked", {
+                        "targets": (*current.obligation_ids, *current.lead_ids),
+                        "decision": "run" if run else "defer",
+                    })
+                    if not run:
+                        continue
+                if not state.deadline.exploration_allowed(now=self.clock()):
+                    break
+                # Another live session can consume budget or reserve a
+                # delegation while the focused decision is in flight.
+                try:
+                    with state.admission_lock:
+                        current = revalidate(action, settled, occupied)
+                        items = schedule(current) if current and current.kind == "new_session" else ()
+                except NegotiationError as exc:
+                    state.journal.emit("negotiation_deferred_dropped", {
+                        "targets": (*action.obligation_ids, *action.lead_ids), "reason": _bounded_error(exc),
+                    })
+                    continue
+                if current is None:
+                    waiting.append(action)
+                    continue
+                if current.kind != "new_session":
+                    items = schedule(current)
+                if items:
+                    actions.append(current)
+                    additions.extend(items)
+                    busy.update(keys)
+                    state.journal.emit("negotiation_deferred_admitted", {
+                        "targets": (*current.obligation_ids, *current.lead_ids),
+                    })
+            deferred[:] = waiting
+            return additions
+
+        result, snapshot = self._run_wave(state, assignments, RunPhase.FOLLOWUP, refill=refill)
+        return result, snapshot, assignments
 
     def _queue_review_threads(self, state: _RunState) -> None:
         """Optional leads only after independent exploration, never hard obligations."""
@@ -9328,9 +9560,8 @@ class ReviewController:
             self._queue_interaction_checks(state)
             self._queue_review_threads(state)
             reconciliation = self._refresh_boundary_coverage(state, reconciliation)
-            # Negotiation is deliberately one-action-at-a-time.  Recompute the
-            # authoritative state after each bounded wave so the next proposal
-            # cannot rely on stale obligations, leases, or coverage gains.
+            # Reconcile each whole wave before asking for more work. A result
+            # from one lane may settle another target or change session reuse.
             unproductive_obligation_ids: set[str] = set()
             round_index = -1
             while state.deadline.exploration_allowed(now=self.clock()):
@@ -9355,35 +9586,40 @@ class ReviewController:
                     key: value.status
                     for key, value in state.investigation_leads.items()
                 }
-                actions = self._negotiate(
+                deferred: list[NegotiationAction] = []
+                actions = list(self._negotiate(
                     state,
                     reconciliation,
                     attempt=round_index + 1,
                     excluded_obligation_ids=unproductive_obligation_ids,
-                )
+                    deferred=deferred,
+                ))
                 if not actions or not state.deadline.exploration_allowed(now=self.clock()):
                     break
-                followups = self._followup_assignments(state, actions)
                 if all(action.kind in {"merge", "dismiss"} for action in actions):
+                    self._followup_assignments(state, actions)
                     if before_investigations == state.investigations.snapshot().investigations:
                         break
-                    # The next decision must see the survivor's new revision.
-                    # No exploration or coverage reconciliation occurred.
                     continue
-                question_targets = {
-                    (action.session_id or self._session_identity(state, followups[0]), obligation_id): action.question
-                    for action in actions if followups and action.question
-                    for obligation_id in action.obligation_ids
-                }
                 previous_versions = {
                     (session_id, assessment.obligation_id): assessment.assessment_version
                     for (_, session_id), result in state.session_results.items()
                     for assessment in getattr(result.checkpoint, "obligation_assessments", ())
-                    if (session_id, assessment.obligation_id) in question_targets
                 }
-                followup, followup_snapshot = self._run_wave(
-                    state, followups, RunPhase.FOLLOWUP,
-                )
+                if deferred:
+                    followup, followup_snapshot, followups = self._drain_followup_queue(
+                        state, actions, deferred, unproductive_obligation_ids, round_index + 1,
+                    )
+                else:
+                    followups = self._followup_assignments(state, actions)
+                    followup, followup_snapshot = self._run_wave(
+                        state, followups, RunPhase.FOLLOWUP,
+                    )
+                question_targets = {
+                    (action.session_id, obligation_id): action.question
+                    for action in actions if action.session_id and action.question
+                    for obligation_id in action.obligation_ids
+                }
                 next_reconciliation = self._reconcile(
                     state, followup, followup_snapshot,
                 )

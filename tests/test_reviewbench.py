@@ -254,10 +254,11 @@ def test_batch_records_and_forwards_the_per_case_review_deadline(tmp_path, monke
     monkeypatch.setattr(reviewbench_batch.subprocess, "run", run)
     assert reviewbench_batch.batch(
         tmp_path, output, [0], "Ubuntu", review_deadline_minutes=55, shutdown_after_run=shutdown_after_run,
-        image="pr-reviewer-action-reviewbench:investigations", source_policy="full",
+        image="pr-reviewer-action-reviewbench:investigations", source_policy="full", specialist_concurrency=2,
     ) == 1
     assert shutdown_events == (["hold", "shutdown", "release"] if shutdown_after_run else ["hold", "release"])
     assert "SPECIALIST_REVIEW_DEADLINE_SEC=3300" in calls[0]
+    assert "SPECIALIST_CONCURRENCY=2" in calls[0]
     assert "SPECIALIST_MAX_TOKENS=8192" in calls[0]
     assert "SPECIALIST_PLANNER_MAX_TOKENS=8192" in calls[0]
     repo_arg = next(arg for arg in calls[0] if arg.startswith("TOOL_ALLOWED_GH_API_REPOS="))
@@ -268,6 +269,7 @@ def test_batch_records_and_forwards_the_per_case_review_deadline(tmp_path, monke
     assert "dummy-token" not in calls[0]
     summary = json.loads((output / "summary.json").read_bytes())
     assert summary["review_deadline_seconds"] == 3300
+    assert summary["specialist_concurrency"] == 2
     assert (summary["specialist_max_tokens"], summary["planner_max_tokens"]) == (8192, 8192)
     assert summary["source_policy"] == "full"
     assert summary["image"] == "pr-reviewer-action-reviewbench:investigations"

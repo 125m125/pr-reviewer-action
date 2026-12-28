@@ -24,6 +24,8 @@ from pr_reviewer.specialist_runtime.negotiation import (
     compact_negotiation_context,
     fallback_next_action,
     high_risk_followup,
+    revalidate_deferred_followup,
+    select_compact_followup_wave,
     validate_compact_negotiation,
     validate_negotiation,
 )
@@ -144,6 +146,10 @@ def test_scheduler_only_offers_retirement_for_eligible_specialist_questions():
                "merge_into": "I2", "reason": "Same unresolved retry."}
     action, = validate_compact_negotiation(request, state).actions
     assert action.target_revision == 1 and action.estimated_turns == 0
+    wave = select_compact_followup_wave({"actions": [
+        request, {"kind": "dismiss", "target": "I2", "reason": "Also retire the survivor."},
+    ]}, state, limit=2, conflicts=lambda _: set())
+    assert wave.actions == (action,) and not wave.deferred
     with pytest.raises(NegotiationError, match="Missing merge_into"):
         validate_compact_negotiation({k: v for k, v in request.items() if k != "merge_into"}, state)
     implicit = {k: v for k, v in request.items() if k != "action_revision"}
@@ -183,6 +189,9 @@ def test_scoped_question_targets_its_own_session_when_an_obligation_is_split():
                "action_revision": work.revision, "reason": "Inspect the second handler."}
     action, = validate_compact_negotiation(request, state).actions
     assert action.session_id == "S2"
+    changed = replace(state, investigations=(replace(work, revision=2, next_action="Read new evidence"),))
+    with pytest.raises(NegotiationError, match="investigation changed"):
+        revalidate_deferred_followup(action, changed)
     with pytest.raises(NegotiationError, match="action_revision"):
         validate_compact_negotiation({**request, "action_revision": 9}, state)
 
@@ -257,6 +266,38 @@ def test_retained_source_read_does_not_reopen_network_access(action, expected):
         authority_reason="Source is not allowlisted",
     ),))
     assert fallback_next_action(state).kind == expected
+
+
+def test_parallel_selection_keeps_model_order_and_defers_same_session():
+    lead = InvestigationLead("other", "Inspect an edge case.", (), (), "Read its source.",
+                             "repository", "S2")
+    state = state_for(investigation_leads=(lead,), resources=(
+        SessionResources("S1", remaining_model_turns=5, remaining_tool_calls=3,
+                         lease_remaining_sec=100.0, advertised_tools=("read_file",)),
+        SessionResources("S2", remaining_model_turns=5, remaining_tool_calls=3,
+                         lease_remaining_sec=100.0, advertised_tools=("read_file",)),
+    ))
+    proposal = select_compact_followup_wave({"actions": [
+        {"kind": "resume", "target": target, "reason": "Inspect the assigned evidence."}
+        for target in ("L1", "U1", "U2")
+    ]}, state, limit=2, conflicts=lambda _: set())
+    assert [(action.lead_ids, action.obligation_ids, action.session_id) for action in proposal.actions] == [
+        (("other",), (), "S2"), ((), ("OB1",), "S1"),
+    ]
+
+
+def test_parallel_selection_respects_aggregate_new_session_capacity():
+    state = state_for()
+    proposal = select_compact_followup_wave({"actions": [
+        {"kind": "new_session", "target": target, "reason": "Inspect the assigned evidence."}
+        for target in ("U1", "U2")
+    ]}, state, limit=2, conflicts=lambda _: set())
+    action, = proposal.actions
+    assert action.obligation_ids == ("OB2",)
+    deferred, = proposal.deferred
+    assert deferred.obligation_ids == ("OB1",)
+    with pytest.raises(NegotiationError, match="target is no longer open"):
+        revalidate_deferred_followup(deferred, state_for(covered=("OB1",)))
 
 
 def assignment(

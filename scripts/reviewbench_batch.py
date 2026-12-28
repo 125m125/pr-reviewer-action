@@ -105,7 +105,7 @@ def check_search(wsl, image):
 
 def batch(
     reviewbench, output, indices, distribution, *, review_deadline_minutes,
-    shutdown_after_run=False, image=IMAGE, source_policy=None,
+    shutdown_after_run=False, image=IMAGE, source_policy=None, specialist_concurrency=1,
 ):
     deadline_seconds = review_deadline_minutes * 60
     manifest_bytes = (reviewbench / "corpus/test/test.json").read_bytes()
@@ -136,6 +136,7 @@ def batch(
     summary = {"status": "waiting_for_token", "image": image, "model": MODEL, "model_url": MODEL_URL,
                "temperature": 0.8, "context_tokens": 131072, "reasoning_effort": "high",
                "review_deadline_seconds": deadline_seconds,
+               "specialist_concurrency": specialist_concurrency,
                "specialist_max_tokens": REVIEWBENCH_OUTPUT_TOKENS,
                "planner_max_tokens": REVIEWBENCH_OUTPUT_TOKENS,
                "search_url": SEARCH_URL, "source_policy": source_policy,
@@ -179,6 +180,7 @@ def batch(
                     "-e", f"RB_SOURCE_POLICY={source_policy}",
                     "-e", "SEARCH_URL=" + summary["search_url"], "-e", "ALLOW_PRIVATE_SEARCH_URL=true",
                     "-e", "SPECIALIST_DEPENDENCY_LOOKUP=true",
+                    "-e", f"SPECIALIST_CONCURRENCY={specialist_concurrency}",
                     "-e", f"SPECIALIST_MAX_TOKENS={REVIEWBENCH_OUTPUT_TOKENS}",
                     "-e", f"SPECIALIST_PLANNER_MAX_TOKENS={REVIEWBENCH_OUTPUT_TOKENS}",
                     "-e", f"RB_MODEL_BASE_URL={MODEL_URL}", "-e", f"RB_CONFIG_MODEL={MODEL}",
@@ -235,6 +237,8 @@ def main():
     selection.add_argument("--case", nargs="+", type=int, help="Run the given test indices in order")
     selection.add_argument("--all", action="store_true", help="Run the full test set, smallest patches first")
     parser.add_argument("--distribution", default="Ubuntu-24.04")
+    parser.add_argument("--specialist-concurrency", type=int, default=1,
+                        help="Concurrent specialists within one review (default: %(default)s)")
     parser.add_argument("--image", default=IMAGE, help="Local reviewer image for every selected case")
     parser.add_argument("--source-policy", choices=("baseline", "full"), help="Override the source policy for comparison runs")
     parser.add_argument("--review-deadline-minutes", type=int, default=DEFAULT_REVIEW_DEADLINE_MINUTES,
@@ -246,13 +250,16 @@ def main():
         parser.error("This launcher uses Windows and WSL")
     if args.review_deadline_minutes < 1:
         parser.error("--review-deadline-minutes must be positive")
+    if args.specialist_concurrency < 1:
+        parser.error("--specialist-concurrency must be positive")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     try:
         return batch(args.reviewbench.resolve(), output, args.case, args.distribution,
                      review_deadline_minutes=args.review_deadline_minutes,
                      shutdown_after_run=args.shutdown_after_run,
-                     image=args.image, source_policy=args.source_policy)
+                     image=args.image, source_policy=args.source_policy,
+                     specialist_concurrency=args.specialist_concurrency)
     except KeyboardInterrupt:
         path = output / "summary.json"
         if path.is_file():
