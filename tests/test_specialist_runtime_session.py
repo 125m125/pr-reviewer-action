@@ -5055,6 +5055,7 @@ def test_report_candidate_can_link_a_question_without_changing_proof_admission(l
     }
     if linked:
         draft["investigation_id"] = work.investigation_id
+        draft["change_relationship"] = "pre_existing"
     if repair:
         draft["related_targets"] = []
         receipt, accepted = session._admit_candidate(draft)
@@ -5068,6 +5069,7 @@ def test_report_candidate_can_link_a_question_without_changing_proof_admission(l
     if repair:
         assert session.candidate_findings[0].related_obligation_ids == ()
         assert session.candidate_findings[0].investigation_lead_id == receipt["lead"]
+    assert session.candidate_findings[0].change_relationship == ("pre_existing" if linked else "uncertain")
     assert session.candidate_findings[0].investigation_id == (work.investigation_id if linked else "")
     assert ledger.get(work.investigation_id).status == "open"
 

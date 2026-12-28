@@ -25,6 +25,7 @@ from .callbacks import mask_runtime_text
 from .coverage import evidence_satisfies_obligation
 from .evidence import EvidenceRecord, EvidenceSnapshot, EvidenceStore
 from .types import (
+    CHANGE_RELATIONSHIPS,
     CandidateFinding, CoverageObligation, FindingRemediation, ReviewHandoff,
     ReviewNote, ReviewNoteKind,
 )
@@ -77,6 +78,17 @@ class EvidenceCitation:
 
 
 @dataclass(frozen=True)
+class FindingPresentation:
+    """Optional reader-facing projection. Never changes the adjudicated evidence."""
+
+    supporting_evidence_ids: tuple[str, ...]
+    claim: str = ""
+    causal_chain: str = ""
+    user_visible_consequence: str = ""
+    manual_validation: str = ""
+
+
+@dataclass(frozen=True)
 class AcceptedFinding:
     candidate_id: str
     root_cause_fingerprint: str
@@ -100,8 +112,10 @@ class AcceptedFinding:
     contributor_candidate_ids: tuple[str, ...] = ()
     user_visible_consequences: tuple[str, ...] = ()
     manual_validations: tuple[str, ...] = ()
+    presentation: FindingPresentation | None = field(default=None, metadata={"omit_none": True})
     investigation_lead_id: str = ""
     investigation_id: str = ""
+    change_relationship: str = "uncertain"
 
     @property
     def affected_location(self) -> str:
@@ -182,6 +196,7 @@ class ReviewHandoffContext:
     highest_thread_severity: str | None = None
     review_emphasis_topics: tuple[ReviewOrientationTopic, ...] = ()
     material_coverage_limited: bool = False
+    coverage_detail: str = ""
     candidate_retention_limited: bool = False
     degraded_stages: tuple[str, ...] = ()
     diagnostics_url: str | None = None
@@ -1146,6 +1161,7 @@ def _candidate_from_accepted(value: AcceptedFinding | CandidateFinding) -> Candi
         confidence_rationale=value.confidence_rationale,
         user_visible_consequence=value.user_visible_consequence,
         manual_validation=value.manual_validation,
+        change_relationship=value.change_relationship,
         contributor_candidate_ids=value.contributor_candidate_ids,
         controller_root_fingerprint=value.root_cause_fingerprint,
         investigation_lead_id=value.investigation_lead_id,
@@ -1266,6 +1282,10 @@ def _authorize(
         supporting_citations=supporting_citations,
         contradicting_citations=contradicting_citations,
         manual_validation=validations[0],
+        change_relationship=(
+            candidate.change_relationship if candidate.change_relationship in CHANGE_RELATIONSHIPS
+            else "uncertain"
+        ),
         confidence_rationale=candidate.confidence_rationale,
         user_visible_consequences=consequences,
         manual_validations=validations,
@@ -1390,6 +1410,64 @@ def _record_verification_or_platform_rejection(
     )
 
 
+def _with_presentation(finding: AcceptedFinding, row: Mapping[str, object]) -> AcceptedFinding:
+    """Only explicit merges may synthesize prose. Keeps may select citations."""
+    merge = row.get("action") == "merge"
+    payload = row.get("merged_presentation") if merge else row
+    if not isinstance(payload, Mapping):
+        return finding
+    ids = payload.get("supporting_evidence_ids")
+    if not isinstance(ids, (list, tuple)) or not ids or not all(
+        isinstance(eid, str) and eid in finding.supporting_evidence_ids for eid in ids
+    ):
+        return finding
+    details = {}
+    if merge:
+        for key in ("claim", "causal_chain", "user_visible_consequence", "manual_validation"):
+            text = payload.get(key)
+            if not isinstance(text, str) or not _detail_identity(text) or len(text) > _NOTE_VALUE_LIMIT:
+                return finding
+            details[key] = mask_runtime_text(text, limit=_NOTE_VALUE_LIMIT)
+    return replace(finding, presentation=FindingPresentation(_stable_strings(ids), **details))
+
+
+def _present_finding(
+    finding: AcceptedFinding,
+    *,
+    records: Mapping[str, EvidenceRecord],
+    obligations: Mapping[str, CoverageObligation],
+    changed_files: tuple[str, ...],
+) -> AcceptedFinding:
+    """Recheck the proposed public note separately, retaining the full audit record."""
+    presentation = finding.presentation
+    if presentation is None:
+        return finding
+    ids = presentation.supporting_evidence_ids
+    if not ids or not set(ids).issubset(finding.supporting_evidence_ids):
+        return finding
+    # A collector may have declared more evidence than necessary. Test the
+    # same support path with only the cited subset, never adding new proof.
+    retained = set(ids) | set(finding.contradicting_evidence_ids)
+    def narrow(match: re.Match[str]) -> str:
+        return match[1] + ",".join(eid.strip() for eid in match[2].split(",") if eid.strip() in retained)
+
+    rationale = re.sub(r"(?i)(;\s*evidence_ids\s*=)([^;]*)", narrow, finding.confidence_rationale)
+    projected = replace(finding, supporting_evidence_ids=ids, confidence_rationale=rationale)
+    if presentation.claim and len(finding.contributor_candidate_ids) > 1:
+        projected = replace(
+            projected, claim=presentation.claim, causal_chain=presentation.causal_chain,
+            user_visible_consequence=presentation.user_visible_consequence,
+            user_visible_consequences=(presentation.user_visible_consequence,),
+            manual_validation=presentation.manual_validation,
+            manual_validations=(presentation.manual_validation,),
+        )
+    authorized, _ = _authorize(
+        projected, records=records, obligations=obligations,
+        changed_files=changed_files, added_diff_lines={},
+    )
+    return authorized or finding
+
+
 def _merge_findings(
     group: Iterable[AcceptedFinding],
     representative_id: str,
@@ -1430,6 +1508,7 @@ def _merge_findings(
     )
     return replace(
         representative,
+        presentation=representative.presentation if len(values) == 1 else None,
         line=line,
         severity=max(values, key=lambda item: _SEVERITY_RANK[item.severity]).severity,
         supporting_evidence_ids=tuple(sorted({
@@ -1488,7 +1567,8 @@ def merge_accepted_findings(
                 source_id, "keep", "invalid-merge-target-kept", target_id, merge_rejection=reason,
             )
             continue
-        accepted[target_id] = _merge_findings((source, target), target_id, added_diff_lines=added_lines)
+        merged = _merge_findings((source, target), target_id, added_diff_lines=added_lines)
+        accepted[target_id] = _with_presentation(merged, row)
         del accepted[source_id]
         # Flatten existing merges if their representative is merged again.
         for candidate_id, disposition in tuple(dispositions.items()):
@@ -1543,6 +1623,8 @@ def adjudicate_candidates(
     for candidate_id in sorted(candidate_by_id):
         candidate = candidate_by_id[candidate_id]
         decision = decisions.get(candidate_id)
+        if decision and decision.get("change_relationship") in CHANGE_RELATIONSHIPS:
+            candidate = replace(candidate, change_relationship=decision["change_relationship"])
         action = _unicode(decision.get("action", "")).strip().lower() if decision else ""
         target_id = _unicode(
             decision.get("target_id", decision.get("merge_into", ""))
@@ -1604,7 +1686,7 @@ def adjudicate_candidates(
         if action == "merge":
             merge_sources.setdefault(target_id, []).append((authorized, normalize_merge_basis(decision.get("merge_basis"))))
             continue
-        accepted[candidate_id] = authorized
+        accepted[candidate_id] = _with_presentation(authorized, decision)
         dispositions[candidate_id] = CandidateDisposition(candidate_id, "keep", "accepted")
 
     kept_targets = dict(accepted)
@@ -1629,9 +1711,10 @@ def adjudicate_candidates(
                 merge_basis=basis or None,
             )
         if valid_sources:
-            accepted[target_id] = _merge_findings(
+            merged = _merge_findings(
                 (target, *valid_sources), target_id, added_diff_lines=added_diff_lines,
             )
+            accepted[target_id] = _with_presentation(merged, decisions[valid_sources[0].candidate_id])
 
     by_fingerprint: dict[str, list[AcceptedFinding]] = {}
     for finding in accepted.values():
@@ -1703,7 +1786,7 @@ def _revalidated_findings(
         if authorized is None:
             verification.append(CandidateVerificationRequest(_normalized_candidate(candidate), reason))
         else:
-            accepted.append(authorized)
+            accepted.append(replace(authorized, presentation=getattr(value, "presentation", None)))
     accepted.sort(key=lambda item: (item.root_cause_fingerprint, item.candidate_id))
     verification.sort(key=lambda item: item.candidate.candidate_id)
     return tuple(accepted), tuple(verification)
@@ -1741,7 +1824,10 @@ def apply_runtime_verdict_policy(
             unresolved_controller_values.append(obligation_map[obligation_id])
     return derive_runtime_verdict(
         model_verdict=model_verdict,
-        supported_findings={item.candidate_id: item.severity for item in authoritative},
+        supported_findings={
+            item.candidate_id: item.severity for item in authoritative
+            if item.change_relationship != "pre_existing" or (policy or {}).get("block_pre_existing") is True
+        },
         unresolved=tuple(unresolved_controller_values),
         allow_approve=allow_approve,
         policy=policy,
@@ -2120,6 +2206,8 @@ def project_review_handoff(
     coverage_warning = None
     if context.material_coverage_limited:
         candidate_warning = "Material evidence or session coverage is incomplete."
+        if context.coverage_detail and renderable(context.coverage_detail):
+            candidate_warning = context.coverage_detail
         if context.candidate_retention_limited:
             candidate_warning += (
                 " Candidate finding retention was incomplete; published finding "
@@ -2836,8 +2924,12 @@ def _finding_note(
         "- " + _finding_text(item)
         for item in (finding.manual_validations or (finding.manual_validation,))
     ]
+    attribution = {
+        "pre_existing": " · Pre-existing issue",
+        "exacerbated": " · Existing issue aggravated by this change",
+    }.get(finding.change_relationship, "")
     markdown = (
-        f"### {finding.severity.title()} finding\n\n"
+        f"### {finding.severity.title()} finding{attribution}\n\n"
         "**Claim:** " + _finding_text(finding.claim)
         + "\n\n**User-visible consequence:**\n" + "\n".join(consequence_lines)
         + "\n\n**Causal chain:** " + _finding_text(finding.causal_chain)
@@ -2944,7 +3036,10 @@ def build_review_notes(
     )
     remediation_map = remediations or {}
     notes: list[ReviewNote] = [
-        _finding_note(item, remediation_map.get(item.root_cause_fingerprint))
+        _finding_note(
+            _present_finding(item, records=records, obligations=obligation_map, changed_files=changed),
+            remediation_map.get(item.root_cause_fingerprint),
+        )
         for item in authoritative
     ]
     candidate_requests: list[CandidateVerificationRequest] = []

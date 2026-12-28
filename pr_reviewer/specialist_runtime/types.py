@@ -206,6 +206,9 @@ class SessionCheckpoint:
     obligation_assessments: tuple[object, ...] = ()
 
 
+CHANGE_RELATIONSHIPS = ("uncertain", "introduced", "exacerbated", "pre_existing")
+
+
 @dataclass(frozen=True)
 class CandidateFinding:
     candidate_id: str
@@ -227,6 +230,7 @@ class CandidateFinding:
     controller_root_fingerprint: str = ""
     investigation_lead_id: str = ""
     investigation_id: str = ""
+    change_relationship: str = "uncertain"
 
 
 @dataclass(frozen=True)

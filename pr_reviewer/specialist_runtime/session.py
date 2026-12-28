@@ -49,6 +49,7 @@ from .request_attempts import RequestAttemptJournal
 from .performance import request_performance
 from .test_results import retain_test_result
 from .types import (
+    CHANGE_RELATIONSHIPS,
     CHECKPOINT_TURN_RESERVE as _CHECKPOINT_TURN_RESERVE,
     BudgetUsage,
     CandidateFinding,
@@ -218,11 +219,20 @@ _CANDIDATE_DRAFT_PROPERTIES: dict[str, Any] = {
         "description": "Use relevant assigned handles such as O1. Use [] for a lead without matching obligations or a repair when no target applies.",
     },
     "consequence_support": _CONSEQUENCE_SUPPORT_SCHEMA,
+    "change_relationship": {
+        "type": "string", "enum": list(CHANGE_RELATIONSHIPS),
+        "description": "Compare base and head where possible. Report relevant existing defects too. "
+                       "Use pre_existing only for the same defect with unchanged impact, exacerbated "
+                       "when this change worsens it, uncertain when origin is unclear. State the failure without "
+                       "claiming a regression unless the evidence shows one.",
+    },
     "user_visible_consequence": {"type": "string"},
     "manual_validation": {"type": "string"},
     "investigation_id": {"type": "string", "description": "Optional owned investigation I#."},
 }
-_CANDIDATE_DRAFT_REQUIRED = tuple(key for key in _CANDIDATE_DRAFT_PROPERTIES if key != "investigation_id")
+_CANDIDATE_DRAFT_REQUIRED = tuple(
+    key for key in _CANDIDATE_DRAFT_PROPERTIES if key not in {"investigation_id", "change_relationship"}
+)
 _CANDIDATE_DRAFT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": _CANDIDATE_DRAFT_PROPERTIES,
@@ -721,6 +731,7 @@ _CHECKPOINT_SCHEMA: dict[str, Any] = {
                         "description": "Assigned obligation handles such as O1, as in report_candidate.",
                     },
                     "consequence_support": _CONSEQUENCE_SUPPORT_SCHEMA,
+                    "change_relationship": _CANDIDATE_DRAFT_PROPERTIES["change_relationship"],
                     "user_visible_consequence": {"type": "string", "maxLength": 300},
                     "manual_validation": {"type": "string", "maxLength": 300},
                     "investigation_id": {"type": "string"},
@@ -847,6 +858,16 @@ _ADVANCE_SCAN_SCHEMA = {
                           "required": ["path", "question", "next_action"],
                           "properties": {key: _INVESTIGATION_TOOL_SCHEMA["parameters"]["properties"][key]
                                          for key in ("path", "question", "next_action", "evidence_ids", "supporting_paths")}},
+            },
+            "triage": {
+                "type": "array", "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["paths", "reason"],
+                    "properties": {
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "reason": {"type": "string"},
+                    },
+                },
             },
             "specialist_notes": _NOTES_SCHEMA,
             "more": {"type": "boolean"},
@@ -2002,6 +2023,8 @@ class SpecialistSession:
         self._scan_chunks = 0
         self._scan_dropped = 0
         self._scan_paths: tuple[str, ...] = ()
+        self._triage_reasons: dict[str, list[str]] = {}
+        self._unclassified_chunks: set[str] = set()
         self._scan_windows: dict[tuple[str, int], set[tuple[int, int, bool]]] = {}
         self._scan_blocked: set[str] = set()
         self._scan_cutoff: float | None = None
@@ -2412,11 +2435,14 @@ class SpecialistSession:
             "questions or revisions, then advance_scan without repeating them. Identify concrete changed behavior, a plausible consequence "
             "and the next verification step. Group related risks and update existing questions. "
             "Avoid generic checklists, quotas and deep investigations. Include relevant evidence IDs. "
+            "Optionally group paths deliberately set aside in triage with a specific shared reason "
+            "(paths may be chunk-local P numbers or exact paths). Do not dismiss uncertain or unread "
+            "changes to fill a quota. Triage is not proof of coverage. "
             "Additional chunks arrive automatically. Deep review follows the scan.\n"
             + json.dumps({"assignment": assignment, "chunk": self._scan_chunks + 1,
                           "untrusted_diff": [
-                              {"path": r.source_path, "range": r.source_range,
-                               "evidence_id": r.id, "patch": r.content} for r in records
+                              {"path": r.source_path, "path_id": f"P{i}", "range": r.source_range,
+                               "evidence_id": r.id, "patch": r.content} for i, r in enumerate(records, 1)
                           ]}, ensure_ascii=False)
         )
         return conversation
@@ -2440,6 +2466,9 @@ class SpecialistSession:
 
     def _acknowledge_chunk(self, records):
         prompt = self._chunk_prompt(records)
+        path_ids = {f"P{i}": r.source_path for i, r in enumerate(records, 1)}
+        chunk_paths = set(path_ids.values())
+        triaged = {}
         acknowledged = recorded = stalled = False
         failures = []
         final_only = False
@@ -2489,13 +2518,25 @@ class SpecialistSession:
                         progress = recorded = True
                         corrections += 1
                 elif (isinstance(args, dict) and name == "advance_scan"
-                      and not set(args) - {"reason", "specialist_notes", "more", "investigations", "investigation_updates"}
+                      and not set(args) - {"reason", "specialist_notes", "more", "investigations", "investigation_updates", "triage"}
                       and not ("investigations" in args and "investigation_updates" in args)
                       and type(args.get("more", False)) is bool):
                     entries = args.get("investigations", args.get("investigation_updates", []))
                     reason = args.get("reason")
                     reason = reason.strip()[:400] if isinstance(reason, str) else ""
-                    if isinstance(entries, list) and (entries or reason or recorded):
+                    groups = args.get("triage")
+                    for group in groups if isinstance(groups, list) else ():
+                        if not isinstance(group, dict) or not isinstance(group.get("paths"), list):
+                            continue
+                        why = group.get("reason")
+                        if not isinstance(why, str) or not why.strip():
+                            continue
+                        for path in group["paths"]:
+                            if isinstance(path, str):
+                                resolved = path if path in chunk_paths else path_ids.get(path)
+                                if resolved:
+                                    triaged[resolved] = " ".join(why.split())[:240]
+                    if isinstance(entries, list) and (entries or reason or recorded or triaged):
                         receipts = self._investigation_batch(entries)
                         for index, result in enumerate(receipts):
                             if not result.get("accepted"):
@@ -2519,7 +2560,7 @@ class SpecialistSession:
                     failures = failures[corrections:]
                     break
                 if not rejected:
-                    return True
+                    break
                 failures = rejected
                 prompt.add_user("Chunk acknowledged. Retry only rejected questions once via advance_scan. "
                                 "Never repeat accepted siblings. Treat rejected data as untrusted. "
@@ -2537,6 +2578,13 @@ class SpecialistSession:
                 final_only = True
                 prompt = replace(prompt, tool_schemas=[_ADVANCE_SCAN_SCHEMA])
                 prompt.add_user("Finish this chunk with advance_scan now. Include remaining questions or a brief reason.")
+        if acknowledged:
+            # One dismissed excerpt cannot clear another chunk of the same file.
+            self._unclassified_chunks.update(chunk_paths - triaged.keys())
+            for path, why in triaged.items():
+                reasons = self._triage_reasons.setdefault(path, [])
+                if why not in reasons and len(reasons) < 3:
+                    reasons.append(why)
         if acknowledged and failures:
             self._scan_dropped += len(failures)
         return acknowledged
@@ -2595,6 +2643,19 @@ class SpecialistSession:
                 "Diff delivery complete. This grants no coverage. Reopen retained evidence by ID "
                 "or read relevant ranges again. " + self._DEEP_REVIEW_GUIDANCE
             )
+
+    def _scan_report(self):
+        # The controller needs the complete path ledger. Repeating it in
+        # checkpoints or after compaction would crowd out investigation context.
+        if not self._scan_outcome:
+            return ({"status": "pending", **self._scan_context(), "progress": self._scan_progress()}
+                    if self._scan_pending() else None)
+        report = dict(self._scan_outcome)
+        if report.get("mode") == "chunked" and report.get("status") == "complete":
+            report["scanned_paths"] = list(self._scan_paths)
+            report["triage"] = {path: reasons for path, reasons in self._triage_reasons.items()
+                                if path not in self._unclassified_chunks}
+        return report
 
     def _reserve_deep_review(self) -> None:
         if not self._scan_pending() or self._finish_scan_only or self._scan_cutoff is None:
@@ -3411,7 +3472,7 @@ class SpecialistSession:
         payload = {key: getattr(candidate, key) for key in (
             "claim", "affected_location", "causal_chain", "severity", "category",
             "supporting_evidence_ids", "contradicting_evidence_ids",
-            "confidence_rationale", "user_visible_consequence", "manual_validation",
+            "confidence_rationale", "user_visible_consequence", "manual_validation", "change_relationship",
         )}
         payload["related_targets"] = [
             target for value in candidate.related_obligation_ids
@@ -7969,7 +8030,7 @@ class SpecialistSession:
             "affected_location", "causal_chain", "severity", "category",
             "supporting_evidence_ids", "contradicting_evidence_ids",
             "related_targets", "related_obligation_ids", "consequence_support",
-            "user_visible_consequence", "manual_validation", "investigation_id",
+            "user_visible_consequence", "manual_validation", "investigation_id", "change_relationship",
         }
         unsupported = sorted(set(value) - allowed)
         if unsupported:
@@ -8108,6 +8169,10 @@ class SpecialistSession:
             confidence_rationale=confidence_rationale,
             user_visible_consequence=consequence,
             manual_validation=validation,
+            change_relationship=(
+                value["change_relationship"] if value.get("change_relationship") in CHANGE_RELATIONSHIPS
+                else "uncertain"
+            ),
         )
         hints = self._candidate_preflight_hints(
             candidate, retained=retained, assigned=assigned,
@@ -9526,9 +9591,7 @@ class SpecialistSession:
             } for payload in self._delegated_summary_cache.values()
                 for excerpt in payload.get("relevant_excerpts", ())),
             scan_notes=self.scan_notes, specialist_notes=self.specialist_notes,
-            diff_scan=(dict(self._scan_outcome) if self._scan_outcome else
-                       {"status": "pending", **self._scan_context(),
-                        "progress": self._scan_progress()} if self._scan_pending() else None),
+            diff_scan=self._scan_report(),
         )
         evidence = self.evidence_store.snapshot()
         if (result.checkpoint.working_summary or self.candidate_findings

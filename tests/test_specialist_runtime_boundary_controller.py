@@ -362,3 +362,10 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
     state.boundary_evaluations.clear()
     controller._evaluate_boundaries(state)
     assert state.investigation_leads[lead_id].status is InvestigationLeadStatus.OPEN
+
+    # Reusing the same packet at cutoff must settle the pending lead too.
+    turns = state.boundary_model_turns
+    controller._evaluate_boundaries(state, phase=controller_module.RunPhase.FINALIZATION)
+    assert state.boundary_model_turns == turns
+    assert state.investigation_leads[lead_id].status is InvestigationLeadStatus.BLOCKED
+    assert controller._boundary_checks(state)

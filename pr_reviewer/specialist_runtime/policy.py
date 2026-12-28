@@ -55,7 +55,7 @@ _COVERAGE_RULE_KEYS = frozenset({
 })
 _VERDICT_POLICY_KEYS = frozenset({
     "blocker_requires_request_changes", "require_evidence_for_findings",
-    "blocking_severities", "request_changes_severities", "high_risk_tiers",
+    "blocking_severities", "request_changes_severities", "high_risk_tiers", "block_pre_existing",
 })
 _PUBLISHING_KEYS = frozenset({"allowed_modes", "allow_approve"})
 _PUBLISHING_MODES = ("comment", "review_comment", "review_verdict")
@@ -785,6 +785,10 @@ def _verdict_policy(raw: Any) -> Mapping[str, Any]:
     )
     if not high_risk or any(item not in _BLOCKING_RISK_TIERS for item in high_risk):
         raise ValueError("verdict_policy high_risk_tiers is invalid")
+    if "block_pre_existing" in data:
+        if not isinstance(data["block_pre_existing"], bool):
+            raise ValueError("verdict_policy block_pre_existing must be boolean")
+        normalized["block_pre_existing"] = data["block_pre_existing"]
     normalized["blocking_severities"] = blocking
     normalized["high_risk_tiers"] = high_risk
     return MappingProxyType(normalized)

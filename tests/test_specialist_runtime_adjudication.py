@@ -1578,6 +1578,33 @@ def test_changed_location_ranges_and_symbols_keep_file_anchor(location):
     assert notes[0].line is None
 
 
+@pytest.mark.parametrize("severity", ["major", "blocker"])
+def test_pre_existing_defects_stay_visible_and_do_not_block_by_default(severity):
+    from pr_reviewer.specialist_runtime.controller import _partial_critic_result
+    from pr_reviewer.specialist_runtime.policy import parse_review_policy
+
+    store, evidence_id = _store()
+    candidate = replace(_candidate(evidence_ids=(evidence_id,), severity=severity), change_relationship="introduced")
+    decision = {"candidate_id": candidate.candidate_id, "action": "keep", "change_relationship": "pre_existing"}
+    rows, missing = _partial_critic_result({"actions": [decision]}, (candidate,))
+    assert not missing
+    review = _adjudicate((candidate,), {"actions": rows}, store)
+    assert review.accepted[0].change_relationship == "pre_existing"
+    notes = build_review_notes(review, store, "review_comment", obligations=_obligations(), changed_files=CHANGED_FILES)
+    assert "Pre-existing issue" in notes[0].markdown
+    kwargs = dict(model_verdict="approve", unresolved=(), allow_approve=True, evidence=store,
+                  obligations=_obligations(), changed_files=CHANGED_FILES)
+    assert apply_runtime_verdict_policy(review=review, **kwargs).verdict == "approve"
+    policy = parse_review_policy({"version": 3, "verdict_policy": {"block_pre_existing": True}})
+    assert apply_runtime_verdict_policy(review=review, policy=policy.verdict_policy, **kwargs).verdict == "request_changes"
+    with pytest.raises(ValueError, match="block_pre_existing"):
+        parse_review_policy({"version": 3, "verdict_policy": {"block_pre_existing": "true"}})
+    for relationship in ("exacerbated", "introduced", "uncertain"):
+        changed = replace(candidate, change_relationship=relationship)
+        result = _adjudicate((changed,), {changed.candidate_id: "keep"}, store)
+        assert apply_runtime_verdict_policy(review=result, **kwargs).verdict == "request_changes"
+
+
 def test_runtime_supported_severity_policy_and_approval_gate():
     store, evidence_id = _store()
     candidate = _candidate(evidence_ids=(evidence_id,), severity="major")
