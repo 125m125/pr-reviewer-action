@@ -194,6 +194,17 @@ def run_chat_request(
 
     # The API key goes through a 0600 curl --config file rather than argv, so
     # it never appears in /proc/<pid>/cmdline or `ps` output on shared runners.
+    # Accept a pasted OpenAI bearer value or raw key, without duplicating the
+    # authentication scheme. Trim surrounding whitespace, not embedded lines.
+    api_key = (api_key or "").strip()
+    if "\r" in api_key or "\n" in api_key:
+        raise ValueError("API key must not contain line breaks")
+    if (
+        api_format != "anthropic"
+        and api_key[:6].lower() == "bearer"
+        and api_key[6:7] in (" ", "\t")
+    ):
+        api_key = api_key[7:].lstrip(" \t")
     auth_config_path = None
     if api_key:
         if api_format == "anthropic":

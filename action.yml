@@ -24,7 +24,7 @@ inputs:
     description: Model name for the primary analysis pass
     required: true
   ai_api_key:
-    description: Optional API key for the primary AI endpoint
+    description: Optional API key for the primary AI endpoint (raw token or Bearer-prefixed value for OpenAI format)
     required: false
     default: ""
   ai_allow_insecure_tls:
