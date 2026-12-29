@@ -44,7 +44,16 @@ def test_component_reconciliation_preserves_partial_work_and_rejects_false_compl
     invalid = replace(assessment, assessed_paths=("outside.py",))
     result = reconcile(replace(checkpoint, obligation_assessments=(invalid,)))
     assert dict(result.snapshot.obligation_statuses)["owner"] is ObligationStatus.PARTIALLY_COVERED
+    assert result.rejected_assessments[0][:2] == ("S1", "owner")
+    assert "outside" in result.rejected_assessments[0][2]
     complete = replace(assessment, assessed_paths=("a.py", "b.py"))
+    ledger = CoverageLedger((obligation,))
+    partial = replace(complete, disposition=ObligationDisposition.PARTIALLY_COVERED,
+                      reason="Both paths checked. The generated output remains unavailable.")
+    result = reconcile(replace(checkpoint, obligation_assessments=(partial,)))
+    assert not result.rejected_assessments
+    assert dict(result.snapshot.obligation_statuses)["owner"] is ObligationStatus.PARTIALLY_COVERED
+    assert dict(result.snapshot.evidence_by_obligation)["owner"] == (record.id,)
     result = reconcile(replace(checkpoint, obligation_assessments=(complete,)))
     assert dict(result.snapshot.obligation_statuses)["owner"] is ObligationStatus.COVERED
     assert result.uncovered_obligation_ids == ()
@@ -122,7 +131,6 @@ def test_latest_accepted_checkpoint_wins_over_reverse_lexical_session_ids(latest
                 "Checked behavior" if disposition == "covered" else "Retry behavior remains uncertain",
                 tuple(records[path].id for path in assessed),
                 assessed_paths=assessed,
-                next_actions=() if disposition == "covered" else ("Inspect retry handling",),
             ),),
         )
 

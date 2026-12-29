@@ -35,7 +35,7 @@ PACKAGE_SCHEMA = {
         "type": "object",
         "properties": {
             "ecosystem": {"type": "string", "enum": ["npm"]},
-            "package": {"type": "string", "description": "Registry package name, e.g. @angular/core."},
+            "package": {"type": "string", "description": "Registry name only. For @angular/common/http use @angular/common. Supply version separately."},
             "version": {"type": "string", "description": "Exact version, not a range or tag."},
             "operation": {"type": "string", "enum": ["metadata", "find", "grep", "read"]},
             "fields": {"type": "array", "items": {"type": "string"}, "maxItems": 12,
@@ -93,7 +93,11 @@ class NpmPackageAdapter:
     @staticmethod
     def validate_coordinate(package, version):
         if not isinstance(package, str) or len(package) > 214 or not _NAME.fullmatch(package):
-            raise PackageInspectionError("'package' must be an npm registry name like lodash or @angular/core")
+            raise PackageInspectionError(
+                "'package' must be an npm registry name like lodash or @angular/core. "
+                "Remove the version and import subpath. For @angular/common/http use "
+                "@angular/common and find the file with operation=find."
+            )
         if not isinstance(version, str) or len(version) > 100 or not _VERSION.fullmatch(version):
             raise PackageInspectionError("'version' must be an exact npm version like 1.2.3 without a v prefix")
 

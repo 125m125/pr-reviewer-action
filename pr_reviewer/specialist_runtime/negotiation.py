@@ -35,8 +35,6 @@ _ACTION_FIELDS = frozenset({
     "estimated_turns", "reason",
 })
 _RISK_RANK = {"critical": 0, "high": 1, "normal": 2, "low": 3}
-_QUESTION_DISPOSITIONS = {ObligationDisposition.EXHAUSTED, ObligationDisposition.BLOCKED}
-_QUESTION_STATUSES = {ObligationStatus.EXHAUSTED, ObligationStatus.BLOCKED}
 _OPEN_STATUSES = {ObligationStatus.PENDING, ObligationStatus.UNRESOLVED, ObligationStatus.PARTIALLY_COVERED}
 
 
@@ -165,11 +163,8 @@ class NegotiationState:
     new_session_tool_call_cap: int
     excluded_obligation_ids: tuple[str, ...] = ()
     investigation_leads: tuple[InvestigationLead, ...] = ()
-    investigations_only: bool = False
     changed_files: tuple[str, ...] | None = None
     source_access_requests: tuple[SourceAccessRequest | RepositoryAccessRequest, ...] = ()
-    attempted_obligation_actions: frozenset[tuple[str, str]] = frozenset()
-    pending_obligation_actions: tuple[tuple[str, tuple[str, ...]], ...] = ()
     investigations: tuple[Investigation, ...] = ()
     eligible_investigation_ids: frozenset[str] = frozenset()
     delegated_investigation_ids: tuple[tuple[str, str], ...] = ()
@@ -263,8 +258,6 @@ class NegotiationAction:
     lead_ids: tuple[str, ...] = ()
     session_id: str | None = None
     resolution_policies: tuple[tuple[str, str], ...] = ()
-    question: str = ""
-    pending_actions: tuple[str, ...] | None = None
     investigation_id: str = ""
     action_revision: int = 0
     merge_into: str = ""
@@ -294,7 +287,6 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
     """
     obligations = _negotiable_obligations(state)
     assessments = _assessment_by_obligation(state)
-    pending = dict(state.pending_obligation_actions)
     ownership = tuple(state.session_ownership)
     resources = {item.session_id: item for item in state.session_resources}
     checkpoints = {item.session_id: item for item in state.checkpoints}
@@ -308,49 +300,6 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             checkpoints[owner.session_id]
             for owner in owners if owner.session_id in checkpoints
         )
-        next_actions = () if state.investigations_only else _next_actions(item, assessment, state)
-        settled_question = assessment is not None and assessment.disposition in _QUESTION_DISPOSITIONS
-        has_novel_action = not state.investigations_only and (
-            assessment is None
-            or (
-                (settled_question or assessment.disposition in {
-                    ObligationDisposition.PENDING,
-                    ObligationDisposition.UNRESOLVED,
-                    ObligationDisposition.PARTIALLY_COVERED,
-                })
-                and bool(next_actions)
-            )
-        )
-        actions = [] if settled_question else ["record_unknown"]
-        if has_novel_action and state.current_session_count < state.max_sessions and (
-            state.followup_sessions_started < state.max_followup_sessions
-            and state.new_session_turns_remaining > 0
-            and state.new_session_tool_call_cap > 0
-        ):
-            actions.append("new_session")
-        owner_actions = []
-        for owner in owners if has_novel_action else ():
-            resource = resources.get(owner.session_id)
-            if (
-                resource is None
-                or resource.remaining_model_turns <= _CHECKPOINT_TURN_RESERVE
-            ):
-                continue
-            if resource.remaining_tool_calls <= 0:
-                continue
-            if resource.lease_remaining_sec < state.seconds_per_turn:
-                continue
-            owner_actions.append(
-                "resume" if item.id in owner.primary_obligation_ids else "consult"
-            )
-        for action in ("resume", "consult"):
-            if action in owner_actions:
-                actions.insert(0, action)
-        if ((item.id in pending or _obligation_investigations(state, item.id))
-                and len(actions) > 1 and "record_unknown" in actions):
-            actions.remove("record_unknown")
-        if not actions:
-            continue
         checkpoint_summary = next((
             " ".join(checkpoint.working_summary.split())[:1_200]
             for checkpoint in owner_checkpoints
@@ -375,14 +324,13 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             "summary": (
                 assessment.reason if assessment is not None and assessment.reason else
                 checkpoint_summary or
-                f"Investigate the {item.risk_tier}-risk obligation concerning {item.subject}."
+                f"Unresolved {item.risk_tier}-risk obligation concerning {item.subject}."
             ),
-            "allowed_actions": tuple(actions),
+            "allowed_actions": ("record_unknown",),
             "last_conclusion": assessment.reason if assessment is not None else "",
             "attempt_count": len(assessment.attempts) if assessment is not None else 0,
             "evidence_delta": assessment_delta,
             "retained_evidence_count": retained_evidence_count,
-            "next_actions": next_actions,
             "blocked_sources": tuple(
                 request.as_dict() for request in state.source_access_requests
                 if request.obligation_id == item.id
@@ -400,15 +348,14 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             for obligation_id in tracked.obligation_ids
         )
         allowed_actions = ["record_unknown"]
-        if route_blocked or _non_executable_action(lead.next_action):
-            pass
-        elif lead.lead_id in reserved_delegations:
+        executable = not route_blocked and not _non_executable_action(lead.next_action)
+        if executable and lead.lead_id in reserved_delegations:
             if (
                 state.new_session_turns_remaining > 0
                 and state.new_session_tool_call_cap > 0
             ):
                 allowed_actions.insert(0, "new_session")
-        else:
+        elif executable:
             capable_sessions = _capable_lead_sessions(lead, state)
             origin = lead.assigned_session_id or lead.origin_session_id
             prefer_owner = (lead.kind == "review_thread" and not lead.attempt_count and bool(lead.evidence_ids)
@@ -454,7 +401,7 @@ def compact_negotiation_context(state: NegotiationState) -> dict[str, object]:
             "attempt_count": lead.attempt_count,
             "evidence_delta": lead.last_evidence_delta,
             "retained_evidence_count": len(lead.evidence_ids),
-            "next_actions": () if route_blocked or _non_executable_action(lead.next_action) else (lead.next_action,),
+            "next_action": lead.next_action if executable else "",
             "required_capability": lead.required_capability,
         })
     has_feasible_high_risk = any(
@@ -593,52 +540,6 @@ def _blocked_source_action(
     return False
 
 
-def _next_actions(
-    obligation: CoverageObligation, assessment: ObligationAssessment | None,
-    state: NegotiationState,
-) -> tuple[str, ...]:
-    if assessment is None:
-        return ()
-    actions = _proposed_actions(obligation.id, assessment, state)
-    if (
-        assessment.disposition in _QUESTION_DISPOSITIONS
-        or obligation.id in dict(state.pending_obligation_actions)
-        or any(request.obligation_id == obligation.id for request in state.source_access_requests)
-    ):
-        changed = set(state.changed_files if state.changed_files is not None else obligation.scope)
-        omitted = changed.intersection(obligation.scope, assessment.omitted_paths)
-        actions = (*actions, *(f"Inspect unassessed changed path: {path}"
-                              for path in assessment.omitted_paths if path in omitted))
-    elif assessment.omitted_paths:
-        actions = (*actions, "Inspect unassessed changed paths: " + ", ".join(assessment.omitted_paths[:20]))
-    return _filter_actions(obligation.id, actions, state)[:20]
-
-
-def _proposed_actions(
-    obligation_id: str, assessment: ObligationAssessment, state: NegotiationState,
-) -> tuple[str, ...]:
-    questions = _obligation_investigations(state, obligation_id)
-    if questions:
-        return tuple(item.next_action for item in questions
-                     if item.investigation_id in state.eligible_investigation_ids)
-    # A checkpoint about one question can replace the earlier checkpoint
-    # without restating the other options the controller accepted.
-    prior = dict(state.pending_obligation_actions).get(obligation_id, ())
-    return (*prior, *(assessment.next_actions if not assessment.next_actions_consumed else ()))
-
-
-def _filter_actions(
-    obligation_id: str, actions: tuple[str, ...], state: NegotiationState,
-) -> tuple[str, ...]:
-    return tuple(
-        action for action in dict.fromkeys(" ".join(item.split()) for item in actions)
-        if action and action != "candidate_updates"
-        and (obligation_id, action.casefold()) not in state.attempted_obligation_actions
-        and not _non_executable_action(action)
-        and not _blocked_source_action(action, obligation_id, state)
-    )
-
-
 def _negotiable_obligations(
     state: NegotiationState,
 ) -> tuple[CoverageObligation, ...]:
@@ -652,17 +553,10 @@ def _negotiable_obligations(
         and assignment.parent_assignment_id is not None
         for obligation_id in assignment.obligation_ids
     }
-    managed = {obligation_id for lead in state.investigation_leads if lead.kind == "obligation_action"
-               if (tracked := _lead_investigation(state, lead.lead_id)) is not None
-               for obligation_id in tracked.obligation_ids}
 
     def eligible(item: CoverageObligation) -> bool:
         status = statuses.get(item.id, ObligationStatus.PENDING)
         assessment = assessments.get(item.id)
-        if status not in _OPEN_STATUSES | _QUESTION_STATUSES:
-            return False
-        if assessment is not None and assessment.disposition in _QUESTION_DISPOSITIONS:
-            return bool(_next_actions(item, assessment, state))
         return status in _OPEN_STATUSES and (
             item.id in split_obligation_ids or assessment is None
             or assessment.disposition not in {
@@ -673,7 +567,7 @@ def _negotiable_obligations(
     return tuple(sorted(
         (
             item for item in state.obligations
-            if item.id not in excluded and item.id not in managed
+            if item.id not in excluded
             and item.mandatory
             and not item.evaluator_owned
             and item.required_evidence_categories
@@ -692,7 +586,7 @@ def _negotiable_leads(state: NegotiationState) -> tuple[InvestigationLead, ...]:
                 InvestigationLeadStatus.SCHEDULED,
             }
             and (((tracked := _lead_investigation(state, item.lead_id)) is None
-                  and (not state.investigations_only or item.kind == "review_thread"))
+                  and item.kind == "review_thread")
                  or (tracked is not None and tracked.investigation_id in state.eligible_investigation_ids
                      and not any(
                          investigation_id == tracked.investigation_id and item.lead_id != lead_id
@@ -824,11 +718,6 @@ def _compact_target_obligations(
     return {f"U{index}": item for index, item in enumerate(obligations, start=1)}
 
 
-def _obligation_investigations(state: NegotiationState, obligation_id: str) -> tuple[Investigation, ...]:
-    return tuple(item for item in state.investigations
-                 if item.source_key[:1] == ("obligation",) and obligation_id in item.obligation_ids)
-
-
 def _lead_investigation(state: NegotiationState, lead_id: str) -> Investigation | None:
     delegated_id = next((investigation_id for key, investigation_id in state.delegated_investigation_ids
                          if key == lead_id), None)
@@ -840,17 +729,7 @@ def _lead_investigation(state: NegotiationState, lead_id: str) -> Investigation 
 
 
 def _bind_investigation(action: NegotiationAction, state: NegotiationState) -> NegotiationAction:
-    if action.lead_ids:
-        record = _lead_investigation(state, action.lead_ids[0])
-    elif action.obligation_ids and action.question:
-        question = action.question.casefold()
-        record = next((
-            item for item in _obligation_investigations(state, action.obligation_ids[0])
-            if item.investigation_id in state.eligible_investigation_ids
-            and " ".join(item.next_action.casefold().split()) == question
-        ), None)
-    else:
-        record = None
+    record = _lead_investigation(state, action.lead_ids[0]) if action.lead_ids else None
     return replace(
         action, investigation_id=record.investigation_id if record else "",
         action_revision=record.revision if record else 0,
@@ -865,39 +744,6 @@ def _compact_target_leads(state: NegotiationState) -> dict[str, InvestigationLea
     }
 
 
-def _compact_session_for(
-    kind: str,
-    obligation: CoverageObligation,
-    state: NegotiationState,
-) -> str | None:
-    owners = tuple(
-        owner for owner in state.session_ownership
-        if obligation.id in owner.obligation_ids
-    )
-    if kind == "resume":
-        owners = tuple(
-            owner for owner in owners
-            if obligation.id in owner.primary_obligation_ids
-        )
-    elif kind == "consult":
-        owners = tuple(owner for owner in owners if obligation.id not in owner.primary_obligation_ids)
-    if not owners:
-        return None
-    resources = {item.session_id: item for item in state.session_resources}
-    # Prefer a feasible owner, then stable controller order.  Validation still
-    # rechecks ownership, budget and lease after this projection.
-    feasible = tuple(
-        owner for owner in sorted(owners, key=lambda item: item.session_id)
-        if (
-            resources.get(owner.session_id) is not None
-            and resources[owner.session_id].remaining_model_turns > _CHECKPOINT_TURN_RESERVE
-            and resources[owner.session_id].remaining_tool_calls > 0
-            and resources[owner.session_id].lease_remaining_sec >= state.seconds_per_turn
-        )
-    )
-    return (feasible or tuple(sorted(owners, key=lambda item: item.session_id)))[0].session_id
-
-
 def _compact_session_for_lead(
     kind: str, lead: InvestigationLead, state: NegotiationState,
 ) -> str | None:
@@ -908,12 +754,12 @@ def _compact_session_for_lead(
     return next((item for item in capable if item != origin), None)
 
 
-def _compact_raw_to_legacy(
+def _expand_compact_action(
     raw: Mapping[str, Any],
     state: NegotiationState,
 ) -> dict[str, Any]:
     fields = set(raw)
-    unsupported = sorted(fields - {"kind", "target", "reason", "question", "action_revision"})
+    unsupported = sorted(fields - {"kind", "target", "reason", "action_revision"})
     if unsupported:
         raise NegotiationError(
             "compact proposal has unsupported fields: " + ", ".join(unsupported)
@@ -978,11 +824,7 @@ def _compact_raw_to_legacy(
         "reason": reason,
     }
     if kind in {"resume", "consult"}:
-        session_id = (
-            _compact_session_for(kind, obligation, state)
-            if obligation is not None
-            else _compact_session_for_lead(kind, lead, state)
-        )
+        session_id = _compact_session_for_lead(kind, lead, state)
         if session_id is None:
             raise NegotiationError(
                 f"target {target!r} has no controller-owned session for {kind}"
@@ -1004,8 +846,6 @@ def _parse_action(
     if extra:
         errors.append(f"{label} has unsupported fields: {', '.join(extra)}")
     # Alias diagnostics are intentionally separate from fatal validation errors.
-    # The controller can journal the original value while legacy callers still
-    # receive the same validated action semantics.
     kind = _normalise_action_kind(raw.get("kind"), errors=[])
     if kind is None:
         errors.append(
@@ -1070,38 +910,8 @@ def _parse_action(
     unknown_leads = sorted(set(lead_ids) - set(lead_by_id))
     if unknown_leads:
         errors.append(f"{label} contains unknown investigation leads: {', '.join(unknown_leads)}")
-    if state.investigations_only and kind != "record_unknown" and not lead_ids:
+    if kind != "record_unknown" and not lead_ids:
         errors.append(f"{label} must select an existing investigation")
-    pending = dict(state.pending_obligation_actions)
-    blocked_source_ids = {request.obligation_id for request in state.source_access_requests}
-    focused_assessments = {
-        key: assessment for key, assessment in _assessment_by_obligation(state).items()
-        if key in obligation_ids and (
-            assessment.disposition in _QUESTION_DISPOSITIONS
-            or key in pending
-            or bool(_obligation_investigations(state, key))
-            or (key in blocked_source_ids and kind != "record_unknown")
-        )
-    }
-    question = ""
-    pending_actions = None
-    if focused_assessments or (kind != "record_unknown" and state.source_access_requests):
-        targets = compact_negotiation_context(state)["targets"]
-        executable_targets = {
-            obligation.id: target
-            for handle, obligation in _compact_target_obligations(state).items()
-            for target in targets
-            if target["handle"] == handle and kind in target["allowed_actions"]
-        }
-        if set(obligation_ids) - executable_targets.keys() or (focused_assessments and len(obligation_ids) != 1):
-            errors.append(f"{label} has no executable permitted evidence route")
-        elif focused_assessments and kind != "record_unknown":
-            obligation_id = obligation_ids[0]
-            question = executable_targets[obligation_id]["next_actions"][0]
-            pending_actions = _filter_actions(
-                obligation_id, _proposed_actions(obligation_id, focused_assessments[obligation_id], state), state,
-            )[:20]
-
     required_union: set[str] = set()
     no_gain: list[str] = []
     for obligation_id in obligation_ids:
@@ -1140,9 +950,6 @@ def _parse_action(
         if "session_id" in raw:
             errors.append(f"{label} {kind} must omit session_id")
 
-    ownership_by_session = {
-        item.session_id: item for item in state.session_ownership
-    }
     if kind == "new_session" and lead_ids:
         lead = lead_by_id.get(lead_ids[0])
         if lead is not None and lead.supporting_paths and not any(
@@ -1150,34 +957,22 @@ def _parse_action(
             for resource in state.session_resources
         ):
             errors.append(f"{label} lacks the tools required to investigate the lead")
-    if session_id is not None:
-        owner = ownership_by_session.get(session_id)
-        resource = next((
-            item for item in state.session_resources
-            if item.session_id == session_id
-        ), None)
-        if lead_ids:
-            lead = lead_by_id.get(lead_ids[0])
-            capable = (
-                lead is not None
-                and session_id in _capable_lead_sessions(lead, state)
-            )
-            origin = (
-                lead.assigned_session_id or lead.origin_session_id
-                if lead is not None else ""
-            )
-            if not capable:
-                errors.append(f"{label} session lacks the required lead capability or scope")
-            elif kind == "resume" and session_id != origin:
-                errors.append(f"{label} resume session is not the lead origin")
-            elif kind == "consult" and session_id == origin:
-                errors.append(f"{label} consult must use a different capable session")
-        elif owner is None:
-            errors.append(f"{label} session has no controller-owned assignment projection")
-        elif kind == "resume" and not set(obligation_ids).issubset(owner.primary_obligation_ids):
-            errors.append(f"{label} resume session is not the primary owner of all obligations")
-        elif kind == "consult" and not set(obligation_ids).issubset(owner.obligation_ids):
-            errors.append(f"{label} consultation is outside the session's assignment ownership")
+    if session_id is not None and lead_ids:
+        lead = lead_by_id.get(lead_ids[0])
+        capable = (
+            lead is not None
+            and session_id in _capable_lead_sessions(lead, state)
+        )
+        origin = (
+            lead.assigned_session_id or lead.origin_session_id
+            if lead is not None else ""
+        )
+        if not capable:
+            errors.append(f"{label} session lacks the required lead capability or scope")
+        elif kind == "resume" and session_id != origin:
+            errors.append(f"{label} resume session is not the lead origin")
+        elif kind == "consult" and session_id == origin:
+            errors.append(f"{label} consult must use a different capable session")
 
     policies = tuple(sorted(
         (obligation_id, obligation_by_id[obligation_id].unresolved_policy)
@@ -1196,8 +991,6 @@ def _parse_action(
         expected_coverage_gain=len(obligation_ids) + len(lead_ids),
         lead_ids=lead_ids,
         resolution_policies=policies,
-        question=question,
-        pending_actions=pending_actions,
     ), state), []
 
 
@@ -1342,7 +1135,7 @@ def validate_compact_negotiation(
 
     The compact response deliberately contains no controller-owned IDs, evidence
     categories or budgets.  Those values are projected from ``state`` and then
-    passed through the same legacy validator, preserving all semantic checks.
+    validated against the same ownership and budget constraints.
     """
     if not isinstance(raw, Mapping):
         raise NegotiationError("compact proposal must be an object")
@@ -1351,7 +1144,7 @@ def validate_compact_negotiation(
         if isinstance(actions, list) and len(actions) != 1:
             raise NegotiationError("compact proposal must contain exactly one action")
         raise NegotiationError(
-            "compact proposal must contain kind, target, reason and, for an obligation follow-up, question; not actions"
+            "compact proposal must contain kind, target and reason, not actions"
         )
     if raw.get("kind") in ("merge", "dismiss"):
         kind = raw["kind"]
@@ -1385,24 +1178,7 @@ def validate_compact_negotiation(
             investigation_id=handle, action_revision=source["action_revision"],
             merge_into=destination, target_revision=targets[destination]["action_revision"] if destination else 0,
         ),))
-    proposal = validate_negotiation(_compact_raw_to_legacy(raw, state), state)
-    action = proposal.actions[0]
-    # A model question must not revive the settled branch or a denied source.
-    if action.question:
-        target = next(item for item in compact_negotiation_context(state)["targets"]
-                      if item["handle"] == raw["target"].strip())
-        question = raw.get("question")
-        if isinstance(question, str) and (question := " ".join(question.split())) in target["next_actions"]:
-            return NegotiationProposal((_bind_investigation(replace(action, question=question), state),))
-        return proposal
-    if not action.obligation_ids or action.kind not in {"resume", "consult"}:
-        return proposal
-    question = raw.get("question", "")
-    if question == "":
-        return proposal
-    if not isinstance(question, str) or not question.strip() or len(question) > 400:
-        raise NegotiationError("question must be a non-empty string of at most 400 characters")
-    return NegotiationProposal((replace(action, question=" ".join(question.split())),))
+    return validate_negotiation(_expand_compact_action(raw, state), state)
 
 
 def high_risk_followup(state: NegotiationState, obligation_ids: tuple[str, ...]) -> NegotiationAction | None:
@@ -1412,7 +1188,7 @@ def high_risk_followup(state: NegotiationState, obligation_ids: tuple[str, ...])
     if not at_risk:
         return None
     for target in compact_negotiation_context(state)["targets"]:
-        if not target["next_actions"] or target["risk_tier"] not in {"high", "critical"}:
+        if not target.get("next_action") or target["risk_tier"] not in {"high", "critical"}:
             continue
         work = next((item for item in state.investigations
                      if item.investigation_id == target["handle"]), None)

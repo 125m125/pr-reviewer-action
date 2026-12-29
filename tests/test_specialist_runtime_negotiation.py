@@ -71,7 +71,7 @@ def test_unknown_override_requires_a_feasible_route_for_the_same_high_risk_gap()
         "none", "S1", investigation_id=work.investigation_id,
     )
     state = replace(state_for(covered=("OB2",), investigation_leads=(lead,)),
-                    investigations=(work,), investigations_only=True,
+                    investigations=(work,),
                     eligible_investigation_ids=frozenset({work.investigation_id}))
     assert high_risk_followup(state, ("OB1",)).investigation_id == work.investigation_id
     assert high_risk_followup(state, ("OB2",)) is None
@@ -93,15 +93,14 @@ def test_negotiator_only_offers_unattempted_durable_questions_for_an_obligation(
                           affected_paths=("tests/test_a.py",), obligation_ids=("OB1",),
                           source_key=("obligation", "A1", "OB1", "read default"))
     ledger.finish(ledger.claim(exhausted.investigation_id, exhausted.revision, "A1"), completed=True)
-    state = replace(state_for(covered=("OB2",), checkpoints=(SessionCheckpoint(
-        session_id="S1", state=SessionState.CHECKPOINT, obligation_assessments=(
-            ObligationAssessment("O1", "OB1", ObligationDisposition.EXHAUSTED,
-                                 next_actions=("Read caller",)),
-        ),
-    ),)), investigations=ledger.snapshot().investigations,
-        eligible_investigation_ids=frozenset({sibling.investigation_id}))
+    leads = tuple(InvestigationLead(
+        item.investigation_id, item.question, item.affected_paths, (), item.next_action,
+        "none", "S1", investigation_id=item.investigation_id,
+    ) for item in (exhausted, sibling))
+    state = replace(state_for(investigation_leads=leads), investigations=ledger.snapshot().investigations,
+                    eligible_investigation_ids=frozenset({sibling.investigation_id}))
     action = fallback_next_action(state)
-    assert action.question == "Read default"
+    assert action.lead_ids == (sibling.investigation_id,)
     assert (action.investigation_id, action.action_revision) == (sibling.investigation_id, sibling.revision)
 
 
@@ -210,26 +209,16 @@ def test_scoped_question_targets_its_own_session_when_an_obligation_is_split():
     ),
 ])
 def test_denied_source_is_not_a_route_but_unrelated_local_work_remains(local_route, access_request):
-    actions = ("Establish Playwright timeout semantics from Playwright source.", "candidate_updates")
+    steps = ["Establish Playwright timeout semantics from Playwright source."]
     if local_route:
-        actions += ("Inspect local node_modules/playwright/package.json for the timeout contract.",)
-    state = replace(state_for(covered=("OB2",), checkpoints=(SessionCheckpoint(
-        session_id="S1", state=SessionState.CHECKPOINT,
-        obligation_assessments=(ObligationAssessment(
-            "O1", "OB1", ObligationDisposition.PARTIALLY_COVERED,
-            "External timeout contract remains unresolved.", next_actions=actions,
-        ),),
-    ),)), source_access_requests=(access_request,))
-    target = compact_negotiation_context(state)["targets"][0]
-    assert ("resume" in target["allowed_actions"]) is local_route
-    assert not any(action.startswith("Establish Playwright") for action in target["next_actions"])
+        steps.append("Inspect local node_modules/playwright/package.json for the timeout contract.")
+    state = replace(research_state(*steps), source_access_requests=(access_request,))
+    targets = compact_negotiation_context(state)["targets"]
+    assert not any(item.get("next_action", "").startswith("Establish Playwright") for item in targets)
     chosen = fallback_next_action(state)
     assert chosen.kind == ("resume" if local_route else "record_unknown")
     if local_route:
-        assert chosen.question == "Inspect local node_modules/playwright/package.json for the timeout contract."
-    if not local_route:
-        with pytest.raises(NegotiationError, match="executable"):
-            validate_negotiation(resume_raw(), state)
+        assert chosen.lead_ids == ("work2",)
     unrelated = replace(state, source_access_requests=(replace(access_request, obligation_id="OB2"),))
     assert fallback_next_action(unrelated).kind == "resume"
 
@@ -239,13 +228,7 @@ def test_denied_source_is_not_a_route_but_unrelated_local_work_remains(local_rou
     "Policy configuration blocked: evidence requirement has no source selectors.",
 ])
 def test_non_executable_remediation_is_not_a_followup(action):
-    state = state_for(covered=("OB2",), checkpoints=(SessionCheckpoint(
-        session_id="S1", state=SessionState.CHECKPOINT,
-        obligation_assessments=(ObligationAssessment(
-            "O1", "OB1", ObligationDisposition.UNRESOLVED,
-            "Needs action outside review", next_actions=(action,),
-        ),),
-    ),))
+    state = research_state(action)
     assert fallback_next_action(state).kind == "record_unknown"
 
 
@@ -254,13 +237,7 @@ def test_non_executable_remediation_is_not_a_followup(action):
     ("Fetch playwright.dev and compare with retained sources.", "record_unknown"),
 ])
 def test_retained_source_read_does_not_reopen_network_access(action, expected):
-    state = replace(state_for(covered=("OB2",), checkpoints=(SessionCheckpoint(
-        session_id="S1", state=SessionState.CHECKPOINT,
-        obligation_assessments=(ObligationAssessment(
-            "O1", "OB1", ObligationDisposition.PARTIALLY_COVERED,
-            "Timeout semantics unresolved", next_actions=(action,),
-        ),),
-    ),)), source_access_requests=(SourceAccessRequest(
+    state = replace(research_state(action), source_access_requests=(SourceAccessRequest(
         host="playwright.dev", candidate_url="https://playwright.dev/docs/test-fixtures",
         obligation_id="OB1", purpose="Establish timeout semantics",
         authority_reason="Source is not allowlisted",
@@ -269,33 +246,28 @@ def test_retained_source_read_does_not_reopen_network_access(action, expected):
 
 
 def test_parallel_selection_keeps_model_order_and_defers_same_session():
-    lead = InvestigationLead("other", "Inspect an edge case.", (), (), "Read its source.",
-                             "repository", "S2")
-    state = state_for(investigation_leads=(lead,), resources=(
-        SessionResources("S1", remaining_model_turns=5, remaining_tool_calls=3,
-                         lease_remaining_sec=100.0, advertised_tools=("read_file",)),
-        SessionResources("S2", remaining_model_turns=5, remaining_tool_calls=3,
-                         lease_remaining_sec=100.0, advertised_tools=("read_file",)),
-    ))
+    state = research_state("Inspect caller", "Inspect implementation", "Inspect tests",
+                           origins=("S2", "S2", "S1"))
     proposal = select_compact_followup_wave({"actions": [
         {"kind": "resume", "target": target, "reason": "Inspect the assigned evidence."}
-        for target in ("L1", "U1", "U2")
+        for target in ("I1", "I2", "I3")
     ]}, state, limit=2, conflicts=lambda _: set())
-    assert [(action.lead_ids, action.obligation_ids, action.session_id) for action in proposal.actions] == [
-        (("other",), (), "S2"), ((), ("OB1",), "S1"),
+    assert [(a.lead_ids, a.session_id) for a in proposal.actions] == [
+        (("work1",), "S2"), (("work3",), "S1"),
     ]
+    assert proposal.deferred[0].lead_ids == ("work2",)
 
 
 def test_parallel_selection_respects_aggregate_new_session_capacity():
-    state = state_for()
+    state = research_state("Inspect caller", "Inspect tests")
     proposal = select_compact_followup_wave({"actions": [
         {"kind": "new_session", "target": target, "reason": "Inspect the assigned evidence."}
-        for target in ("U1", "U2")
+        for target in ("I1", "I2")
     ]}, state, limit=2, conflicts=lambda _: set())
     action, = proposal.actions
-    assert action.obligation_ids == ("OB2",)
+    assert action.lead_ids == ("work1",)
     deferred, = proposal.deferred
-    assert deferred.obligation_ids == ("OB1",)
+    assert deferred.lead_ids == ("work2",)
     with pytest.raises(NegotiationError, match="target is no longer open"):
         revalidate_deferred_followup(deferred, state_for(covered=("OB1",)))
 
@@ -339,6 +311,7 @@ def state_for(
     session_ownership: tuple[SessionOwnership, ...] | None = None,
     checkpoints: tuple[SessionCheckpoint, ...] = (),
     investigation_leads: tuple[InvestigationLead, ...] = (),
+    lead_obligation_ids: tuple[str, ...] = (),
 ) -> NegotiationState:
     obligations = (
         obligation("OB1", risk="high"),
@@ -347,6 +320,15 @@ def state_for(
     ledger = CoverageLedger(obligations)
     for obligation_id in covered:
         ledger.attach_evidence(obligation_id, f"E-{obligation_id}")
+    investigations = InvestigationLedger("head")
+    for lead in investigation_leads:
+        if lead.kind != "review_thread" and not lead.investigation_id:
+            investigations.open(
+                "A1", question=lead.summary, affected_paths=lead.affected_paths,
+                next_action=lead.next_action, source_key=("lead", lead.lead_id),
+                obligation_ids=lead_obligation_ids,
+            )
+    records = investigations.snapshot().investigations
     return NegotiationState(
         obligations=obligations,
         coverage=ledger.snapshot(),
@@ -378,8 +360,25 @@ def state_for(
         new_session_turn_cap=new_session_turn_cap,
         new_session_tool_call_cap=new_session_tool_call_cap,
         new_session_lease_remaining_sec=new_session_lease_remaining_sec,
+        investigations=records,
+        eligible_investigation_ids=frozenset(item.investigation_id for item in records),
         investigation_leads=investigation_leads,
     )
+
+
+def research_state(*steps, origins=(), **kwargs):
+    steps = steps or ("Inspect the caller",)
+    leads = tuple(InvestigationLead(
+        f"work{i}", f"Question {i}", ("tests/test_a.py",), (), step, "none",
+        origins[i - 1] if origins else "S1",
+    ) for i, step in enumerate(steps, 1))
+    state = state_for(investigation_leads=leads, lead_obligation_ids=("OB1",), **kwargs)
+    return replace(state, session_resources=tuple(
+        replace(resource, allowed_diff_paths=("tests/test_a.py",))
+        if resource.session_id in (origins or ("S1",)) else resource
+        for resource in state.session_resources
+    ))
+
 
 
 def test_scheduler_sees_completed_checks_on_shared_paths_as_context_not_targets():
@@ -445,7 +444,10 @@ def test_compact_negotiation_routes_open_lead_to_capable_existing_session():
 
     context = compact_negotiation_context(state)
     assert context["targets"] == ({
-        "handle": "L1",
+        "handle": "I1",
+        "action_revision": 1,
+        "next_action": lead.next_action,
+        "cross_assignment_paths": ("src/a.py",),
         "risk_tier": "normal",
         "subject": "src/a.py",
         "summary": "The external contract may have changed.",
@@ -454,11 +456,10 @@ def test_compact_negotiation_routes_open_lead_to_capable_existing_session():
         "attempt_count": 0,
         "evidence_delta": 0,
         "retained_evidence_count": 1,
-        "next_actions": ("Check the official contract documentation.",),
         "required_capability": "web",
     },)
     action = validate_compact_negotiation({
-        "kind": "consult", "target": "L1",
+        "kind": "consult", "target": "I1",
         "reason": "Use the existing web-capable specialist.",
     }, state).actions[0]
     assert action.lead_ids == ("lead:web",)
@@ -466,13 +467,12 @@ def test_compact_negotiation_routes_open_lead_to_capable_existing_session():
     assert action.session_id == "S2"
 
     action = validate_compact_negotiation({
-        "kind": "new_session", "target": "L1",
+        "kind": "new_session", "target": "I1",
         "reason": "A fresh specialist can check the lead.",
-        "question": "Can another source answer this?",
     }, state).actions[0]
     assert action.kind == "new_session"
     assert action.lead_ids == ("lead:web",)
-    assert action.question == ""
+    assert action.investigation_id == "I1"
 
 
 def test_lead_negotiation_retains_previous_attempt_outcome():
@@ -661,9 +661,9 @@ def test_historical_consult_skips_unrelated_history_when_repaired_path_leaves_di
 def resume_raw(**updates):
     raw = {
         "kind": "resume",
+        "lead_ids": ["work1"],
         "session_id": "S1",
-        "obligation_ids": ["OB1"],
-        "expected_evidence": ["tests"],
+        "expected_evidence": ["none"],
         "estimated_turns": 2,
         "reason": "The owner inspected implementation but not tests.",
     }
@@ -671,152 +671,37 @@ def resume_raw(**updates):
     return {"actions": [raw]}
 
 
-def test_compact_negotiation_uses_controller_target_handle_and_derives_authority():
+def test_only_investigations_can_launch_research():
     state = state_for()
-    context = compact_negotiation_context(state)
-
-    assert context["targets"]
-    target = next(item for item in context["targets"] if item["risk_tier"] == "critical")
-    assert target["handle"] == "U1"
-    assert "obligation_id" not in target
-    proposal = validate_compact_negotiation({
-        "kind": "resume",
-        "target": target["handle"],
-        "reason": "The durable owner needs one bounded implementation check.",
-        "question": "Does the mapper preserve float precision?",
-    }, state)
-
-    assert proposal.actions[0].obligation_ids == ("OB2",)
-    assert proposal.actions[0].session_id == "S2"
-    assert proposal.actions[0].expected_evidence == ("implementation",)
-    assert proposal.actions[0].estimated_turns == 1
-    assert proposal.actions[0].question == "Does the mapper preserve float precision?"
-
-
-def test_compact_negotiation_offers_resume_only_for_novel_checkpoint_action():
-    assessment = ObligationAssessment(
-        target="O1", obligation_id="OB2",
-        disposition=ObligationDisposition.UNRESOLVED,
-        reason="The downstream consumer remains unchecked.",
-        next_actions=("read src/consumer.py diff",),
-    )
-    state = state_for(checkpoints=(SessionCheckpoint(
-        session_id="S2", state=SessionState.CHECKPOINT,
-        obligation_assessments=(assessment,),
-    ),))
-
-    target = compact_negotiation_context(state)["targets"][0]
-
-    assert target["last_conclusion"] == "The downstream consumer remains unchecked."
-    assert target["next_actions"] == ("read src/consumer.py diff",)
-    assert target["attempt_count"] == 0
-    assert "resume" in target["allowed_actions"]
-
-    consumed = replace(assessment, next_actions_consumed=True)
-    consumed_state = replace(state, checkpoints=(replace(state.checkpoints[0], obligation_assessments=(consumed,)),))
-    consumed_targets = compact_negotiation_context(consumed_state)["targets"]
-    assert not any(
-        item["handle"] == target["handle"] and "resume" in item["allowed_actions"]
-        for item in consumed_targets
-    )
-
-
-def test_compact_negotiation_does_not_promote_checkpoint_todos_to_scheduler_actions():
-    checkpoint = SessionCheckpoint(
-        session_id="S2",
-        state=SessionState.CHECKPOINT,
-        working_summary=(
-            "The changed redactor no longer masks literal passwords; the "
-            "consumer path still needs one bounded trace."
-        ),
-        unknowns=("OB2",),
-        proposed_next_actions=(
-            "Trace mask_source_secrets through the retained consumer call sites.",
-        ),
-        obligation_assessments=(ObligationAssessment(
-            target="O1",
-            obligation_id="OB2",
-            disposition=ObligationDisposition.PENDING,
-        ),),
-    )
-
-    state = state_for(
-        checkpoints=(checkpoint,),
-        resources=(
-            SessionResources(
-                "S1", remaining_model_turns=4, remaining_tool_calls=3,
-                lease_remaining_sec=100.0,
-            ),
-            SessionResources(
-                "S2", remaining_model_turns=4, remaining_tool_calls=3,
-                lease_remaining_sec=100.0, retained_evidence_count=17,
-            ),
-        ),
-    )
-    context = compact_negotiation_context(state)
-
-    assert all(item["subject"] != "src/a.py" for item in context["targets"])
-    assert checkpoint.proposed_next_actions[0] not in str(context)
-
-
-def test_compact_negotiation_only_advertises_globally_admissible_high_risk_actions():
-    blocked = ObligationAssessment(
-        target="O1", obligation_id="OB1",
-        disposition=ObligationDisposition.PENDING,
-    )
-    actionable = ObligationAssessment(
-        target="O1", obligation_id="OB2",
-        disposition=ObligationDisposition.UNRESOLVED,
-        reason="Inspect the remaining consumer.",
-        next_actions=("read src/consumer.py diff",),
-    )
-    state = state_for(checkpoints=(
-        SessionCheckpoint(
-            session_id="S1", state=SessionState.CHECKPOINT,
-            obligation_assessments=(blocked,),
-        ),
-        SessionCheckpoint(
-            session_id="S2", state=SessionState.CHECKPOINT,
-            obligation_assessments=(actionable,),
-        ),
-    ))
-
     targets = compact_negotiation_context(state)["targets"]
+    assert len(targets) == 2
+    assert all(t["allowed_actions"] == ("record_unknown",) for t in targets)
+    for kind in ("consult", "resume", "new_session"):
+        with pytest.raises(NegotiationError, match="not allowed"):
+            validate_compact_negotiation({"kind": kind, "target": "U1", "reason": "Read caller"}, state)
+        with pytest.raises(NegotiationError, match="existing investigation"):
+            validate_negotiation({"actions": [{
+                "kind": kind, "obligation_ids": ["OB1"], "expected_evidence": ["tests"],
+                "estimated_turns": 1, "reason": "Read caller",
+            }]}, state)
+    assert fallback_next_action(state).kind == "record_unknown"
 
-    assert len(targets) == 1
-    target = targets[0]
-    assert target["subject"] == "src/a.py"
-    assert "resume" in target["allowed_actions"]
+
+def test_untracked_or_ineligible_lead_cannot_launch_research():
+    state = research_state()
+    for stale in (replace(state, investigations=()), replace(state, eligible_investigation_ids=frozenset())):
+        assert fallback_next_action(stale).kind == "record_unknown"
+        with pytest.raises(NegotiationError, match="unknown investigation"):
+            validate_negotiation(resume_raw(), stale)
+
+
+def test_only_feasible_high_risk_investigations_override_unknown():
+    state = research_state()
+    target, = compact_negotiation_context(state)["targets"]
+    assert target["handle"] == "I1"
     assert "record_unknown" not in target["allowed_actions"]
+    assert fallback_next_action(state).investigation_id == "I1"
 
-
-def test_fallback_skips_infeasible_critical_target_for_actionable_high_target():
-    critical_blocked = ObligationAssessment(
-        target="O1", obligation_id="OB2",
-        disposition=ObligationDisposition.PENDING,
-    )
-    high_actionable = ObligationAssessment(
-        target="O1", obligation_id="OB1",
-        disposition=ObligationDisposition.UNRESOLVED,
-        reason="Inspect the remaining workflow test.",
-        next_actions=("read tests/test_a.py diff",),
-    )
-    state = state_for(checkpoints=(
-        SessionCheckpoint(
-            session_id="S2", state=SessionState.CHECKPOINT,
-            obligation_assessments=(critical_blocked,),
-        ),
-        SessionCheckpoint(
-            session_id="S1", state=SessionState.CHECKPOINT,
-            obligation_assessments=(high_actionable,),
-        ),
-    ))
-
-    action = fallback_next_action(state)
-
-    assert action.kind == "resume"
-    assert action.obligation_ids == ("OB1",)
-    assert action.session_id == "S1"
 
 
 @pytest.mark.parametrize("next_action", [
@@ -826,23 +711,14 @@ def test_fallback_skips_infeasible_critical_target_for_actionable_high_target():
     "Wait for C1 to be fixed before reassessing coverage.",
 ])
 def test_human_confirmation_is_not_an_executable_followup(next_action):
-    assessment = ObligationAssessment(
-        target="O1", obligation_id="OB2", disposition=ObligationDisposition.UNRESOLVED,
-        reason="Only the author can confirm intent.",
-        next_actions=(next_action,),
-    )
-    state = state_for(covered=("OB1",), checkpoints=(SessionCheckpoint(
-        session_id="S2", state=SessionState.CHECKPOINT, obligation_assessments=(assessment,),
-    ),))
-    target = compact_negotiation_context(state)["targets"][0]
-    assert target["allowed_actions"] == ("record_unknown",)
-    assert target["next_actions"] == ()
+    state = research_state(next_action)
+    assert fallback_next_action(state).kind == "record_unknown"
 
 
 def test_compact_negotiation_omits_closed_assessment():
     assessment = ObligationAssessment(
         target="O1", obligation_id="OB2",
-        disposition=ObligationDisposition.EXHAUSTED,
+        disposition=ObligationDisposition.COVERED,
         reason="All bounded sources were inspected.",
     )
     state = state_for(checkpoints=(SessionCheckpoint(
@@ -861,32 +737,10 @@ def test_compact_negotiation_omits_closed_assessment():
     "Check whether the existing fix for C1 applies to this caller.",
 ])
 def test_candidate_evidence_questions_remain_executable(next_action):
-    assessment = ObligationAssessment(
-        target="O1", obligation_id="OB2", disposition=ObligationDisposition.UNRESOLVED,
-        reason="The caller behavior needs checking.", next_actions=(next_action,),
-    )
-    state = state_for(covered=("OB1",), checkpoints=(SessionCheckpoint(
-        session_id="S2", state=SessionState.CHECKPOINT, obligation_assessments=(assessment,),
-    ),))
-    target = compact_negotiation_context(state)["targets"][0]
-    assert "resume" in target["allowed_actions"]
-    assert target["next_actions"] == (next_action,)
-
-
-def test_compact_negotiation_rejects_resume_without_novel_action():
-    assessment = ObligationAssessment(
-        target="O1", obligation_id="OB2",
-        disposition=ObligationDisposition.PENDING,
-    )
-    state = state_for(checkpoints=(SessionCheckpoint(
-        session_id="S2", state=SessionState.CHECKPOINT,
-        obligation_assessments=(assessment,),
-    ),))
-
-    with pytest.raises(NegotiationError, match="not currently admissible"):
-        validate_compact_negotiation({
-            "kind": "resume", "target": "U1", "reason": "Keep reading.",
-        }, state)
+    state = research_state(next_action)
+    target, = compact_negotiation_context(state)["targets"]
+    assert target["next_action"] == next_action
+    assert fallback_next_action(state).kind == "resume"
 
 
 def test_compact_negotiation_does_not_advertise_new_session_at_hard_capacity():
@@ -935,7 +789,7 @@ def test_compact_negotiation_normalizes_unambiguous_kind_alias():
     assert proposal.actions[0].kind == "record_unknown"
 
 
-def test_legacy_negotiation_normalizes_unambiguous_kind_alias():
+def test_expanded_negotiation_normalizes_unambiguous_kind_alias():
     proposal = validate_negotiation({
         "actions": [{
             "kind": "record-unknown",
@@ -950,7 +804,7 @@ def test_legacy_negotiation_normalizes_unambiguous_kind_alias():
 
 
 def test_tool_exhausted_durable_session_cannot_resume_but_new_session_can():
-    state = state_for(resources=(
+    state = research_state(resources=(
         SessionResources(
             "S1", remaining_model_turns=3, remaining_tool_calls=0,
             lease_remaining_sec=100.0,
@@ -962,15 +816,15 @@ def test_tool_exhausted_durable_session_cannot_resume_but_new_session_can():
     ))
 
     with pytest.raises(
-        NegotiationError, match="session 'S1' has no remaining tool-call budget",
+        NegotiationError, match="capability or scope",
     ):
         validate_negotiation(resume_raw(), state)
 
     proposal = validate_negotiation({
         "actions": [{
             "kind": "new_session",
-            "obligation_ids": ["OB1"],
-            "expected_evidence": ["tests"],
+            "lead_ids": ["work1"],
+            "expected_evidence": ["none"],
             "estimated_turns": 2,
             "reason": "The durable owner exhausted its evidence tools.",
         }],
@@ -1048,7 +902,7 @@ def test_reconcile_wave_requires_accepted_semantic_assessment_for_coverage():
     assert result.uncovered_obligation_ids == ("OB1", "OB2")
 
 
-def test_partial_component_paths_remain_followup_targets():
+def test_partial_component_paths_do_not_launch_implicit_research():
     state = state_for(checkpoints=(SessionCheckpoint(
         "S1", SessionState.CHECKPOINT,
         obligation_assessments=(ObligationAssessment(
@@ -1063,48 +917,8 @@ def test_partial_component_paths_remain_followup_targets():
     )))
     context = compact_negotiation_context(state)
     target = next(item for item in context["targets"] if item["subject"] == "tests/test_a.py")
-    assert "resume" in target["allowed_actions"]
-    assert "src/b.py" in " ".join(target["next_actions"])
-
-
-def test_blocked_question_allows_only_unattempted_checks_in_changed_scope():
-    state = state_for(covered=("OB2",), checkpoints=(SessionCheckpoint(
-        "S1", SessionState.CHECKPOINT,
-        obligation_assessments=(ObligationAssessment(
-            "O1", "OB1", ObligationDisposition.BLOCKED,
-            "Playwright's upstream timeout contract is unavailable.",
-            next_actions=("Fetch playwright.dev and check its timeout contract.", "Inspect local retry tests."),
-            omitted_paths=("tests/test_a.py", "unrelated.py"),
-        ),),
-    ),))
-    state = replace(state, coverage=replace(state.coverage, obligation_statuses=(
-        ("OB1", ObligationStatus.BLOCKED), ("OB2", ObligationStatus.COVERED),
-    )), changed_files=("tests/test_a.py", "unrelated.py"), source_access_requests=(SourceAccessRequest(
-        host="playwright.dev", candidate_url="https://playwright.dev/docs/test-fixtures",
-        obligation_id="OB1", purpose="Establish timeout semantics",
-        authority_reason="Source is not allowlisted",
-    ),))
-
-    target, = compact_negotiation_context(state)["targets"]
-    assert target["next_actions"] == ("Inspect local retry tests.", "Inspect unassessed changed path: tests/test_a.py")
-    action, = validate_compact_negotiation({
-        "kind": "resume", "target": target["handle"], "reason": "Check the timeout paths.",
-        "question": "Fetch playwright.dev and check its timeout contract.",
-    }, state).actions
-    assert action.question == "Inspect local retry tests."
-
-    attempted = replace(state, attempted_obligation_actions=frozenset({("OB1", "inspect local retry tests.")}))
-    assert fallback_next_action(attempted).question == "Inspect unassessed changed path: tests/test_a.py"
-
-    fresh_owner = replace(attempted, session_resources=())
-    action = fallback_next_action(fresh_owner)
-    assert action.kind == "new_session"
-    assert action.question == "Inspect unassessed changed path: tests/test_a.py"
-
-    suppressed = replace(state, coverage=replace(state.coverage, obligation_statuses=(
-        ("OB1", ObligationStatus.SUPPRESSED_BY_POLICY), ("OB2", ObligationStatus.COVERED),
-    )))
-    assert compact_negotiation_context(suppressed)["targets"] == ()
+    assert target["allowed_actions"] == ("record_unknown",)
+    assert target["last_conclusion"] == "Validated the request entry point."
 
 
 def test_reconcile_wave_accepts_covered_assessment_with_eligible_evidence():
@@ -1451,7 +1265,7 @@ def test_planner_secondary_owner_can_be_selected_for_consultation():
         SessionOwnership("S1", "A1", primary_obligation_ids=("OB1",)),
         SessionOwnership("S2", "A2", secondary_obligation_ids=("OB1",)),
     )
-    state = state_for(
+    state = research_state(origins=("S1", "S2"),
         assignments=assignments,
         session_ownership=ownership,
         resources=(
@@ -1621,11 +1435,11 @@ def test_negotiator_cannot_smuggle_controller_mutations_into_valid_action(field)
 
 
 def test_valid_resume_preserves_owner_and_returns_immutable_typed_proposal():
-    proposal = validate_negotiation(resume_raw(), state_for())
+    proposal = validate_negotiation(resume_raw(), research_state())
 
     assert proposal.actions[0].kind == "resume"
     assert proposal.actions[0].session_id == "S1"
-    assert proposal.actions[0].obligation_ids == ("OB1",)
+    assert proposal.actions[0].lead_ids == ("work1",)
     assert proposal.actions[0].expected_coverage_gain == 1
     with pytest.raises(FrozenInstanceError):
         proposal.actions[0].reason = "mutated"
@@ -1634,23 +1448,25 @@ def test_valid_resume_preserves_owner_and_returns_immutable_typed_proposal():
 @pytest.mark.parametrize(
     ("raw", "message"),
     [
-        (resume_raw(obligation_ids=["OB2"]), "primary owner"),
+        (resume_raw(session_id="S2"), "capability or scope"),
         (resume_raw(expected_evidence=["implementation"]), "expected new evidence"),
         (resume_raw(estimated_turns=4), "checkpoint reserve"),
     ],
 )
 def test_resume_requires_ownership_evidence_gain_and_budget(raw, message):
     with pytest.raises(NegotiationError, match=message):
-        validate_negotiation(raw, state_for())
+        validate_negotiation(raw, research_state())
 
 
 def test_proposals_cannot_repeat_covered_work_or_exceed_lease_or_deadline():
     with pytest.raises(NegotiationError, match="already covered"):
-        validate_negotiation(resume_raw(), state_for(covered=("OB1",)))
+        validate_negotiation({"actions": [{"kind": "record_unknown", "obligation_ids": ["OB1"],
+                "expected_evidence": ["tests"], "estimated_turns": 0, "reason": "Unknown"}]},
+            state_for(covered=("OB1",)))
 
     resources = (
         SessionResources(
-            "S1", remaining_model_turns=3, lease_remaining_sec=15.0,
+            "S1", remaining_model_turns=5, lease_remaining_sec=15.0,
             remaining_tool_calls=3,
         ),
         SessionResources(
@@ -1659,39 +1475,39 @@ def test_proposals_cannot_repeat_covered_work_or_exceed_lease_or_deadline():
         ),
     )
     with pytest.raises(NegotiationError, match="lease"):
-        validate_negotiation(resume_raw(), state_for(resources=resources))
+        validate_negotiation(resume_raw(), research_state(resources=resources))
 
     with pytest.raises(NegotiationError, match="deadline"):
-        validate_negotiation(resume_raw(), state_for(remaining_deadline_sec=15.0))
+        validate_negotiation(resume_raw(), research_state(remaining_deadline_sec=15.0))
 
 
 def test_new_session_requires_hard_and_followup_capacity():
     raw = {"actions": [{
         "kind": "new_session",
-        "obligation_ids": ["OB1"],
-        "expected_evidence": ["tests"],
+        "lead_ids": ["work1"],
+        "expected_evidence": ["none"],
         "estimated_turns": 1,
         "reason": "Existing owners have no useful budget.",
     }]}
 
-    proposal = validate_negotiation(raw, state_for())
+    proposal = validate_negotiation(raw, research_state())
     assert proposal.actions[0].session_id is None
 
     with pytest.raises(NegotiationError, match="session capacity"):
-        validate_negotiation(raw, state_for(current_session_count=3))
+        validate_negotiation(raw, research_state(current_session_count=3))
     with pytest.raises(NegotiationError, match="follow-up session capacity"):
-        validate_negotiation(raw, state_for(followup_sessions_started=1))
+        validate_negotiation(raw, research_state(followup_sessions_started=1))
 
 
 def test_consult_and_policy_governed_unknown_are_the_other_exact_actions():
     consultation = validate_negotiation({"actions": [{
         "kind": "consult",
         "session_id": "S1",
-        "obligation_ids": ["OB1"],
-        "expected_evidence": ["tests"],
+        "lead_ids": ["work1"],
+        "expected_evidence": ["none"],
         "estimated_turns": 1,
         "reason": "Ask the assigned specialist for one bounded verification.",
-    }]}, state_for()).actions[0]
+    }]}, research_state(origins=("S2", "S1"))).actions[0]
     unknown = validate_negotiation({"actions": [{
         "kind": "record_unknown",
         "obligation_ids": ["OB1"],
@@ -1712,8 +1528,8 @@ def test_negotiation_uses_explicit_session_to_specialist_assignment_ownership():
         objective="Inspect tests",
         primary_obligation_ids=("OB1",),
     )
-    state = state_for(
-        current_session_count=1,
+    state = research_state(
+        origins=("durable-session-9",), current_session_count=1,
         assignments=(specialist_assignment,),
         session_ownership=(SessionOwnership(
             session_id="durable-session-9",
@@ -1733,8 +1549,8 @@ def test_negotiation_uses_explicit_session_to_specialist_assignment_ownership():
 
 def test_multiple_actions_cannot_target_same_durable_session_even_when_disjoint():
     shared_assignment = assignment("A1", ("OB1", "OB2"))
-    state = state_for(
-        current_session_count=1,
+    state = research_state(
+        "Read test", "Read caller", current_session_count=1,
         assignments=(shared_assignment,),
         session_ownership=(SessionOwnership(
             session_id="S1",
@@ -1749,7 +1565,7 @@ def test_multiple_actions_cannot_target_same_durable_session_even_when_disjoint(
     raw = {"actions": [
         resume_raw()["actions"][0],
         resume_raw(
-            obligation_ids=["OB2"], expected_evidence=["implementation"], estimated_turns=1,
+            lead_ids=["work2"], estimated_turns=1,
         )["actions"][0],
     ]}
 
@@ -1760,17 +1576,17 @@ def test_multiple_actions_cannot_target_same_durable_session_even_when_disjoint(
 def test_new_session_is_bounded_by_controller_owned_per_session_turn_cap():
     raw = {"actions": [{
         "kind": "new_session",
-        "obligation_ids": ["OB1"],
-        "expected_evidence": ["tests"],
+        "lead_ids": ["work1"],
+        "expected_evidence": ["none"],
         "estimated_turns": 3,
         "reason": "Collect missing tests evidence.",
     }]}
 
     with pytest.raises(NegotiationError, match="per-session turn cap"):
-        validate_negotiation(raw, state_for(new_session_turn_cap=2))
+        validate_negotiation(raw, research_state(new_session_turn_cap=2))
     raw["actions"][0]["new_session_turn_cap"] = 99
     with pytest.raises(NegotiationError, match="unsupported fields"):
-        validate_negotiation(raw, state_for(new_session_turn_cap=2))
+        validate_negotiation(raw, research_state(new_session_turn_cap=2))
 
 
 def test_controller_sorting_makes_equivalent_action_orders_identical():
@@ -1783,11 +1599,11 @@ def test_controller_sorting_makes_equivalent_action_orders_identical():
         "reason": "The external source is unavailable.",
     }
 
-    forward = validate_negotiation({"actions": [resume, unknown]}, state_for())
-    reverse = validate_negotiation({"actions": [unknown, resume]}, state_for())
+    forward = validate_negotiation({"actions": [resume, unknown]}, research_state())
+    reverse = validate_negotiation({"actions": [unknown, resume]}, research_state())
 
     assert forward == reverse
-    assert tuple(item.obligation_ids for item in forward.actions) == (("OB2",), ("OB1",))
+    assert tuple(item.obligation_ids for item in forward.actions) == (("OB2",), ())
 
 
 @pytest.mark.parametrize("kind", ["new_session", "record_unknown"])
@@ -1820,12 +1636,12 @@ def test_session_actions_require_session_id_field(kind):
 
 
 def test_fallback_resumes_useful_primary_owner_for_highest_risk_gap():
-    action = fallback_next_action(state_for())
+    action = fallback_next_action(research_state(origins=("S2",)))
 
     assert action.kind == "resume"
     assert action.session_id == "S2"
-    assert action.obligation_ids == ("OB2",)
-    assert action.expected_evidence == ("implementation",)
+    assert action.lead_ids == ("work1",)
+    assert action.expected_evidence == ("none",)
 
 
 def test_fallback_creates_one_narrow_session_when_primary_owner_is_infeasible():
@@ -1840,11 +1656,11 @@ def test_fallback_creates_one_narrow_session_when_primary_owner_is_infeasible():
         ),
     )
 
-    action = fallback_next_action(state_for(resources=resources))
+    action = fallback_next_action(research_state(resources=resources, origins=("S2",)))
 
     assert action.kind == "new_session"
     assert action.session_id is None
-    assert action.obligation_ids == ("OB2",)
+    assert action.lead_ids == ("work1",)
 
 
 def test_fallback_does_not_resume_owner_with_only_checkpoint_reserve():
@@ -1855,10 +1671,10 @@ def test_fallback_does_not_resume_owner_with_only_checkpoint_reserve():
                          remaining_tool_calls=3, lease_remaining_sec=100.0),
     )
 
-    action = fallback_next_action(state_for(resources=resources))
+    action = fallback_next_action(research_state(resources=resources, origins=("S2",)))
 
     assert action.kind == "new_session"
-    assert action.obligation_ids == ("OB2",)
+    assert action.lead_ids == ("work1",)
 
 
 def test_trusted_resume_cannot_spend_checkpoint_reserve_turns():
@@ -1869,10 +1685,10 @@ def test_trusted_resume_cannot_spend_checkpoint_reserve_turns():
                          remaining_tool_calls=3, lease_remaining_sec=100.0),
     )
 
-    with pytest.raises(NegotiationError, match="checkpoint reserve"):
+    with pytest.raises(NegotiationError, match="capability or scope"):
         validate_negotiation(
             resume_raw(estimated_turns=1),
-            state_for(resources=resources),
+            research_state(resources=resources),
         )
 
 

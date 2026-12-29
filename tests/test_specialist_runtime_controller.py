@@ -521,7 +521,7 @@ def test_controller_keeps_reported_leads_and_ignores_legacy_actions(tmp_path):
     checkpoint = SessionCheckpoint("S1", SessionState.CHECKPOINT, obligation_assessments=(
         ObligationAssessment(
             "O1", obligation.id, ObligationDisposition.BLOCKED,
-            next_actions=("Read the retry caller.",), assessed_paths=("src/worker.py",),
+            assessed_paths=("src/worker.py",),
             assessment_version=1,
         ),
     ))
@@ -1809,7 +1809,6 @@ def test_critic_receives_latest_collector_doubts_not_private_todos(tmp_path):
             return replace(result, checkpoint=replace(
                 result.checkpoint, working_summary="The credential premise is not established.",
                 unknowns=("The SDK may use a different credential.",),
-                proposed_next_actions=("PRIVATE TODO",),
             ), delegated_excerpts=({
                 "source_evidence_id": result.checkpoint.evidence_ids[0],
                 "text": "process()", "locator": "line 1",
@@ -3860,8 +3859,6 @@ def test_exhausted_question_does_not_skip_other_checks_on_the_same_obligation(tm
                     ObligationAssessment(
                         f"O{index}", item.id, terminal,
                         "The selected question could not be answered with retained evidence.",
-                        next_actions=(checks if self.calls == 1 else ("Re-read the empty-job dispatch logic.",))
-                        if item.origin == "component" else (),
                         assessment_version=self.calls,
                     )
                     for index, item in enumerate(self.obligations, start=1)
@@ -5037,7 +5034,6 @@ def test_partial_high_risk_coverage_remains_incomplete_without_findings(tmp_path
                         assessment,
                         disposition=ObligationDisposition.PARTIALLY_COVERED,
                         reason="Changed paths inspected; external contract remains unverified.",
-                        next_actions=("Check the external contract documentation.",),
                     )
                     for assessment in result.checkpoint.obligation_assessments
                 ),
@@ -5485,7 +5481,6 @@ def test_handoff_receives_unresolved_assessment_reason_without_private_todos():
     checkpoint = SimpleNamespace(obligation_assessments=(ObligationAssessment(
         target="O1", obligation_id="O-risk", disposition=ObligationDisposition.EXHAUSTED,
         reason="Could not establish which credential the upload client uses token=super-secret-value",
-        next_actions=("private TODO that must not become a human instruction",),
     ),))
     state = SimpleNamespace(
         coverage=CoverageLedger((obligation,)), obligations=(obligation,),
@@ -5501,7 +5496,7 @@ def test_handoff_receives_unresolved_assessment_reason_without_private_todos():
     assert "private TODO" not in json.dumps(summaries)
 
 
-def test_consumed_followup_preserves_accepted_paths_after_failed_continuation():
+def test_followup_preserves_accepted_paths_after_failed_continuation():
     from types import SimpleNamespace
     from pr_reviewer.specialist_runtime.obligation_assessment import ObligationAssessmentLedger
 
@@ -5519,11 +5514,10 @@ def test_consumed_followup_preserves_accepted_paths_after_failed_continuation():
     )
     assert ledger.propose(
         target="O1", disposition="unresolved", reason="Four changed consumers remain to inspect.",
-        evidence_ids=(record.id,), next_actions=("Read the remaining changed consumers.",),
+        evidence_ids=(record.id,),
         assessed_paths=paths[:20], omitted_paths=paths[20:], evidence=evidence.snapshot(),
         eligible=lambda *_: True,
     ).accepted
-    ledger.consume_next_actions((obligation.id,))
     # Continuation is interrupted: no replacement assessment, only retained state.
     state = SimpleNamespace(
         evidence=evidence, obligations=(obligation,), inputs=SimpleNamespace(head_sha="head"),
@@ -5542,7 +5536,6 @@ def test_consumed_followup_preserves_accepted_paths_after_failed_continuation():
     assert assessment.omitted_paths == paths[20:]
     assert assessment.evidence_ids == (record.id,)
     assert assessment.disposition is ObligationDisposition.UNRESOLVED
-    assert assessment.next_actions_consumed is True
 
 
 def test_finalizer_can_only_select_controller_backed_behavioral_summaries(tmp_path):
@@ -5671,7 +5664,6 @@ def test_handoff_summarizer_uses_full_overview_and_latest_checkpoint_summaries(
                 unknowns=(
                     "External acknowledgement token=super-secret-value remains unresolved.",
                 ),
-                proposed_next_actions=("Recheck acknowledgement handling.",),
             ))
 
     def factory(
@@ -6910,7 +6902,6 @@ def test_phase_cutoff_freezes_in_flight_request_once_before_late_completion(tmp_
                 "candidate_finding_ids": [],
                 "invariants_evaluated": [],
                 "unknowns": ["OB-code"],
-                "proposed_next_actions": [],
             })
             return ModelTurnResult(
                 response={}, tool_calls=(), text=text, text_source="content",
@@ -7049,7 +7040,6 @@ def test_exhausted_schema_repair_cannot_inflate_artifact_model_turns(tmp_path):
                     "candidate_finding_ids": [],
                     "invariants_evaluated": [],
                     "unknowns": ["OB-code"],
-                    "proposed_next_actions": [],
                 })
             else:
                 text = "invalid-final-json"
@@ -7201,7 +7191,6 @@ def test_finalization_does_not_process_model_candidate_references(
                     "candidate_finding_ids": [],
                     "invariants_evaluated": [],
                     "unknowns": [],
-                    "proposed_next_actions": [],
                 })
             else:
                 text = json.dumps({"obligation_updates": [], "candidate_finding_ids": ["unknown"]})
@@ -7735,7 +7724,6 @@ def test_artifact_projection_omits_private_checkpoint_working_state(tmp_path):
                 result.checkpoint,
                 hypotheses=("token=private-hypothesis",),
                 unknowns=("password=private-unknown",),
-                proposed_next_actions=("authorization: private-action",),
             ))
 
     def factory(

@@ -575,7 +575,10 @@ _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
             },
             "next_action": {"type": "string"},
             "status": {"type": "string", "enum": ["open", "answered", "blocked", "exhausted"]},
-            "conclusion": {"type": "string"},
+            "conclusion": {"type": "string", "description": (
+                "Required for answered, blocked, exhausted or no_defect. State the observed result "
+                "or the specific missing evidence in this update."
+            )},
             "disposition": {
                 "type": "string", "enum": ["no_defect", "suspected_defect", "confirmed_defect"],
                 "description": "Classify an answer. Suspected or confirmed defects stay open for verification or report_candidate.",
@@ -3306,7 +3309,7 @@ class SpecialistSession:
         memory = {
             "unresolved", "unknowns", "working_summary", "completed_steps",
             "inspected", "evidence_ids", "specialist_notes", "hypotheses",
-            "invariants_evaluated", "proposed_next_actions",
+            "invariants_evaluated",
         }
         if any(value != [] for key, value in correction.items() if key != field and key not in memory):
             return False
@@ -7369,7 +7372,9 @@ class SpecialistSession:
             self.conversation.add_user(
                 "Checkpoint retained. Repair only these rejected investigation updates. Keep the same question "
                 "or investigation ID. Omit uncertain repairs. Return {\"repairs\":[{\"index\":1,\"update\":{...}}]} "
-                "using update_investigation arguments. Do not repeat the checkpoint.\n"
+                "using update_investigation arguments. Include a nonempty conclusion for each answered, "
+                "blocked, exhausted or no_defect update, even if the answer appears in your summary. "
+                "Do not repeat the checkpoint.\n"
                 + json.dumps([{"index": i, **row} for i, row in enumerate(batch, 1)], sort_keys=True)
             )
             try:

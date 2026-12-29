@@ -127,10 +127,6 @@ def checkpoint_response(*, inspected, unresolved, **overrides):
         "new_candidates": [],
         "invariants_evaluated": [],
         "unknowns": unresolved,
-        "proposed_next_actions": (
-            ["Inspect the remaining obligation with retained repository evidence."]
-            if unresolved else []
-        ),
         "working_summary": "The checkpoint retains the current working state.",
         "completed_steps": ["Reviewed the assigned checkpoint scope."],
     }
@@ -171,9 +167,6 @@ def candidate_checkpoint_response(candidate_ids):
             "manual_validation": "Run the state transition test.",
         } for candidate_id in candidate_ids],
         "unknowns": ["OB-tests"],
-        "proposed_next_actions": [
-            "Inspect the remaining behavioral test obligation.",
-        ],
         "working_summary": "The candidate checkpoint retains the working state.",
         "completed_steps": ["Collected and assessed the candidate evidence."],
     })
@@ -192,10 +185,6 @@ def candidate_update_checkpoint_response(*, updates=(), new_candidates=(), unres
         "candidate_updates": list(updates),
         "new_candidates": list(new_candidates),
         "unknowns": list(unresolved),
-        "proposed_next_actions": (
-            ["Inspect the remaining behavioral test obligation."]
-            if unresolved else []
-        ),
         "working_summary": "The candidate lifecycle state remains cumulative.",
         "completed_steps": ["Reviewed the active candidate lifecycle updates."],
     })
@@ -844,7 +833,7 @@ def test_checkpoint_admits_nested_candidate_drafts_without_shape_repair(field):
     raw["new_candidates"] = []
     raw["obligation_updates"] = [{
         "target": "O1", "disposition": "covered", "reason": "Implementation inspected.",
-        "evidence_ids": draft["supporting_evidence_ids"], "next_actions": [],
+        "evidence_ids": draft["supporting_evidence_ids"],
         "defect_assessment": {"result": "candidates", "summary": "Defect identified.",
                               "candidate_drafts": [draft]},
     }]
@@ -868,14 +857,14 @@ def test_completed_followup_checkpoint_does_not_resume_stale_actions():
     response = checkpoint_response(
         inspected=[], unresolved=[], obligation_updates=[{
             "target": "O2", "disposition": "blocked", "reason": "Needs author confirmation.",
-            "evidence_ids": [], "next_actions": [],
+            "evidence_ids": [],
         }],
     )
     session = make_session(ScriptedGateway([response]))
     for target in session.obligation_assessments.handles():
         session.obligation_assessments.propose(
             target=target, disposition="unresolved", reason="Consumer inspection remains.",
-            evidence_ids=(), next_actions=("Read the consumer.",), evidence=session.evidence_store.snapshot(),
+            evidence_ids=(), evidence=session.evidence_store.snapshot(),
             eligible=lambda record, obligation: True,
         )
     session.apply_coverage_feedback(["OB-tests"])
@@ -888,11 +877,11 @@ def test_completed_followup_checkpoint_does_not_resume_stale_actions():
 @pytest.mark.parametrize("pending_lead", (False, True))
 def test_completed_assignment_checkpoint_only_resumes_for_selected_unfinished_lead(pending_lead):
     done = checkpoint_response(
-        inspected=[], unresolved=[], proposed_next_actions=["An obsolete private todo"],
+        inspected=[], unresolved=[],
         unknowns=["A documented external limitation"],
         obligation_updates=[{
             "target": target, "disposition": "blocked", "reason": "Requires unavailable runtime access.",
-            "evidence_ids": [], "next_actions": [],
+            "evidence_ids": [],
         } for target in ("O1", "O2")],
     )
     gateway = ScriptedGateway([done, done] if pending_lead else [done])
@@ -910,7 +899,7 @@ def test_completed_assignment_checkpoint_only_resumes_for_selected_unfinished_le
 @pytest.mark.parametrize("correction_kind", ("invalid", "rejected", "omitted", "tool_call"))
 def test_completion_guard_preserves_rejected_correction_work(correction_kind):
     rejected = {"target": "O1", "disposition": "covered", "reason": "Everything works.",
-                "evidence_ids": [], "next_actions": []}
+                "evidence_ids": []}
     correction = {
         "invalid": invalid_response("not-json"),
         "rejected": invalid_response(json.dumps({"obligation_updates": [rejected]})),
@@ -923,7 +912,7 @@ def test_completion_guard_preserves_rejected_correction_work(correction_kind):
     for target in ("O1", "O2"):
         assert session.obligation_assessments.propose(
             target=target, disposition="blocked", reason="Runtime access is unavailable.",
-            evidence_ids=(), next_actions=(), evidence=session.evidence_store.snapshot(),
+            evidence_ids=(), evidence=session.evidence_store.snapshot(),
             eligible=lambda *_: True,
         ).accepted
     result = session.request_checkpoint("context-pressure", disposition="compact_resume")
@@ -945,16 +934,16 @@ def test_compaction_only_completes_partial_followup_after_exploration(explored):
     )
     partial = checkpoint_response(inspected=[], unresolved=["OB-code"], obligation_updates=[{
         "target": "O2", "disposition": "partially_covered", "reason": "Provenance still needs checking.",
-        "evidence_ids": [record.id], "next_actions": ["Check the test report provenance."],
+        "evidence_ids": [record.id],
     }])
     done = checkpoint_response(inspected=[], unresolved=["OB-code"], obligation_updates=[{
         "target": "O2", "disposition": "blocked", "reason": "No retained report has provenance metadata.",
-        "evidence_ids": [], "next_actions": [],
+        "evidence_ids": [],
     }])
     session.gateway.responses = [partial, partial, done] if explored else [partial, done]
     assert session.obligation_assessments.propose(
         target="O2", disposition="partially_covered", reason="Provenance still needs checking.",
-        evidence_ids=(record.id,), next_actions=("Check the test report provenance.",),
+        evidence_ids=(record.id,),
         evidence=session.evidence_store.snapshot(), eligible=lambda *_: True,
     ).accepted
     session.apply_coverage_feedback(["OB-tests"])
@@ -1254,12 +1243,10 @@ def test_reworded_checkpoint_does_not_count_as_semantic_progress():
     first = SessionCheckpoint(
         session_id=session.session_id, state=SessionState.CHECKPOINT,
         working_summary="Checked delivery behavior.", completed_steps=("Read a.py",),
-        proposed_next_actions=("Inspect the consumer",),
     )
     second = replace(
         first, working_summary="Delivery behavior was checked in detail.",
         completed_steps=("Inspected a.py",),
-        proposed_next_actions=("Read the downstream consumer next",),
     )
 
     assert session._checkpoint_progress_fingerprint(first) == (
@@ -1271,9 +1258,9 @@ def test_stop_disposition_pass_keeps_checkpoint_and_accepts_valid_siblings():
     gateway = ScriptedGateway([invalid_response(json.dumps({
         "obligation_updates": [
             {"target": "O1", "disposition": "blocked", "reason": "Source unavailable",
-             "evidence_ids": [], "next_actions": []},
+             "evidence_ids": []},
             {"target": "O2", "disposition": "covered", "reason": "Looks fine",
-             "evidence_ids": [], "next_actions": []},
+             "evidence_ids": []},
         ],
     }))])
     session = make_session(gateway)
@@ -1281,7 +1268,6 @@ def test_stop_disposition_pass_keeps_checkpoint_and_accepts_valid_siblings():
         "unresolved": ["O1", "O2"], "obligation_updates": [],
         "working_summary": "Checked the changed behavior.",
         "completed_steps": ["Read the changed implementation"],
-        "proposed_next_actions": ["Check the missing source"],
     }))
     assert checkpoint is not None
     session.latest_checkpoint = session._last_valid_checkpoint = checkpoint
@@ -1337,7 +1323,7 @@ def test_accounting_batches_large_scopes_without_repeating_path_catalogs():
     def respond(targets):
         return invalid_response(json.dumps({"obligation_updates": [
             {"target": t, "disposition": "blocked", "reason": "Required source unavailable",
-             "evidence_ids": [], "next_actions": []} for t in targets
+             "evidence_ids": []} for t in targets
         ]}))
     gateway = ScriptedGateway([respond(["O1", "O2", "O3", "O4"]), respond(["O5", "O6"])])
     session = make_session(gateway, obligations=obligations, assignment=assignment)
@@ -1361,7 +1347,7 @@ def test_failed_checkpoint_defers_accounting_until_checkpoint_recovery():
 def test_final_accounting_survives_cutoff_without_exceeding_session_cap(remaining_turns):
     disposition = invalid_response(json.dumps({"obligation_updates": [
         {"target": "O1", "disposition": "blocked", "reason": "Source unavailable",
-         "evidence_ids": [], "next_actions": []},
+         "evidence_ids": []},
     ]}))
     gateway = ScriptedGateway(
         ([TimeoutError("initial phase cutoff")] if remaining_turns == 2 else [])
@@ -1372,7 +1358,6 @@ def test_final_accounting_survives_cutoff_without_exceeding_session_cap(remainin
         "unresolved": ["O1", "O2"], "obligation_updates": [],
         "working_summary": "Retained substantive behavioral checks.",
         "completed_steps": ["Checked changed contracts"],
-        "proposed_next_actions": ["Check the missing source"],
     }))
     assert checkpoint is not None
     session.latest_checkpoint = session._last_valid_checkpoint = checkpoint
@@ -1475,7 +1460,7 @@ def test_stop_disposition_pass_preserves_retained_candidates_and_evidence():
     session, gateway = _session_with_retained_candidate([
         invalid_response(json.dumps({"obligation_updates": [
             {"target": "O2", "disposition": "blocked", "reason": "Test source unavailable",
-             "evidence_ids": [], "next_actions": []},
+             "evidence_ids": []},
         ]})),
     ])
     previous = session.latest_checkpoint
@@ -3448,7 +3433,7 @@ def test_missing_defect_assessment_cannot_resolve_obligation():
         "arguments": json.dumps({
             "target": "O1", "disposition": "covered",
             "reason": "The changed implementation was inspected.",
-            "evidence_ids": [evidence_id], "next_actions": [],
+            "evidence_ids": [evidence_id],
         }),
     },))
 
@@ -3518,7 +3503,7 @@ def test_obligation_resolution_accepts_valid_candidate_siblings_independently():
         "arguments": json.dumps({
             "target": "O1", "disposition": "covered",
             "reason": "The assigned implementation was inspected.",
-            "evidence_ids": [evidence_id], "next_actions": [],
+            "evidence_ids": [evidence_id],
             "defect_assessment": {
                 "result": "candidates", "summary": "One concrete defect found.",
                 "candidate_drafts": [valid, invalid],
@@ -3607,7 +3592,7 @@ def test_candidate_draft_survives_rejected_obligation_resolution():
         "arguments": json.dumps({
             "target": "O2", "disposition": "covered",
             "reason": "The tests were allegedly covered.",
-            "evidence_ids": [evidence_id], "next_actions": [],
+            "evidence_ids": [evidence_id],
             "defect_assessment": {
                 "result": "candidates", "summary": "A separate defect was found.",
                 "candidate_drafts": [draft],
@@ -3655,7 +3640,7 @@ def test_followup_defect_lead_survives_memory_and_gets_one_final_synthesis_turn(
         "arguments": json.dumps({
             "target": "O1", "disposition": "covered",
             "reason": "The assigned implementation was inspected.",
-            "evidence_ids": [evidence_id], "next_actions": [],
+            "evidence_ids": [evidence_id],
             "defect_assessment": {
                 "result": "needs_followup",
                 "summary": "The return-state consequence needs one synthesis pass.",
@@ -4068,7 +4053,7 @@ def test_tool_and_checkpoint_group_updates_return_identical_validation_feedback(
         "reason": "The handler behavior was assessed.",
         "assessed_paths": ["backend/a.py"],
         "omitted_paths": ["backend/a.py"],
-        "evidence_ids": [], "next_actions": ["Recheck backend/a.py."],
+        "evidence_ids": [],
     }
     tool_session._execute_calls(({
         "id": "group-update", "name": "propose_obligation_resolution",
@@ -4086,7 +4071,7 @@ def test_tool_and_checkpoint_group_updates_return_identical_validation_feedback(
     checkpoint = checkpoint_session._checkpoint_from_text(json.dumps({
         "unresolved": [], "obligation_updates": [update],
         "candidate_updates": [], "new_candidates": [],
-        "unknowns": [], "proposed_next_actions": [],
+        "unknowns": [],
     }))
 
     assert checkpoint is not None
@@ -4148,7 +4133,6 @@ def test_tool_and_checkpoint_accept_partial_coverage_without_an_investigation():
                 "reason": "The first handler preserves validated identity.",
                 "assessed_paths": ["backend/a.py"], "omitted_paths": [],
                 "evidence_ids": [evidence_id],
-                "next_actions": ["Inspect backend/b.py."],
                 "defect_assessment": {
                     "result": "none_observed",
                     "summary": "No concrete defect observed.",
@@ -4162,7 +4146,6 @@ def test_tool_and_checkpoint_accept_partial_coverage_without_an_investigation():
         "target": "O1", "disposition": "partially_covered",
         "reason": "Both handlers were inspected but a behavioral gap remains.",
         "assessed_paths": ["backend/b.py"], "omitted_paths": [],
-        "next_actions": [],
     }
     tool_session = make_component_group_session(ScriptedGateway([]))
     tool_evidence_id, tool_before = seed_partial(tool_session)
@@ -4186,7 +4169,7 @@ def test_tool_and_checkpoint_accept_partial_coverage_without_an_investigation():
             **update, "evidence_ids": [checkpoint_evidence_id],
         }],
         "candidate_updates": [], "new_candidates": [],
-        "unknowns": [], "proposed_next_actions": [],
+        "unknowns": [],
     }))
 
     assert checkpoint is not None
@@ -4198,7 +4181,6 @@ def test_tool_and_checkpoint_accept_partial_coverage_without_an_investigation():
     ):
         after = session.obligation_assessments.assessment("O1")
         assert after.disposition.value == "partially_covered"
-        assert after.next_actions == ()
         assert after.assessed_paths == ("backend/a.py", "backend/b.py")
         assert after.assessment_version == before.assessment_version + 1
 
@@ -4220,7 +4202,6 @@ def test_partial_group_assessment_survives_checkpoint_compaction_and_reconstruct
             "reason": "The first handler preserves validated request identity.",
             "assessed_paths": ["backend/a.py"], "omitted_paths": [],
             "evidence_ids": [evidence_id],
-            "next_actions": ["Inspect backend/b.py retry behavior."],
             "defect_assessment": {
                 "result": "none_observed", "summary": "No concrete defect observed.",
                 "candidate_drafts": [],
@@ -4378,7 +4359,6 @@ def test_checkpoint_normalizes_safe_obligation_update_aliases_and_defaults():
     assert [item.disposition.value for item in assessments] == ["blocked", "blocked"]
     assert assessments[0].reason == "Needs a consumer trace."
     assert assessments[0].evidence_ids == ()
-    assert assessments[0].next_actions == ()
 
 
 def test_checkpoint_records_precise_rejection_for_invalid_update():
@@ -4387,7 +4367,6 @@ def test_checkpoint_records_precise_rejection_for_invalid_update():
         "unresolved": ["O2"],
         "obligation_updates": [{"target": "O1", "status": "maybe"}],
         "candidate_updates": [], "new_candidates": [], "unknowns": [],
-        "proposed_next_actions": ["Inspect the remaining test obligation."],
     }
 
     assert session._checkpoint_from_text(json.dumps(payload)) is not None
@@ -4441,7 +4420,6 @@ def test_resolution_accepts_owned_full_id_and_stringified_array_arguments():
             "disposition": "covered",
             "reason": "The changed implementation preserves the contract.",
             "evidence_ids": json.dumps([read_result["evidence_id"]]),
-            "next_actions": "[]",
             "defect_assessment": {
                 "result": "none_observed", "summary": "No defect observed.",
                 "candidate_drafts": [],
@@ -4475,7 +4453,6 @@ def test_repeated_identical_obligation_rejection_pauses_instead_of_compacting():
             "disposition": "covered",
             "reason": "The implementation was inspected.",
             "evidence_ids": [],
-            "next_actions": [],
             "defect_assessment": {
                 "result": "none_observed", "summary": "No defect observed.",
                 "candidate_drafts": [],
@@ -4524,7 +4501,7 @@ def test_targeted_read_retains_neutral_evidence_until_resolution_is_accepted():
         "arguments": json.dumps({
             "target": "O1", "disposition": "covered",
             "reason": "The changed implementation preserves the contract.",
-            "evidence_ids": [result["evidence_id"]], "next_actions": [],
+            "evidence_ids": [result["evidence_id"]],
             "defect_assessment": {
                 "result": "none_observed", "summary": "No defect observed.",
                 "candidate_drafts": [],
@@ -4566,7 +4543,7 @@ def test_resolution_can_bind_untargeted_retained_evidence_when_scope_matches():
         "arguments": json.dumps({
             "target": "O1", "disposition": "covered",
             "reason": "The retained implementation matches the assigned scope.",
-            "evidence_ids": [evidence_id], "next_actions": [],
+            "evidence_ids": [evidence_id],
             "defect_assessment": {
                 "result": "none_observed", "summary": "No defect observed.",
                 "candidate_drafts": [],
@@ -4599,7 +4576,7 @@ def test_resolution_does_not_bind_untargeted_evidence_outside_scope():
         "arguments": json.dumps({
             "target": "O1", "disposition": "covered",
             "reason": "Unrelated retained evidence should not prove the implementation.",
-            "evidence_ids": [evidence_id], "next_actions": [],
+            "evidence_ids": [evidence_id],
             "defect_assessment": {
                 "result": "none_observed", "summary": "No defect observed.",
                 "candidate_drafts": [],
@@ -4663,7 +4640,7 @@ def test_checkpoint_obligation_update_uses_same_resolution_validator():
             obligation_updates=[{
                 "target": "O1", "disposition": "covered",
                 "reason": "The changed implementation preserves the contract.",
-                "evidence_ids": [evidence_id], "next_actions": [],
+                "evidence_ids": [evidence_id],
             }],
         ),
     ])
@@ -4696,11 +4673,10 @@ def test_checkpoint_resolution_associates_direct_evidence_and_ignores_supplement
         "obligation_updates": [{
             "target": "O1", "disposition": "covered",
             "reason": "The changed implementation preserves the contract.",
-            "evidence_ids": [direct_id, supplemental_id], "next_actions": [],
+            "evidence_ids": [direct_id, supplemental_id],
         }],
         "candidate_updates": [],
         "new_candidates": [],
-        "proposed_next_actions": ["Inspect the remaining test obligation."],
     }))
 
     assert checkpoint is not None
@@ -4734,7 +4710,7 @@ def test_checkpoint_request_reports_ignored_supplemental_evidence_to_specialist(
         obligation_updates=[{
             "target": "O1", "disposition": "covered",
             "reason": "The changed implementation preserves the contract.",
-            "evidence_ids": [direct_id, supplemental_id], "next_actions": [],
+            "evidence_ids": [direct_id, supplemental_id],
         }],
     )])
 
@@ -4761,10 +4737,10 @@ def test_invalid_checkpoint_obligation_batch_rolls_back_earlier_updates():
         "unresolved": ["OB-tests"],
         "obligation_updates": [{
             "target": "O1", "disposition": "covered", "reason": "Covered.",
-            "evidence_ids": [evidence_id], "next_actions": [],
+            "evidence_ids": [evidence_id],
         }, {
             "target": "O99", "disposition": "blocked", "reason": "Unknown.",
-            "evidence_ids": [], "next_actions": [],
+            "evidence_ids": [],
         }],
     }
 
@@ -4992,7 +4968,6 @@ def test_emergency_checkpoint_recovers_one_exploration_context_error():
             inspected=["0.py", "1.py", "2.py"],
             unresolved=["OB-tests"],
             working_summary="Recovered the accepted exploration state.",
-            proposed_next_actions=["Continue with the remaining test obligation."],
         ),
     ])
     session = make_session(gateway, max_context_tokens=100_000)
@@ -5457,7 +5432,7 @@ def test_finalization_closes_from_valid_checkpoint_without_model_call():
     gateway = ScriptedGateway([
         checkpoint_response(inspected=[], unresolved=[], obligation_updates=[
             {"target": target, "disposition": "blocked", "reason": "Source unavailable",
-             "evidence_ids": [], "next_actions": []} for target in ("O1", "O2")
+             "evidence_ids": []} for target in ("O1", "O2")
         ]),
     ])
     session = make_session(gateway)
@@ -5630,9 +5605,6 @@ def test_checkpoint_retains_bounded_cumulative_working_state():
         invariants_evaluated=[
             "Lifetime budget is not reset by follow-up.",
         ],
-        proposed_next_actions=[
-            "Inspect the recovery authorization test.",
-        ],
     )])
 
     result = make_session(gateway).request_checkpoint("controller-request")
@@ -5660,7 +5632,6 @@ def test_checkpoint_retains_bounded_cumulative_working_state():
     assert result.checkpoint.invariants_evaluated == (
         "Lifetime budget is not reset by follow-up.",
     )
-    assert result.checkpoint.proposed_next_actions == ()
 
 
 def test_cumulative_checkpoint_payload_materializes_omitted_candidates():
@@ -5675,7 +5646,6 @@ def test_cumulative_checkpoint_payload_materializes_omitted_candidates():
         "completed_steps": ["Collected implementation evidence for a.py."],
         "hypotheses": ["The candidate remains reachable."],
         "invariants_evaluated": ["Coverage evidence remains retained."],
-        "proposed_next_actions": ["Inspect the boundary test."],
     })
     gateway = ScriptedGateway([
         tool_call_response("read_file", {"path": "a.py"}),
@@ -5717,7 +5687,6 @@ def test_sparse_checkpoint_preserves_prior_cumulative_working_state():
         completed_steps=["Compared action input and config fallback."],
         hypotheses=["The fallback remains reachable."],
         invariants_evaluated=["Lifetime budget is cumulative."],
-        proposed_next_actions=["Inspect the authorization boundary."],
     )
     sparse_payload = json.loads(checkpoint_response(
         inspected=[], unresolved=["OB-tests"],
@@ -5739,7 +5708,6 @@ def test_sparse_checkpoint_preserves_prior_cumulative_working_state():
     assert second.checkpoint.completed_steps == first.checkpoint.completed_steps
     assert second.checkpoint.hypotheses == first.checkpoint.hypotheses
     assert second.checkpoint.invariants_evaluated == first.checkpoint.invariants_evaluated
-    assert second.checkpoint.proposed_next_actions == first.checkpoint.proposed_next_actions
 
 
 def test_invalid_late_checkpoint_and_recovery_preserve_prior_working_state():
@@ -5751,7 +5719,6 @@ def test_invalid_late_checkpoint_and_recovery_preserve_prior_working_state():
         completed_steps=["Compared action input and config fallback."],
         hypotheses=["The fallback remains reachable."],
         invariants_evaluated=["Lifetime budget is cumulative."],
-        proposed_next_actions=["Inspect the authorization boundary."],
     )
     session = make_session(ScriptedGateway([
         initial,
@@ -5769,7 +5736,6 @@ def test_invalid_late_checkpoint_and_recovery_preserve_prior_working_state():
     assert fallback.checkpoint.completed_steps == first.checkpoint.completed_steps
     assert fallback.checkpoint.hypotheses == first.checkpoint.hypotheses
     assert fallback.checkpoint.invariants_evaluated == first.checkpoint.invariants_evaluated
-    assert fallback.checkpoint.proposed_next_actions == first.checkpoint.proposed_next_actions
     assert "The controller input was validated." in json.dumps(session.conversation.events)
 
 
@@ -5813,9 +5779,6 @@ def test_checkpoint_accepts_new_candidates_separately_from_updates():
                 "candidate_updates": [],
                 "new_candidates": candidate_payload["new_candidates"],
                 "unknowns": ["OB-tests"],
-                "proposed_next_actions": [
-                    "Inspect the remaining behavioral test obligation.",
-                ],
             }),
         }),
     ])
@@ -5849,7 +5812,7 @@ def test_followup_checkpoint_requires_selected_unresolved_outcome():
     for target in session.obligation_assessments.handles():
         session.obligation_assessments.propose(
             target=target, disposition="unresolved", reason="Consumer inspection remains.",
-            evidence_ids=(), next_actions=("Read the consumer.",), evidence=session.evidence_store.snapshot(),
+            evidence_ids=(), evidence=session.evidence_store.snapshot(),
             eligible=lambda record, obligation: True,
         )
     session.apply_coverage_feedback(["OB-tests"])
@@ -5868,7 +5831,7 @@ def test_followup_checkpoint_requires_selected_unresolved_outcome():
         "unresolved": [], "new_candidates": [], "candidate_updates": [],
         "obligation_updates": [{"target": "O2", "disposition": "blocked",
                                 "reason": "Author confirmation is the only remaining action.",
-                                "evidence_ids": [], "next_actions": []}],
+                                "evidence_ids": []}],
         "working_summary": "The tests were checked.", "completed_steps": ["Read the failing tests."],
     }))
     assert recorded is not None
@@ -5888,7 +5851,6 @@ def test_checkpoint_prompt_lists_controller_owned_obligation_state():
             "disposition": "unresolved",
             "reason": "A consumer trace is still required.",
             "evidence_ids": [],
-            "next_actions": ["Trace the changed producer into its consumer."],
             "defect_assessment": {
                 "result": "needs_followup",
                 "summary": "The consumer consequence still needs investigation.",
@@ -5933,9 +5895,6 @@ def test_checkpoint_parser_drops_unadvertised_candidate_findings():
         "candidate_updates": [],
         "new_candidates": [],
         "unknowns": [],
-        "proposed_next_actions": [
-            "Inspect the remaining implementation and test obligations.",
-        ],
     }
 
     checkpoint = session._checkpoint_from_text(json.dumps(payload))
@@ -5951,18 +5910,17 @@ def test_checkpoint_partially_accepts_obligations_and_repairs_only_rejections():
             {
                 "target": "O1", "disposition": "covered",
                 "reason": "Claimed without eligible evidence.",
-                "evidence_ids": [], "next_actions": [],
+                "evidence_ids": [],
             },
             {
                 "target": "O2", "disposition": "blocked",
                 "reason": "The required external fixture is unavailable.",
-                "evidence_ids": [], "next_actions": [],
+                "evidence_ids": [],
             },
         ],
         candidate_updates=[], new_candidates=[], unknowns=[],
         working_summary="The implementation and tests were inspected.",
         completed_steps=["Inspected both assigned paths."],
-        proposed_next_actions=[],
     )
     correction = ModelTurnResult(
         response={}, tool_calls=(), text=json.dumps({
@@ -6020,7 +5978,6 @@ def test_boundary_checkpoint_repairs_only_citations_without_reinvestigation():
     gateway.responses = [
         checkpoint_response(inspected=[], unresolved=[], obligation_updates=[{
             "target": "O1", "disposition": "covered", "reason": reason, "evidence_ids": [bad.id],
-            "next_actions": [],
         }]),
         invalid_response(json.dumps({
             "unresolved": [], "candidate_updates": [], "new_candidates": [],
@@ -6047,7 +6004,7 @@ def test_focused_unresolved_correction_preserves_existing_coverage_and_scope():
         inspected=["a.py"], unresolved=["O2"],
     ).text)
     assert original is not None
-    session.latest_checkpoint = replace(original, proposed_next_actions=())
+    session.latest_checkpoint = replace(original)
     before = session.coverage.snapshot()
     correction = json.dumps({"unresolved": ["O1"], "obligation_updates": [],
                              "candidate_updates": [], "new_candidates": []})
@@ -6062,7 +6019,7 @@ def test_focused_unresolved_correction_preserves_existing_coverage_and_scope():
     session._checkpoint_from_text(json.dumps({
         "unresolved": [], "new_candidates": [], "candidate_updates": [],
         "obligation_updates": [{"target": "O1", "disposition": "blocked",
-                                "reason": "Missing input", "evidence_ids": [], "next_actions": []}],
+                                "reason": "Missing input", "evidence_ids": []}],
     }), require_complete_pending=False, allowed_obligation_targets=set())
     assert session.coverage.snapshot() == before
     assert session.obligation_assessments.assessment("O1").disposition.value == "pending"
@@ -6077,12 +6034,12 @@ def test_checkpoint_repairs_only_obligation_declared_updated_and_unresolved(mode
             {
                 "target": "O1", "disposition": "covered",
                 "reason": "The implementation was inspected.",
-                "evidence_ids": [], "next_actions": [],
+                "evidence_ids": [],
             },
             {
                 "target": "O2", "disposition": "blocked",
                 "reason": "The external fixture is unavailable.",
-                "evidence_ids": [], "next_actions": ["Obtain the fixture."],
+                "evidence_ids": [],
             },
         ],
     )
@@ -6121,12 +6078,11 @@ def test_checkpoint_accepts_valid_unfinished_overlap_without_repair(disposition)
         session, call_id="source", path="backend/a.py", content="request validation",
     )
     session.gateway.responses = [checkpoint_response(
-        inspected=[], unresolved=["O1"], proposed_next_actions=[],
+        inspected=[], unresolved=["O1"],
         obligation_updates=[{
             "target": "O1", "disposition": disposition,
             "reason": "Checked the request entry; consumer still needs inspection.",
             "assessed_paths": ["backend/a.py"], "evidence_ids": [record.id],
-            "next_actions": ["Inspect backend/b.py for request identity propagation."],
         }],
     )]
 
@@ -6165,7 +6121,6 @@ def test_obligation_correction_receipt_distinguishes_new_acceptance_from_retenti
         "target": "O1", "disposition": "partially_covered",
         "reason": "Checked the request entry; consumer still needs inspection.",
         "assessed_paths": ["backend/a.py"], "evidence_ids": [record.id],
-        "next_actions": ["Inspect backend/b.py for request identity propagation."],
     }
     session.latest_checkpoint = session._checkpoint_from_text(checkpoint_response(
         inspected=[], unresolved=[], obligation_updates=[update],
@@ -6198,14 +6153,13 @@ def test_obligation_correction_receipt_distinguishes_new_acceptance_from_retenti
             assert "supported work requires retained evidence" in receipt
 
 
-def test_checkpoint_ignores_legacy_actions_and_still_requires_coverage_evidence():
+def test_checkpoint_requires_coverage_evidence():
     initial = checkpoint_response(
         inspected=[], unresolved=["O2"],
         obligation_updates=[{
             "target": "O1", "disposition": "covered",
             "reason": "The implementation was inspected.",
             "evidence_ids": [],
-            "next_actions": ["Verify the remaining external contract."],
         }],
     )
     correction = ModelTurnResult(
@@ -6255,7 +6209,7 @@ def test_checkpoint_partially_accepts_candidates_and_repairs_only_rejected_draft
         obligation_updates=[{
             "target": "O2", "disposition": "blocked",
             "reason": "The external fixture is unavailable.",
-            "evidence_ids": [], "next_actions": ["Obtain the fixture."],
+            "evidence_ids": [],
         }], candidate_updates=[],
         new_candidates=[base_candidate, rejected_candidate], unknowns=[],
     )
@@ -7039,9 +6993,6 @@ def test_rejected_candidate_update_preserves_and_reports_current_state():
         "unresolved": ["OB-code", "OB-tests"],
         "obligation_updates": [], "candidate_updates": [],
         "new_candidates": [candidate],
-        "proposed_next_actions": [
-            "Inspect the remaining implementation and test obligations.",
-        ],
     }))
     assert established is not None
     session.latest_checkpoint = established
@@ -7563,7 +7514,6 @@ def test_context_pressure_checkpoint_compacts_and_resumes_same_specialist():
     gateway = ScriptedGateway([
         checkpoint_response(
             inspected=["old.py"], unresolved=["OB-tests"],
-            proposed_next_actions=["Inspect the remaining behavioral test."],
         ),
         checkpoint_response(inspected=["old.py"], unresolved=[]),
     ])
@@ -7864,7 +7814,6 @@ def test_later_controller_feedback_does_not_repeat_legacy_checkpoint_actions():
     session = make_session(ScriptedGateway([]))
     session.latest_checkpoint = replace(
         session.latest_checkpoint,
-        proposed_next_actions=("Read an unrelated historical file.",),
     )
 
     session.apply_coverage_feedback(("OB-tests",))
@@ -8530,14 +8479,13 @@ def test_resumed_compacted_checkpoint_does_not_bypass_unrelieved_repair_reserve(
     assert session._checkpoint_pressure_due() is True
 
 
-def test_epoch_compaction_rolls_checkpoint_memory_without_accumulating_old_todos():
+def test_epoch_compaction_rolls_checkpoint_memory():
     gateway = ScriptedGateway([
         invalid_response("first checkpoint failed attempt"),
         checkpoint_response(
             inspected=["first.py"],
             unresolved=["OB-tests"],
             working_summary="first cumulative checkpoint",
-            proposed_next_actions=["obsolete first private todo"],
         ),
         invalid_response("second checkpoint failed attempt"),
         checkpoint_response(
@@ -8545,12 +8493,10 @@ def test_epoch_compaction_rolls_checkpoint_memory_without_accumulating_old_todos
             unresolved=["OB-tests"],
             working_summary="second cumulative checkpoint",
             completed_steps=["First and second grouped checks completed"],
-            proposed_next_actions=["obsolete second private todo"],
         ),
         checkpoint_response(
             inspected=["third.py"], unresolved=["OB-tests"],
             working_summary="third cumulative checkpoint",
-            proposed_next_actions=["current private todo"],
         ),
     ])
     session = make_session(gateway, max_context_tokens=100_000)
@@ -8579,7 +8525,6 @@ def test_epoch_compaction_rolls_checkpoint_memory_without_accumulating_old_todos
     assert "first cumulative checkpoint" in transcript
     assert "first checkpoint failed attempt" not in transcript
     assert "second checkpoint failed attempt" in transcript
-    assert "obsolete first private todo" not in transcript
     assert "Checkpoint reason: second-boundary." in transcript
     assert "second cumulative checkpoint" in transcript
     assert removed_record.id in session._compacted_evidence
@@ -8602,11 +8547,9 @@ def test_epoch_compaction_rolls_checkpoint_memory_without_accumulating_old_todos
     assert "second checkpoint failed attempt" not in transcript
     assert "Checkpoint reason: second-boundary." not in transcript
     assert "previous epoch investigation" not in transcript
-    assert "obsolete second private todo" not in transcript
     assert "second cumulative checkpoint" in transcript
     assert "First and second grouped checks completed" in transcript
     assert "latest epoch investigation" in transcript
-    assert "current private todo" in transcript
     assert sum(bool(event.get("historical_checkpoint")) for event in session.conversation.events) == 1
     assert sum(bool(event.get("epoch_continuation")) for event in session.conversation.events) == 1
     assert len(session._checkpoint_spans) == 1
@@ -8645,7 +8588,7 @@ def test_rolling_checkpoint_keeps_accepted_state_after_raw_updates_are_retired()
     first = checkpoint_response(inspected=[], unresolved=[], obligation_updates=[{
         "target": "O1", "disposition": "partially_covered", "reason": "Checked the first handler.",
         "assessed_paths": ["backend/a.py"], "omitted_paths": ["backend/b.py"],
-        "evidence_ids": [source.id], "next_actions": ["Inspect the second handler."],
+        "evidence_ids": [source.id],
     }])
     gateway.responses = [first] + [
         checkpoint_response(inspected=[], unresolved=[], obligation_updates=[])
@@ -8772,14 +8715,14 @@ def test_emergency_reconstruction_keeps_checkpoint_ledger_and_newest_exchange():
 def test_emergency_reconstruction_preserves_selected_followup_scope(completed):
     session = make_session(ScriptedGateway([
         checkpoint_response(inspected=[], unresolved=["OB-code", "OB-tests"],
-                            proposed_next_actions=["Reinvestigate unrelated code."]),
+                            ),
     ]), max_context_tokens=100_000)
     session.request_checkpoint("controller-request", disposition="pause")
     session.apply_coverage_feedback(["OB-tests"])
     if completed:
         assert session.obligation_assessments.propose(
             target="O2", disposition="blocked", reason="CI provenance is unavailable.",
-            evidence_ids=(), next_actions=(), evidence=session.evidence_store.snapshot(),
+            evidence_ids=(), evidence=session.evidence_store.snapshot(),
             eligible=lambda *_: True,
         ).accepted
 
@@ -8892,7 +8835,7 @@ def test_checkpoint_repair_leaves_final_accounting_turn(rejected_update):
         inspected=[], unresolved=["OB-tests"] if rejected_update else ["OB-code", "OB-tests"],
         obligation_updates=([{
             "target": "O1", "disposition": "covered", "reason": "Checked source",
-            "evidence_ids": [], "next_actions": [],
+            "evidence_ids": [],
         }] if rejected_update else []),
     )
     gateway = ScriptedGateway([
@@ -8900,7 +8843,7 @@ def test_checkpoint_repair_leaves_final_accounting_turn(rejected_update):
         repaired,
         invalid_response(json.dumps({"obligation_updates": [
             {"target": "O1", "disposition": "blocked", "reason": "Source unavailable",
-             "evidence_ids": [], "next_actions": []},
+             "evidence_ids": []},
         ]})),
     ])
     session = make_session(gateway, model_turns=32)
@@ -9004,7 +8947,6 @@ def test_checkpoint_request_includes_compact_schema_contract():
     assert "Use the controller C# handles" in checkpoint_request
     assert "working_summary: <=2000 characters" in checkpoint_request
     assert "completed_steps: <=12 items, <=500 characters/item" in checkpoint_request
-    assert "obligation_updates.next_actions" not in checkpoint_request
     assert "one update per target" in checkpoint_request
     assert "empty update arrays mean no change" in checkpoint_request
     assert "(previous assessed_paths + new assessed_paths) minus explicit omitted_paths" in checkpoint_request
@@ -9051,7 +8993,6 @@ def test_malformed_checkpoint_is_repaired_before_projection():
 def test_unresolved_checkpoint_accepts_no_investigation_or_action_list(legacy_actions):
     checkpoint = checkpoint_response(
         inspected=[], unresolved=["OB-code", "OB-tests"],
-        proposed_next_actions=legacy_actions,
     )
     gateway = ScriptedGateway([checkpoint])
 
@@ -9059,7 +9000,6 @@ def test_unresolved_checkpoint_accepts_no_investigation_or_action_list(legacy_ac
 
     assert not result.degraded
     assert len(gateway.requests) == 1
-    assert result.checkpoint.proposed_next_actions == ()
     assert "proposed_next_actions" not in gateway.requests[0].response_schema["properties"]
 
 
@@ -9611,7 +9551,6 @@ def test_followup_source_reminder_only_suggests_available_external_tools(tools, 
     assert session.obligation_assessments.propose(
         target="O2", disposition="unresolved", reason="Need the documented input behavior.",
         assessed_paths=(), omitted_paths=(), evidence_ids=(),
-        next_actions=("Check the upstream input contract.",),
         evidence=session.evidence_store.snapshot(), eligible=lambda *_: True,
     ).accepted
     assignment = json.loads(session.conversation.events[0]["content"].split("\n", 1)[1])
@@ -9673,7 +9612,7 @@ def test_controller_derived_tool_association_covers_typed_obligation():
             inspected=["a.py"], unresolved=["OB-tests"],
             obligation_updates=[{
                 "target": "O1", "disposition": "covered", "reason": "Verified.",
-                "evidence_ids": [evidence_id], "next_actions": [],
+                "evidence_ids": [evidence_id],
             }],
         ),
     ])
@@ -10409,7 +10348,6 @@ def test_model_cannot_remove_a_deterministic_mandatory_gap():
     result = make_session(gateway).explore()
 
     assert set(result.checkpoint.unknowns) == {"OB-code", "OB-tests"}
-    assert result.checkpoint.proposed_next_actions == ()
 
 
 def test_unscoped_obligation_requires_matching_evidence_category():
@@ -10432,7 +10370,7 @@ def test_unscoped_obligation_requires_matching_evidence_category():
     raw = json.loads(checkpoint.text)
     raw["obligation_updates"] = [{
         "target": "O1", "disposition": "covered", "reason": "Verified.",
-        "evidence_ids": [evidence_id], "next_actions": [],
+        "evidence_ids": [evidence_id],
     }]
     checkpoint = ModelTurnResult(**{**checkpoint.__dict__, "text": json.dumps(raw)})
     gateway = ScriptedGateway([

@@ -12,6 +12,7 @@ from pr_reviewer.specialist_runtime.coverage import derive_obligations
 from pr_reviewer.specialist_runtime.events import EventJournal
 from pr_reviewer.specialist_runtime.evidence import EvidenceStore
 from pr_reviewer.specialist_runtime.policy import parse_review_policy
+from pr_reviewer.specialist_runtime.types import ObligationStatus
 from test_specialist_runtime_controller import _inputs
 from test_specialist_runtime_session import chunk_page, chunk_session, tool_call_response
 
@@ -69,6 +70,16 @@ def test_second_scan_is_scoped_budgeted_once_and_reported(tmp_path):
     assert handoff.coverage_warning == detail
     assert "api" in detail
 
+    target = second.obligation_ids[0]
+    state.unknowns.append({"obligation_id": target, "remaining_question": "Verify generator availability."})
+    state.boundary_evaluations["api"] = SimpleNamespace(outcome="supported")
+    snapshot = SimpleNamespace(obligation_statuses=((target, ObligationStatus.EXHAUSTED),))
+    facts = controller._final_coverage_facts(state, snapshot)["final_coverage_facts"]
+    assert facts["supported_boundaries"] == ("api",)
+    assert facts["remaining_checks"][0]["reason"] == "Verify generator availability."
+    snapshot.obligation_statuses = ((target, ObligationStatus.COVERED),)
+    assert not controller._final_coverage_facts(state, snapshot)["final_coverage_facts"]["remaining_checks"]
+
 
 def test_followup_loop_reopens_only_unclassified_diff_after_negotiation(tmp_path):
     from test_specialist_runtime_controller import _controller, _factory
@@ -88,6 +99,8 @@ def test_followup_loop_reopens_only_unclassified_diff_after_negotiation(tmp_path
                                checkpoint=replace(result.checkpoint, candidate_finding_ids=(),
                                                   obligation_assessments=()))
             session.explore = explore
+            finalize = session.finalize
+            session.finalize = lambda: replace(finalize(), diff_scan={"scanned_paths": ["src/worker.py"]})
         return session
 
     inputs = replace(_inputs(tmp_path), policy=parse_review_policy({
@@ -100,3 +113,6 @@ def test_followup_loop_reopens_only_unclassified_diff_after_negotiation(tmp_path
     assert observed[-1].owned_changed_paths == ("src/worker.py",)
     assert any(e["kind"] == "scan_rediscovery" for e in result.artifact["events"])
     assert result.artifact["coverage"][observed[-1].obligation_ids[0]]["status"] == "covered"
+    row = result.artifact["scan_classification"][observed[0].id]
+    assert row["assessed_without_investigation"] == ("src/worker.py",)
+    assert not row["unclassified"]

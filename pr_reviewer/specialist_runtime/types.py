@@ -202,7 +202,6 @@ class SessionCheckpoint:
     obligation_statuses: tuple[tuple[str, ObligationStatus], ...] = ()
     invariants_evaluated: tuple[str, ...] = ()
     unknowns: tuple[str, ...] = ()
-    proposed_next_actions: tuple[str, ...] = ()
     obligation_assessments: tuple[object, ...] = ()
 
 

@@ -304,8 +304,7 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
     reopened = replace(
         assessments[0], disposition=ObligationDisposition.PARTIALLY_COVERED,
         assessed_paths=("a/endpoint.py", "contract.json"), omitted_paths=("a/types.py",),
-        next_actions=("Check legacy caller normalization again.",),
-        next_actions_consumed=True, assessment_version=2,
+        assessment_version=2,
     )
     state.session_results[("A", "S1")] = SimpleNamespace(checkpoint=SessionCheckpoint("S1", SessionState.CHECKPOINT, obligation_assessments=(reopened, *assessments[1:])))
     controller._evaluate_boundaries(state)
@@ -319,12 +318,12 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
     target = next(row for row in negotiation_context(1)["targets"]
                   if row["handle"].startswith("I"))
     assert "legacy caller never receives" in target["last_conclusion"]
-    assert "a/types.py" in target["next_actions"][0]
-    assert "normalization again" not in target["next_actions"][0]
+    assert "a/types.py" in target["next_action"]
+    assert "normalization again" not in target["next_action"]
 
     assignment = controller._plan(state).assignments[0]
     prior, _ = controller._followup_prior_work(state, assignment, lead)
-    assert prior["missing_question"] == target["next_actions"][0]
+    assert prior["missing_question"] == target["next_action"]
     assert prior["prior_hypothesis_resolution"] == target["last_conclusion"]
     partial = next(item for item in prior["assessments"] if item["obligation_id"] == reopened.obligation_id)
     assert partial["disposition"] == "partially_covered"

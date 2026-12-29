@@ -303,7 +303,6 @@ def test_negotiation_uses_latest_retained_checkpoint_for_target_visibility(
         old,
         disposition=ObligationDisposition.PARTIALLY_COVERED,
         reason="New retained work reopened an unassessed path.",
-        next_actions=("Inspect backend/cast.py.",),
         assessment_version=2,
     )
     for retained_assignment, session_id, assessment in (

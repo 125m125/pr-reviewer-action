@@ -78,6 +78,7 @@ class CoverageReconciliation:
     uncovered_obligation_ids: tuple[str, ...]
     attempted_unresolved_obligation_ids: tuple[str, ...]
     never_covered_obligation_ids: tuple[str, ...]
+    rejected_assessments: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -834,6 +835,7 @@ def reconcile_wave(
     if not isinstance(evidence, EvidenceSnapshot):
         raise TypeError("evidence must be an EvidenceSnapshot")
 
+    rejected = []
     obligation_by_id = {item.id: item for item in ledger.obligations()}
     records = {record.id: record for record in evidence.records}
     (
@@ -948,11 +950,12 @@ def reconcile_wave(
                 proposal = validator.propose(
                     target="O1", disposition=assessment.disposition.value,
                     reason=assessment.reason, evidence_ids=assessment.evidence_ids,
-                    next_actions=assessment.next_actions, assessed_paths=assessment.assessed_paths,
+                    assessed_paths=assessment.assessed_paths,
                     omitted_paths=assessment.omitted_paths, evidence=evidence,
                     eligible=eligible_group_record,
                 )
                 if not proposal.accepted:
+                    rejected.append((checkpoint.session_id, obligation_id, proposal.reason))
                     continue
                 assessment = validator.assessment("O1")
                 if split_group:
@@ -1031,16 +1034,16 @@ def reconcile_wave(
         obligation = obligation_by_id[obligation_id]
         assessed = tuple(sorted({path for part in parts for path in part.assessed_paths}))
         supported_parts = all(part.disposition is ObligationDisposition.COVERED for part in parts)
-        pending_actions = tuple(dict.fromkeys(action for part in parts for action in part.next_actions))
         validator = ObligationAssessmentLedger(session_id="controller-group", obligations=(obligation,), obligation_ids=(obligation_id,))
         proposal = validator.propose(
             target="O1", disposition="covered" if supported_parts else "partially_covered",
             reason="; ".join(part.reason for part in parts),
             evidence_ids=tuple(dict.fromkeys(value for part in parts for value in part.evidence_ids)),
-            next_actions=() if supported_parts else pending_actions,
             assessed_paths=assessed, omitted_paths=tuple(path for path in obligation.scope if path not in assessed),
             evidence=evidence, eligible=_assessment_evidence_satisfies,
         )
+        if not proposal.accepted:
+            rejected.append(("controller-group", obligation_id, proposal.reason))
         reconciled_closures[obligation_id] = (
             ObligationStatus(proposal.disposition.value) if proposal.accepted and proposal.disposition else ObligationStatus.UNRESOLVED
         )
@@ -1070,6 +1073,7 @@ def reconcile_wave(
         uncovered_obligation_ids=uncovered,
         attempted_unresolved_obligation_ids=attempted,
         never_covered_obligation_ids=never_covered,
+        rejected_assessments=tuple(rejected),
     )
 
 

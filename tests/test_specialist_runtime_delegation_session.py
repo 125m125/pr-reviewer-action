@@ -154,7 +154,7 @@ def test_reconstruction_preserves_assessments_accepted_after_checkpoint(withdraw
         "target": "O1", "disposition": "partially_covered",
         "reason": "The first handler preserves validated request identity.",
         "assessed_paths": ["backend/a.py"], "omitted_paths": [],
-        "evidence_ids": [evidence_id], "next_actions": ["Inspect backend/b.py retry behavior."],
+        "evidence_ids": [evidence_id],
         "defect_assessment": {
             "result": "none_observed", "summary": "No concrete defect observed.", "candidate_drafts": [],
         },
@@ -166,7 +166,6 @@ def test_reconstruction_preserves_assessments_accepted_after_checkpoint(withdraw
         proposal.update(
             reason="The first handler still needs its identity assumptions checked.",
             assessed_paths=[], omitted_paths=["backend/a.py"],
-            next_actions=["Recheck backend/a.py identity assumptions."],
         )
     assert session._execute_obligation_tool("new-assessment", "propose_obligation_resolution", proposal)
     accepted = session.obligation_assessments.assessment("O1")
@@ -221,10 +220,10 @@ def test_real_pathless_empty_grep_can_support_boundary_not_affected_only():
     ledger = ObligationAssessmentLedger(session_id="S", obligations=(obligation,), obligation_ids=("B",))
     accepted = ledger.propose(target="O1", disposition="not_applicable",
         reason="Searched ChangedEvent references; no worker usage found in the checks performed.",
-        evidence_ids=(record.id,), next_actions=(), evidence=store.snapshot(), eligible=lambda *_: False)
+        evidence_ids=(record.id,), evidence=store.snapshot(), eligible=lambda *_: False)
     assert accepted.accepted
     assert not ledger.propose(target="O1", disposition="covered", reason="Found compatible worker behavior.",
-        evidence_ids=(record.id,), next_actions=(), evidence=store.snapshot(), eligible=lambda *_: False).accepted
+        evidence_ids=(record.id,), evidence=store.snapshot(), eligible=lambda *_: False).accepted
 
 
 def test_empty_search_requires_bound_successful_untruncated_source():
