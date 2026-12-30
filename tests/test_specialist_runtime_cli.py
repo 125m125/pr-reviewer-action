@@ -1661,6 +1661,21 @@ def test_negotiator_continues_truncated_reasoning_then_forces_json_response(
     assert payloads[1]["response_format"] == {"type": "json_object"}
 
 
+def test_investigation_critic_uses_separate_contract_on_same_gateway(monkeypatch, tmp_path):
+    monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
+    monkeypatch.setenv("AI_MODEL", "local-model")
+    controller = cli.build_controller(cli.CliConfig.from_env(workspace=tmp_path))
+    payloads = []
+    controller.critic.gateway.transport = _successful_transport(payloads)
+    request = _role_request("critic", RunPhase.FINALIZATION)
+    controller.critic.complete(replace(request, context={"unresolved_investigations": [{"investigation_id": "I1"}]}))
+    controller.critic.complete(request)
+    questions, candidates = [p["messages"][0]["content"] for p in payloads]
+    assert cli._ROLE_SYSTEM["investigation_critic"] in questions
+    assert cli._ROLE_SYSTEM["critic"] not in questions
+    assert cli._ROLE_SYSTEM["critic"] in candidates
+
+
 def test_critic_reasoning_only_length_response_is_retained_for_forced_json(
     monkeypatch, tmp_path,
 ):

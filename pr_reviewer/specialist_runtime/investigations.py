@@ -31,6 +31,7 @@ class Investigation:
     disposition: str = ""
     merged_into: str = ""
     scheduler_reason: str = ""
+    anchor: tuple[str, int] | None = None
 
     @property
     def can_consolidate(self) -> bool:
@@ -132,6 +133,7 @@ class InvestigationLedger:
         obligation_ids: tuple[str, ...] = (), evidence_ids: tuple[str, ...] = (),
         source_key: tuple[str, ...] = (), parent_investigation_id: str | None = None,
         boundary_crossings: tuple[BoundaryCrossing, ...] = (),
+        anchor: tuple[str, int] | None = None,
     ) -> Investigation:
         with self._lock:
             if source_key and (existing := self.by_source(source_key)) is not None:
@@ -143,7 +145,7 @@ class InvestigationLedger:
                 investigation_id, 1, owner, question, tuple(dict.fromkeys(affected_paths)), next_action,
                 tuple(dict.fromkeys(supporting_paths)), tuple(dict.fromkeys(obligation_ids)),
                 tuple(dict.fromkeys(evidence_ids)), source_key=source_key,
-                parent_investigation_id=parent_investigation_id,
+                parent_investigation_id=parent_investigation_id, anchor=anchor,
                 boundary_crossings=tuple(dict.fromkeys(boundary_crossings)),
             ))
 
@@ -153,6 +155,7 @@ class InvestigationLedger:
         status: str | None = None, conclusion: str | None = None,
         disposition: str | None = None,
         additional_paths: tuple[str, ...] = (),
+        anchor: tuple[str, int] | None = None,
         boundary_crossings: tuple[BoundaryCrossing, ...] = (),
         supporting_paths: tuple[str, ...] = (),
     ) -> Investigation:
@@ -166,7 +169,7 @@ class InvestigationLedger:
             if status not in {"open", "answered", "blocked", "exhausted"}:
                 raise ValueError("Unknown investigation status")
             updated = replace(
-                current, status=status,
+                current, status=status, anchor=anchor or current.anchor,
                 affected_paths=tuple(dict.fromkeys((*current.affected_paths, *additional_paths))),
                 disposition=current.disposition if disposition is None else disposition,
                 next_action=("" if status == "answered" else
@@ -212,7 +215,7 @@ class InvestigationLedger:
                     return tuple(dict.fromkeys((*getattr(target, field), *getattr(source, field))))
 
                 self._record(replace(
-                    target, revision=target.revision + 1,
+                    target, revision=target.revision + 1, anchor=target.anchor or source.anchor,
                     affected_paths=combined("affected_paths"), supporting_paths=combined("supporting_paths"),
                     evidence_ids=combined("evidence_ids"), obligation_ids=combined("obligation_ids"),
                     boundary_crossings=combined("boundary_crossings"),

@@ -303,6 +303,11 @@ _DEFECT_SYNTHESIS_REPAIR_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_INVESTIGATION_LINE = {
+    "type": "integer", "minimum": 1,
+    "description": "Relevant added line in path (or the sole affected path) for human verification. Omit if uncertain.",
+}
+
 _OBLIGATION_QUESTIONS = {
     "type": "array", "maxItems": 8,
     "description": (
@@ -311,7 +316,10 @@ _OBLIGATION_QUESTIONS = {
     ),
     "items": {
         "type": "object", "additionalProperties": False,
-        "properties": {key: {"type": "string"} for key in ("question", "path", "next_action")},
+        "properties": {
+            **{key: {"type": "string"} for key in ("question", "path", "next_action")},
+            "line": _INVESTIGATION_LINE,
+        },
         "required": ["question", "next_action"],
     },
 }
@@ -560,7 +568,8 @@ _INVESTIGATION_TOOL_SCHEMA: dict[str, Any] = {
             "revision": {"type": "integer"},
             "list_after": {"type": "string"},
             "question": {"type": "string"},
-            "path": {"type": "string", "description": "One affected changed path when opening a question."},
+            "path": {"type": "string", "description": "Affected changed path. On updates, identifies the file for line."},
+            "line": _INVESTIGATION_LINE,
             "affected_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
             "supporting_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
             "targets": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
@@ -860,7 +869,7 @@ _ADVANCE_SCAN_SCHEMA = {
                 "items": {"type": "object", "additionalProperties": False,
                           "required": ["path", "question", "next_action"],
                           "properties": {key: _INVESTIGATION_TOOL_SCHEMA["parameters"]["properties"][key]
-                                         for key in ("path", "question", "next_action", "evidence_ids", "supporting_paths")}},
+                                         for key in ("path", "line", "question", "next_action", "evidence_ids", "supporting_paths")}},
             },
             "triage": {
                 "type": "array", "items": {
@@ -2830,6 +2839,7 @@ class SpecialistSession:
             {
                 "investigation_id": record.investigation_id, "revision": record.revision,
                 "question": record.question[:240], "status": record.status,
+                **({"path": record.anchor[0], "line": record.anchor[1]} if record.anchor else {}),
                 **({"merged_into": record.merged_into} if record.merged_into else {}),
                 **({"scheduler_reason": record.scheduler_reason} if record.scheduler_reason else {}),
                 **({"disposition": record.disposition} if record.disposition else {}),
@@ -4859,7 +4869,7 @@ class SpecialistSession:
         paths = _tool_string_list(update.get("assessed_paths"))
         receipts = []
         for item in entries:
-            if not isinstance(item, Mapping) or set(item) - {"question", "path", "next_action"}:
+            if not isinstance(item, Mapping) or set(item) - {"question", "path", "next_action", "line"}:
                 receipts.append({"accepted": False, "code": "invalid_update",
                                  "reason": "Open with question, path and next_action. Edit existing IDs with update_investigation."})
                 continue

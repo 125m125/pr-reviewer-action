@@ -102,6 +102,7 @@ from .adjudication import (
     build_project_policy_suggestion_notes,
     build_review_handoff,
     build_review_notes,
+    investigation_verification_note,
     build_source_access_request_notes,
     consolidate_candidates,
     normalize_candidate_severity,
@@ -1205,6 +1206,7 @@ class GatewayRoleAdapter:
         max_attempts: int = 2,
         before_attempt: Callable[[int], None] | None = None,
         force_final: Callable[[int], bool] | None = None,
+        system_prompt: str | None = None,
     ) -> object:
         """Continue one bounded structured role without losing private state."""
         if max_attempts <= 0:
@@ -1220,7 +1222,7 @@ class GatewayRoleAdapter:
         )
 
         def fresh_conversation() -> Conversation:
-            value = Conversation(system=self.system_prompt)
+            value = Conversation(system=system_prompt or self.system_prompt)
             value.add_user(serialized_context)
             return value
 
@@ -1882,6 +1884,8 @@ class _RunState:
     admitted_specialist_model_turns: int = 0
     admitted_specialist_tool_calls: int = 0
     retention_verification_requests: tuple[Mapping[str, object], ...] = ()
+    investigation_notes: tuple[ReviewNote, ...] = ()
+    selected_questions: dict[str, str] = field(default_factory=dict)
     coverage_verification_requests: tuple[Mapping[str, object], ...] = ()
     unknowns: list[dict[str, object]] = field(default_factory=list)
     degradations: list[dict[str, str]] = field(default_factory=list)
@@ -2633,6 +2637,7 @@ class ReviewController:
             + len(state.review.verification_requests)
             + len(state.inputs.verification_requests)
             + len(state.retention_verification_requests)
+            + len(state.investigation_notes)
             + source_note_count
             + len(build_project_policy_suggestion_notes(
                 state.project_policy_suggestions, state.inputs.changed_files,
@@ -3372,9 +3377,9 @@ class ReviewController:
         code = "invalid_value"
         ignored: list[str] = []
         warnings = []
-        update_fields = {"investigation_id", "revision", "status", "conclusion", "next_action", "disposition",
+        update_fields = {"investigation_id", "revision", "line", "status", "conclusion", "next_action", "disposition",
                          "evidence_ids", "boundary_crossings", "supporting_paths"}
-        open_fields = {"question", "next_action", "affected_paths", "path", "supporting_paths",
+        open_fields = {"question", "next_action", "affected_paths", "path", "line", "supporting_paths",
                        "targets", "evidence_ids", "boundary_crossings", "status", "conclusion", "disposition"}
 
         def strings(field: str) -> tuple[str, ...]:
@@ -3541,6 +3546,22 @@ class ReviewController:
                                 **({"merged_into": current.merged_into} if current.merged_into else {}),
                                 **({"reason": current.scheduler_reason} if current.scheduler_reason else {})}
 
+                anchor = None
+                if "line" in raw:
+                    # An optional hint must never invalidate a usable question.
+                    paths = tuple(dict.fromkeys((*current.affected_paths, *additional_paths))) if current else affected
+                    path = raw.get("path", paths[0] if len(paths) == 1 else "")
+                    if isinstance(path, str):
+                        path = path.strip().replace("\\", "/").removeprefix("./")
+                    line = raw["line"]
+                    if "path" in ignored:
+                        ignored.remove("path")
+                    if (path in paths and type(line) is int and line > 0
+                            and line in (state.evidence.added_lines or {}).get(path, ())):
+                        anchor = (path, line)
+                    else:
+                        warnings.append("Ignored line. Use a known added line with its affected path or omit line.")
+
                 code, fields = "invalid_crossing", ["boundary_crossings"]
                 crossings = self._investigation_crossings(
                     state, assignment, current.affected_paths if current else affected,
@@ -3560,7 +3581,7 @@ class ReviewController:
                         conclusion=conclusion or None, evidence_ids=evidence_ids,
                         next_action=next_action if "next_action" in raw or disposition else None,
                         disposition=disposition or ("no_defect" if status == "answered" else None),
-                        boundary_crossings=crossings, additional_paths=additional_paths,
+                        boundary_crossings=crossings, additional_paths=additional_paths, anchor=anchor,
                         supporting_paths=supporting,
                     )
                 else:
@@ -3577,7 +3598,7 @@ class ReviewController:
                     record = state.investigations.open(
                         owner, question=question, next_action=next_action, affected_paths=affected,
                         supporting_paths=supporting, obligation_ids=targets, evidence_ids=evidence_ids,
-                        source_key=source_key, boundary_crossings=crossings,
+                        source_key=source_key, boundary_crossings=crossings, anchor=anchor,
                     )
                     if not needs_action or disposition or conclusion:
                         record = state.investigations.update(
@@ -4690,7 +4711,10 @@ class ReviewController:
                 o.id for o in state.obligations if o.evaluator_owned and o.boundary_id == item.boundary_id
             ),
         } for item in state.boundary_evaluations.values()
-            if item.outcome != "supported" and item.missing_fact)
+            if item.outcome != "supported" and item.missing_fact
+            and not (state.investigation_notes
+                     and (lead := state.investigation_leads.get(f"boundary:{item.boundary_id}"))
+                     and lead.investigation_id in state.selected_questions))
 
     def _evaluate_boundaries(
         self, state: _RunState, *, phase: RunPhase = RunPhase.FOLLOWUP,
@@ -7116,6 +7140,141 @@ class ReviewController:
         context["candidates"] = tuple(candidates.values())
         return context["candidates"], {"actions": rows}, revised
 
+    @staticmethod
+    def _unresolved_investigations(state: _RunState, changed: set[str]):
+        addressed = {
+            item.investigation_id for item in (
+                *state.review.accepted, *(request.candidate for request in state.review.verification_requests),
+            ) if item.investigation_id
+        }
+        active_leads = {
+            InvestigationLeadStatus.OPEN, InvestigationLeadStatus.SCHEDULED, InvestigationLeadStatus.BLOCKED,
+        }
+        pending = {}
+        for item in state.investigations.snapshot().investigations:
+            if (item.status not in {"open", "blocked", "exhausted"}
+                    or item.investigation_id in addressed or item.disposition == "no_defect"
+                    or item.source_key[:1] not in {("question",), ("lead",), ("boundary",)}
+                    or not changed.intersection(item.affected_paths)):
+                continue
+            lead_id = item.source_key[1] if item.source_key[0] == "lead" else item.investigation_id
+            lead = state.investigation_leads.get(lead_id)
+            if lead and (lead.kind == "review_thread" or lead.status not in active_leads
+                         or (lead.investigation_id and lead.investigation_id != item.investigation_id)):
+                continue
+            if item.source_key[0] == "boundary" or lead_id.startswith("boundary:"):
+                boundary_id = item.source_key[1] if item.source_key[0] == "boundary" else lead_id[9:]
+                outcome = state.boundary_evaluations.get(boundary_id)
+                if outcome and outcome.outcome == "supported":
+                    continue
+            pending[item.investigation_id] = item
+        return pending
+
+    def _review_open_questions(self, state: _RunState) -> None:
+        """Ask the critic about remaining human checks independently of candidate adjudication."""
+        if self.critic is None:
+            return
+        changed = set(state.inputs.changed_files)
+        obligations = {o.id for o in state.obligations}
+        pending = self._unresolved_investigations(state, changed)
+        if not pending:
+            return
+
+        snapshot = state.evidence.snapshot()
+        records = {r.id: r for r in snapshot.records if r.is_usable_for_coverage}
+        added_lines = _added_diff_lines_by_path(records.values(), snapshot)
+        limit = getattr(self.critic, "max_context_bytes", None) or 160_000
+        # Reserve at least half the remaining time for handoff and remediation.
+        reserve = state.deadline.remaining(now=self.clock()) / 2
+        selected = {}
+        seen = set()
+        fingerprints = {note.fingerprint for note in state.notes}
+        queue = list(reversed(tuple(pending)))
+        batch = 0
+        while queue and state.deadline.remaining(now=self.clock()) > reserve:
+            rows = []
+            existing = [
+                {"file": note.file, "summary": note.markdown[:500]}
+                for note in state.notes
+                if note.kind in {ReviewNoteKind.FINDING, ReviewNoteKind.VERIFICATION_REQUEST}
+            ]
+            existing.extend({"file": note.file, "summary": note.markdown[:500]} for note in selected.values())
+            context = {"unresolved_investigations": rows, "existing_notes": existing}
+            while queue and len(rows) < 20:
+                key = queue[-1]
+                item = pending[key]
+                row = {
+                    "investigation_id": key, "question": item.question[:500], "status": item.status,
+                    "affected_paths": [p for p in item.affected_paths if p in changed],
+                    "conclusion": item.conclusion[:500], "remaining_check": item.next_action[:400],
+                    "evidence": [records[e].content[:400] for e in item.evidence_ids[-2:] if e in records],
+                    **({"anchor": item.anchor} if item.anchor else {}),
+                }
+                rows.append(row)
+                if self._critic_context_bytes(context) > limit:
+                    if len(rows) > 1:
+                        rows.pop()
+                        break
+                    row.pop("evidence")
+                    while existing and self._critic_context_bytes(context) > limit:
+                        existing.pop()
+                    if self._critic_context_bytes(context) > limit:
+                        rows.pop()
+                        state.journal.emit("investigation_critic_skipped", {"id": key, "reason": "context_limit"})
+                queue.pop()
+            if not rows:
+                break
+            batch += 1
+            offered = {row["investigation_id"] for row in rows}
+            try:
+                response = self._model_request(
+                    state, role="critic", request_id=f"critic:investigations:{batch}",
+                    phase=RunPhase.FINALIZATION, component=self.critic, method="adjudicate",
+                    context=context, reserve_sec=reserve,
+                )
+                requests = response.get("requests") if isinstance(response, Mapping) else None
+                if not isinstance(requests, (tuple, list)):
+                    raise ValueError("Expected an array of investigation verification requests")
+            except Exception as exc:
+                state.journal.emit("investigation_critic_failed", {"batch": batch, "reason": _bounded_error(exc)})
+                continue
+            for request in requests:
+                if not isinstance(request, Mapping):
+                    continue
+                key = request.get("investigation_id")
+                if not isinstance(key, str) or key not in offered or key in selected:
+                    continue
+                item = pending[key]
+                paths = [p for p in item.affected_paths if p in changed]
+                path = request.get("file") or (item.anchor[0] if item.anchor else paths[0] if len(paths) == 1 else None)
+                if path not in paths or not all(isinstance(request.get(k), str) for k in ("question", "reason")):
+                    continue
+                question = _verification_question(request["question"], public=True)
+                reason = " ".join(mask_runtime_text(request["reason"], limit=500).split())
+                identity = (path, question.casefold())
+                if not reason or not question.rstrip("? ") or identity in seen:
+                    continue
+                line = None
+                if item.anchor and item.anchor[0] == path and item.anchor[1] in added_lines.get(path, ()):
+                    line = item.anchor[1]
+                note = investigation_verification_note(
+                    question=question, reason=reason, file=path, line=line, original_question=item.question,
+                    obligation_ids=tuple(o for o in item.obligation_ids if o in obligations),
+                    evidence_ids=tuple(e for e in item.evidence_ids if e in records),
+                )
+                if note.fingerprint not in fingerprints:
+                    fingerprints.add(note.fingerprint)
+                    state.selected_questions[key] = question
+                    selected[key] = note
+                    seen.add(identity)
+        state.journal.emit("investigation_critic_completed", {
+            "eligible": len(pending), "batches": batch, "unprocessed": len(queue),
+            "selected": {key: note.fingerprint for key, note in selected.items()},
+        })
+        if state.effective_publishing_mode != "comment":
+            state.investigation_notes = tuple(selected.values())
+            state.notes += state.investigation_notes
+
     def _adjudicate(self, state: _RunState, candidates: tuple[CandidateFinding, ...]) -> None:
         obligation_map = {item.id: item for item in state.obligations}
         if not candidates:
@@ -7833,10 +7992,13 @@ class ReviewController:
             for lead in state.investigation_leads.values()
             if lead.status is InvestigationLeadStatus.BLOCKED
             and lead.kind != "review_thread"
+            and lead.investigation_id not in state.selected_questions
             and lead.summary.strip()
         )[:2]
         human_focus = tuple(dict.fromkeys((
             *(check["question"][:240] for check in self._boundary_checks(state)),
+            *(f"Unverified question: {q}" for q in state.selected_questions.values()
+              if state.effective_publishing_mode == "comment"),
             *unresolved_lead_focus, *human_focus,
         )))[:3]
         tracked_paths = tuple(dict.fromkeys((
@@ -8447,6 +8609,7 @@ class ReviewController:
         except Exception as exc:
             self._degrade(state, "review_notes", _bounded_error(exc))
             state.notes = ()
+        self._review_open_questions(state)
         status = self._review_status(state)
         context = self._handoff_context(state, status)
         # Keep the controller-owned prose as the safe fallback for degraded
@@ -8494,6 +8657,9 @@ class ReviewController:
                     },
                     "prepared_notes": {
                         "count": context.unresolved_thread_count,
+                        "investigation_requests": (
+                            tuple(state.selected_questions.values())[:12] if state.investigation_notes else ()
+                        ),
                         "accepted_findings": [
                             {
                                 "claim": finding.claim[:1200],
@@ -8717,7 +8883,7 @@ class ReviewController:
                         "allowed_github_repositories", ()),
                     policy_file=str(state.inputs.adapter_configuration.get(
                         "review_policy_file", ".github/ai-review-policy.json")),
-                )
+                ) + state.investigation_notes
             except Exception as exc:
                 state.journal.emit("remediation_note_render_failed", {
                     "reason": _bounded_error(exc),

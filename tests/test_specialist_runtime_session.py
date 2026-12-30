@@ -4089,7 +4089,7 @@ def test_obligation_can_open_a_question_with_inferred_target_and_path(checkpoint
         return {"accepted": True, "investigation_id": "I1", "revision": 1}
 
     session.bind_investigation_handler(handle, lambda: ())
-    question = {"question": "Does the real caller accept this?", "next_action": "Read caller"}
+    question = {"question": "Does the real caller accept this?", "next_action": "Read caller", "line": 8}
     update = {
         "target": "O1", "disposition": "unresolved", "reason": "Caller contract is unclear.",
         "assessed_paths": ["a.py"], "omitted_paths": [], "evidence_ids": [],

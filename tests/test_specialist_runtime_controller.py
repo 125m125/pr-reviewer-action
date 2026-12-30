@@ -4272,6 +4272,118 @@ class _InvestigationResumeSession(_ResumeSession):
         return replace(self.last_result, state=SessionState.COMPLETE, report={"summary": "done"})
 
 
+def test_question_batches_retain_prior_requests_and_skip_comment_mode_threads(tmp_path):
+    state = _RunState(_inputs(tmp_path), EventJournal(), RunDeadline(0, 100, PhaseShares()), EvidenceStore())
+    state.effective_publishing_mode = "comment"
+    state.coverage = CoverageLedger(())
+    for i in range(21):
+        state.investigations.open(
+            "A1", question=f"Is caller {i} supported?", next_action="Read caller",
+            affected_paths=("src/worker.py",), source_key=("question", str(i)),
+        )
+    calls = []
+
+    def critic(request):
+        calls.append(request.context)
+        item = request.context["unresolved_investigations"][0]
+        return {"requests": [{"investigation_id": item["investigation_id"], "question": item["question"],
+                              "reason": "The caller contract is unclear."}]}
+
+    controller = _controller(tmp_path, critic=critic)
+    controller._review_open_questions(state)
+    assert [len(call["unresolved_investigations"]) for call in calls] == [20, 1]
+    assert "Is caller 0 supported?" in calls[1]["existing_notes"][0]["summary"]
+    assert not state.notes and not state.investigation_notes
+    assert "Is caller 0 supported?" in controller._handoff_context(state, "complete").human_focus[0]
+
+
+def test_critic_selects_multiple_anchored_questions_without_candidates(tmp_path):
+    from pr_reviewer.github_review_notes import choose_note_anchor
+
+    calls = []
+    receipts = []
+    contexts = []
+
+    class Questions(_InvestigationResumeSession):
+        def _open_questions(self):
+            for question, line in (("Does the minimum version support this flag?", 8),
+                                   ("Can callers supply empty input?", 99),
+                                   ("Was the default preserved?", 8)):
+                if line == 8 and question.startswith("Does"):
+                    receipt = self.open_investigation({
+                        "path": "src/worker.py", "question": question, "next_action": "Read caller",
+                    })
+                    receipts.append(self.open_investigation({
+                        "investigation_id": receipt["investigation_id"], "revision": receipt["revision"],
+                        "path": "src/worker.py", "line": line, "status": "blocked", "conclusion": "Missing contract.",
+                    }))
+                    continue
+                receipts.append(self.open_investigation({
+                    "path": "src/worker.py", "question": question, "line": line,
+                    "status": "answered" if question.startswith("Was") else "blocked",
+                    "conclusion": "The default is unchanged." if question.startswith("Was") else "Missing contract.",
+                }))
+
+    def factory(assignment, lease, snapshot, evidence_store, coverage, obligations, expected_session_id):
+        return Questions(assignment, evidence_store, obligations, expected_session_id)
+
+    def critic(request):
+        calls.append(request)
+        return {"requests": [
+            {"investigation_id": row["investigation_id"], "question": row["question"],
+             "reason": "The public contract could not be established."}
+            for row in request.context["unresolved_investigations"]
+        ]}
+
+    def finalize(request):
+        contexts.append(request.context)
+        return _finalizer(request)
+
+    result = _controller(
+        tmp_path, session_factory=factory, critic=critic, finalizer=finalize,
+        evidence_store=EvidenceStore(added_lines={"src/worker.py": frozenset({8})}),
+    ).run(_inputs(tmp_path))
+    assert len(calls) == 1, (receipts, result.artifact["degradation"])
+    assert calls[0].request_id == "critic:investigations:1"
+    assert [r["investigation_id"] for r in calls[0].context["unresolved_investigations"]] == ["I1", "I2"]
+    assert receipts[1]["accepted"] and "Ignored line" in receipts[1]["warning"]
+    assert result.publishing_ready
+    assert len(result.notes) == 2
+    assert all(n.kind is ReviewNoteKind.VERIFICATION_REQUEST and n.severity is None for n in result.notes)
+    assert len(contexts[0]["prepared_notes"]["investigation_requests"]) == 2
+    diff = "diff --git a/src/worker.py b/src/worker.py\n--- a/src/worker.py\n+++ b/src/worker.py\n@@ -7,0 +8 @@\n+call()\n"
+    anchors = [choose_note_anchor(n, diff, ("src/worker.py",)) for n in result.notes]
+    assert [anchor.line for anchor in anchors] == [8, None]
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_question_critic_is_optional_and_cannot_invent_locations_or_reopen_work(tmp_path, failure):
+    state = _RunState(_inputs(tmp_path), EventJournal(), RunDeadline(0, 100, PhaseShares()), EvidenceStore())
+    state.verdict = "approve"
+    for i, status in enumerate(("open", "exhausted", "answered", "blocked")):
+        record = state.investigations.open(
+            "A1", question=f"Question {i}?", next_action="Read caller",
+            affected_paths=("src/worker.py",), source_key=("question", str(i)),
+        )
+        state.investigations.update("A1", record.investigation_id, record.revision, status=status)
+    state.investigations.consolidate("I1", 1, "Duplicate")
+    calls = []
+
+    def critic(request):
+        calls.append(request.context)
+        if failure:
+            raise TimeoutError("unavailable")
+        row = {"investigation_id": "I2", "file": "src/worker.py",
+               "question": "Can the input be empty?", "reason": "No contract specifies this."}
+        return {"requests": [dict(row, file="other.py"), dict(row, investigation_id="I3"),
+                              dict(row, investigation_id="I99"), row, row, dict(row, investigation_id="I4")]}
+
+    _controller(tmp_path, critic=critic)._review_open_questions(state)
+    assert [item["investigation_id"] for item in calls[0]["unresolved_investigations"]] == ["I2", "I4"]
+    assert len(state.notes) == (0 if failure else 1)
+    assert not state.degradations and state.verdict == "approve"
+
+
 @pytest.mark.parametrize(("scans", "expected_attempts", "degraded"), [
     (("pending", "complete"), 2, False),
     (("pending", "pending"), 2, True),

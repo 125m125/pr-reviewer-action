@@ -54,6 +54,10 @@ Both `finish_scan` and checkpoints accept up to eight pending changes in `invest
 
 Specialists can also open questions inside `propose_obligation_resolution` or a checkpoint's individual `obligation_updates` entries. These nested `investigation_updates` take a `question`, a `next_action`, and an owned changed `path`. The current obligation supplies the target. A single assessed path can supply the path. Nested and top-level entries share the checkpoint's eight-update budget. Edit existing investigations at the top level or through `update_investigation`. Focused coverage corrections cannot create new work.
 
+An investigation can include an optional `line` on its changed `path`, either when opened or in a later update. The reviewer checks that line against the added lines in the PR. An invalid hint leaves the investigation intact. The reviewer can still use a file comment when the correct line is unknown.
+
+At finalization, the critic considers unresolved investigations even when there are no candidate findings. In native review modes it can select distinct, concrete questions for non-blocking verification comments. General coverage limitations remain in the handoff. In comment-only mode, selected questions inform Human focus. Existing high-risk coverage rules still apply. If the critic is unavailable or time runs out, the review retains the investigation records without creating unverified comments automatically.
+
 When a checkpoint contains rejected investigation updates, the specialist gets one focused repair attempt if budget permits. Accepted siblings remain recorded. Failed edits leave the prior investigation state intact, and failed opens create no scheduler work. A brief notice travels with continuation memory. These failures alone do not degrade the review.
 
 The specialist can mark a conclusion as `no_defect`, `suspected_defect`, or `confirmed_defect`. Suspected and confirmed defects stay open for verification and reporting. An admitted candidate linked by `investigation_id` resolves that work. Normal attempt and review budgets still apply.

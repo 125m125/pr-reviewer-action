@@ -2425,6 +2425,23 @@ def _verification_note(
     )
 
 
+def investigation_verification_note(
+    *, question: str, reason: str, file: str, line: int | None,
+    obligation_ids: tuple[str, ...], evidence_ids: tuple[str, ...], original_question: str,
+) -> ReviewNote:
+    """Render a controller-validated investigation, including ones without an obligation."""
+    kind = ReviewNoteKind.VERIFICATION_REQUEST
+    return ReviewNote(
+        kind=kind,
+        fingerprint=_request_fingerprint(kind, original_question, obligation_ids, file),
+        markdown=(
+            "### Verification request\n\n**Question:** " + _quoted(question)
+            + "\n\n**Why human input is needed:** " + _quoted(reason)
+        ),
+        related_obligation_ids=obligation_ids, evidence_ids=evidence_ids, file=file, line=line,
+    )
+
+
 def _mapping_verification(
     value: object,
     *,
