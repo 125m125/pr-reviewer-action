@@ -80,10 +80,11 @@ validation paths.
   Accepted requests join the lead queue; the parent retains substantive work.
   Queued or failed work remains incomplete, and children cannot delegate further.
   Evidence, candidate validation, deadline, and lifetime budgets stay shared.
-- The initial planner model call is removed. The change summarizer and follow-up
-  negotiator remain. The existing `specialist_planner_model`,
+- Configured ownership determines initial assignments. When changed paths fall
+  into the repository remainder, a bounded planner can propose path groups and
+  evidence questions for that scope. The existing `specialist_planner_model`,
   `specialist_planner_max_tokens`, and `specialist_planner_max_context_bytes`
-  still configure the change summarizer, not assignment transformations.
+  configure both the change summarizer and the remainder planner.
 - Web access is controlled by the validated policy's `sources` rules. A changed
   policy or allowlist is not trusted until validation succeeds; an invalid
   policy produces a constrained/degraded result rather than broader access.
@@ -134,7 +135,7 @@ replay and provider capacity have been demonstrated.
 | `specialist_phase_shares` | added | `{"planning":10,"initial":60,"followup":20,"finalization":10}` | Keep the default before tuning from artifacts | The four percentages must total 100 and prevent one phase consuming the run. |
 | `specialist_concurrency` | added | `1` | `1` | Sequential execution is the reproducible baseline; raise only after confirming provider capacity and deterministic replay behavior. |
 | `specialist_max_sessions` | added | `8` | `8` | Bounds initial specialist assignments. |
-| `specialist_max_followup_sessions` | added | `2` | `2` | Bounds reassignment/critic follow-up. |
+| `specialist_max_followup_sessions` | added | `16` | `2` | Bounds exploration follow-ups. Critic verification has two separate slots. |
 | `specialist_max_model_turns_per_session` | added | `64` | `64` | Caps lifetime turns for each logical session, including recovery. |
 | `specialist_max_tool_calls_per_session` | added | `128` | `128` | Allows multi-call evidence turns without exhausting tools before the 64-turn lifetime bound; actual calls remain controller-accounted. |
 | `specialist_max_total_model_turns` | added | `320` | `320` | Bounds total provider turns across all admitted specialists so raising the session cap does not multiply review cost. |
@@ -143,7 +144,7 @@ replay and provider capacity have been demonstrated.
 | `specialist_max_recoveries_per_session` | added | `1` | `1` | Allows one bounded reconstruction without endless retrying. |
 | `specialist_config_file` | deprecated | `.github/ai-review-specialists.json` | Remove after explicit v3 migration | Not a runtime fallback; `review_policy_file` is required. |
 | `specialist_max_initial_passes` | deprecated | `6` | Replace with `specialist_max_sessions: "8"` | Legacy alias, not the current session limit. |
-| `specialist_max_followup_passes` | deprecated | `2` | Replace with `specialist_max_followup_sessions: "2"` | Legacy alias, not the current follow-up limit. |
+| `specialist_max_followup_passes` | deprecated | `16` | Replace with `specialist_max_followup_sessions: "2"` to preserve the old limit | Legacy alias for exploration follow-ups. |
 | `specialist_max_tool_calls_per_pass` | deprecated | `128` | Replace with `specialist_max_tool_calls_per_session: "128"` | Legacy alias; the new limit is lifetime-per-session. |
 | `specialist_tool_mode` | retained | `native_loop` | `native_loop` | Uses durable read-only specialist sessions; `packet` is deprecated. |
 | `specialist_planner_max_tool_calls` | deprecated | `2` | Remove it; use `specialist_max_tool_calls_per_session` for evidence gathering | No initial assignment-planner call runs; this compatibility input is a no-op. |
@@ -166,7 +167,7 @@ replay and provider capacity have been demonstrated.
 | `system_prompt_mode` | changed | `replace` | `append` | Preserves the action-owned specialist protocol and appends repository conventions. |
 | `specialist_stream_watchdog` | retained | `true` | `true` | Stops repeated streamed blocks and permits one compact recovery. |
 | `specialist_max_truncation_continuations` | deprecated | `2` | Remove it | Durable sessions do not issue truncation-continuation turns; they checkpoint and preserve bounded unknowns instead. |
-| `specialist_planner_max_context_bytes` | retained | `60000` | `60000` | Bounds the retained change-summarizer input. The assignment-planner call is removed. |
+| `specialist_planner_max_context_bytes` | retained | `` | `60000` | Optional ceiling for the initial summary and remainder planner. Empty uses the model context budget. |
 | `specialist_packet_max_bytes` | deprecated | `90000` | Remove it | Packet mode has been removed; durable sessions ignore this compatibility input and warn when it is customized. |
 | `publish_review_comment` | retained | `false` | `"true"` when publishing | Enables managed publication for the selected publish mode. |
 | `publish_mode` | changed |  | `review_comment` | The empty default is an omission sentinel: `single` resolves to `comment`; specialist strategies resolve to `review_comment`. An explicit `comment` remains authoritative and stays a sticky comment. |
@@ -241,7 +242,7 @@ Recipe `execution` now distinguishes integrated guidance from independent verifi
 | `coverage_rules` | Retain narrow mandatory triggers and risk tiers. | Important questions stay mandatory, but within owner work. |
 | `exclude` | Keep deliberate path/component/lens/recipe exclusions. | Exclusions suppress review work, not security or publishing guards. |
 | `generated_artifacts` | Keep `source_of_truth`, `generator_config`, `output_paths`. | These describe available generation evidence, not mandatory absent outputs. |
-| Initial planner configuration | No assignment-planner call; planner model/token/context inputs still bound the change summarizer. Remove obsolete planner tool-call tuning. | No redundant planning LLM; no misleading claim that these shared inputs are all inert. |
+| Initial planner configuration | Planner model, token, and context inputs bound the change summarizer and remainder planner. The planner gets bounded excerpts from unowned changes and metadata for known components. | Configured ownership stays deterministic. The remainder planner can propose path groups, evidence questions, and advisory component suggestions. |
 | Session/turn/tool/deadline configuration | Keep existing measured settings initially; evaluator and delegation use these limits too. | No new budget knobs or free child/evaluator allowance. |
 | `sources`, API repository allowlists, verdict and publishing policy | Preserve unchanged unless a separate access/publishing change is intended. | Ownership and hints never grant read or publication authority. |
 
@@ -570,6 +571,13 @@ not need to be repeated in checkpoints.
 | `specialists_evaluate` | Writes the same artifacts but intentionally does not publish a review. |
 
 ## Troubleshooting
+
+The remainder planner's groups must cover every remainder path and fit the
+existing session budget. Relevant fallback checks still cover tests, build and
+configuration changes, caller compatibility, or data migrations when the
+planner cannot propose a plan. Project policy suggestions in detailed review
+notes propose component ownership for a tracked package subtree. Maintainers
+can apply the suggestion in the configured policy file.
 
 Source-access notes include optional, copyable authorization additions for human
 review. Website requests suggest one narrowly scoped `sources` entry in the

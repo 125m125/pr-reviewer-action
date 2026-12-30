@@ -265,18 +265,20 @@ def select_passages(document: NormalizedDocument, *, search_terms: tuple[str, ..
                     check_deadline: Callable[[], None]) -> PassageSelection:
     """Expand actual hits, never using added context as proof of relevance."""
     terms = validate_search_terms(search_terms)
+    folded = tuple(term.casefold() for term in terms or ())
     lines = document.text.splitlines()
     lower, upper = 1, len(lines)
     limitations = []
-    if fragment is not None:
+    if fragment:
         anchor = document.anchors.get(fragment)
         if anchor is None:
-            upper = 0
-            limitations.append("unknown or unsupported anchor")
+            limitations.append("unresolved anchor; searched the downloaded document by literal text")
+            folded_text = document.text.casefold()
+            if not any(term in folded_text for term in folded):
+                folded = (fragment.casefold(),)
         else:
             containing = [s for s in document.sections if s.start <= anchor <= s.end]
             lower, upper = (containing[-1].start, containing[-1].end) if containing else (anchor, len(lines))
-    folded = tuple(term.casefold() for term in terms or ())
     hits, counts, sizes = [], [0], [0]
     for number, line in enumerate(lines, 1):
         check_deadline()
@@ -285,7 +287,7 @@ def select_passages(document: NormalizedDocument, *, search_terms: tuple[str, ..
         sizes.append(sizes[-1] + len(json.dumps(line, ensure_ascii=False).encode("utf-8")) + 2)
         if matched and len(hits) < 256:
             hits.append(number)
-    if not counts[-1] and not limitations:
+    if not counts[-1]:
         limitations.append("no literal matches in downloaded text; not proof of semantic absence")
     if counts[-1] > 256:
         limitations.append("selection considered the first 256 matching lines")

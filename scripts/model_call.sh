@@ -25,6 +25,18 @@ curl_model() {
   local base_url="$1" api_key="$2" api_format="$3" payload_file="$4" output_file="$5"
   local stream="${6:-false}" request_timeout_sec="${7:-300}" connect_timeout_sec="${8:-30}"
 
+  # Match the Python transport: trim pasted keys, reject embedded line breaks,
+  # and avoid duplicating an existing OpenAI bearer scheme.
+  api_key="${api_key#"${api_key%%[![:space:]]*}"}"
+  api_key="${api_key%"${api_key##*[![:space:]]}"}"
+  if [[ "$api_key" == *$'\r'* || "$api_key" == *$'\n'* ]]; then
+    echo "  API key must not contain line breaks" >&2
+    return 2
+  fi
+  if [[ "$api_format" != "anthropic" && "${api_key,,}" =~ ^bearer[[:blank:]]+ ]]; then
+    api_key="${api_key:${#BASH_REMATCH[0]}}"
+  fi
+
   local endpoint
   local auth_header=""
   if [[ "$api_format" == "anthropic" ]]; then

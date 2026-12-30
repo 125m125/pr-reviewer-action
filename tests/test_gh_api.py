@@ -4,6 +4,9 @@
 import os
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
 
 # Ensure the scripts directory is on sys.path.
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
@@ -279,21 +282,6 @@ class TestGhApiPathValidation:
             f"/issues/ prefix should be allowed: {result}"
         )
 
-    def test_allowed_search_prefix_passes(self):
-        """Endpoints starting with /search/ should pass prefix check."""
-        self._setup_env()
-        result = gh_api(
-            "search/code?q=foo",
-            allowed_repos={"misospace/pr-reviewer-action"},
-            current_repo="misospace/pr-reviewer-action",
-        )
-        # Note: search endpoints don't have a repo key, so this will fail on
-        # repo allowlist check, but should pass the prefix check
-        err = result.get("error") or ""
-        assert "prefix not allowed" not in err.lower(), (
-            f"/search/ prefix should be allowed: {result}"
-        )
-
     def test_allowed_releases_prefix_passes(self):
         """Endpoints starting with /releases/ should pass prefix check."""
         self._setup_env()
@@ -305,6 +293,43 @@ class TestGhApiPathValidation:
         assert "prefix not allowed" not in (result.get("error") or "").lower(), (
             f"/releases/ prefix should be allowed: {result}"
         )
+
+
+def test_code_search_routes_to_github_with_a_single_allowed_repo(monkeypatch):
+    from pr_reviewer import platform
+
+    monkeypatch.setenv("PLATFORM", "github")
+    calls = []
+
+    def fetch(path, timeout):
+        calls.append(urlsplit(path))
+        return {"data": {"items": []}}
+
+    monkeypatch.setattr(platform, "_gh_api_github", fetch)
+    endpoint = "search/code?q=repo:dotnet/sdk+%22Microsoft.Extensions.Hosting%22+ImplicitUsings&per_page=5"
+    assert gh_api(endpoint, {"dotnet/sdk"}, "other/repo") == {"data": {"items": []}}
+    assert calls[0].path == "/search/code"
+    assert parse_qs(calls[0].query) == {
+        "q": ['repo:dotnet/sdk "Microsoft.Extensions.Hosting" ImplicitUsings'], "per_page": ["5"],
+    }
+
+
+@pytest.mark.parametrize("query", [
+    "needle",
+    "repo:other/repo+needle",
+    "repo:dotnet/sdk+repo:other/repo+needle",
+    "repo:dotnet/sdk+needle+OR+other",
+    "repo:dotnet/sdk+needle+-repo:other/repo",
+    "repo:dotnet/sdk+needle&q=repo:other/repo+needle",
+    "%22repo:dotnet/sdk%22+needle",
+    "repo:dotnet/sdk+needle+org:other",
+])
+def test_code_search_rejects_queries_that_do_not_stay_in_one_allowed_repo(monkeypatch, query):
+    from pr_reviewer import platform
+
+    monkeypatch.setenv("PLATFORM", "github")
+    monkeypatch.setattr(platform, "_gh_api_github", lambda *args: pytest.fail("search called GitHub"))
+    assert gh_api(f"search/code?q={query}", {"dotnet/sdk"}, "")["error"]
 
 
 if __name__ == "__main__":

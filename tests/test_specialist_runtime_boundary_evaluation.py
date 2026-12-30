@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -8,6 +9,7 @@ from pr_reviewer.specialist_runtime.boundary_evaluation import (
     validate_boundary_evaluation,
 )
 from pr_reviewer.specialist_runtime.evidence import EvidenceProvenance, EvidenceStore
+from pr_reviewer.specialist_runtime.investigations import BoundaryCrossing, InvestigationLedger
 from pr_reviewer.specialist_runtime.obligation_assessment import (
     ObligationAssessment,
     ObligationDisposition,
@@ -49,7 +51,7 @@ def test_unchanged_endpoint_can_use_intact_changed_side_diff(path, truncated, ex
         obligation_ids=(shell.id,), expected_head_sha=HEAD_SHA)
     result = ledger.propose(target="O1", disposition="not_applicable",
         reason="Only the model prompt changes; no shell inputs or defaults are affected.",
-        evidence_ids=(record.id,), next_actions=(), evidence=store.snapshot(), eligible=_assessment_evidence_satisfies)
+        evidence_ids=(record.id,), evidence=store.snapshot(), eligible=_assessment_evidence_satisfies)
     assert result.accepted is expected
     if expected:
         assert ledger.assessment("O1").assessed_paths == ()
@@ -122,7 +124,7 @@ def test_boundary_accepts_unchanged_inspected_runtime_sources_without_changed_co
         ledger = ObligationAssessmentLedger(session_id="session-1", obligations=(obligation,), obligation_ids=(obligation.id,))
         result = ledger.propose(
             target="O1", disposition="covered", reason="Input default and runtime parser preserve the same boolean value.",
-            evidence_ids=(contract.id, endpoint.id), next_actions=(), evidence=store.snapshot(),
+            evidence_ids=(contract.id, endpoint.id), evidence=store.snapshot(),
             eligible=_assessment_evidence_satisfies,
             assessed_paths=("action.yml", endpoint.source_path), omitted_paths=(),
         )
@@ -152,7 +154,7 @@ def test_boundary_covered_rejects_evidence_without_usable_participant_endpoint(p
     ledger = ObligationAssessmentLedger(session_id="session-1", obligations=(obligation,), obligation_ids=(obligation.id,))
     result = ledger.propose(
         target="O1", disposition="covered", reason="Runtime accepts the action input values.",
-        evidence_ids=(record.id,), next_actions=(), evidence=store.snapshot(), eligible=_assessment_evidence_satisfies,
+        evidence_ids=(record.id,), evidence=store.snapshot(), eligible=_assessment_evidence_satisfies,
         assessed_paths=("action.yml",), omitted_paths=(),
     )
     assert not result.accepted
@@ -182,7 +184,7 @@ def test_boundary_supporting_paths_require_exact_cited_sources_and_do_not_cover_
     result = ledger.propose(
         target="O1", disposition="covered", reason="Runtime parsing preserves the action input values.",
         evidence_ids=(contract.id, parser.id) if cite_endpoint else (contract.id,),
-        next_actions=(), evidence=store.snapshot(), eligible=_assessment_evidence_satisfies,
+        evidence=store.snapshot(), eligible=_assessment_evidence_satisfies,
         assessed_paths=assessed, omitted_paths=omitted,
     )
     assert result.accepted is accepted
@@ -207,7 +209,7 @@ def test_boundary_admission_and_evaluator_accept_pathless_negative_search():
     ledger = ObligationAssessmentLedger(session_id="session-1", obligations=(obligation,), obligation_ids=(obligation.id,))
     result = ledger.propose(
         target="O1", disposition="not_applicable", reason="No runtime usage of the removed input remains.",
-        evidence_ids=(lookup.id,), next_actions=(), evidence=store.snapshot(), eligible=_assessment_evidence_satisfies,
+        evidence_ids=(lookup.id,), evidence=store.snapshot(), eligible=_assessment_evidence_satisfies,
     )
     assert result.accepted, result.reason
     context = build_boundary_context(boundary, ledger.assessments(), store.snapshot(), max_bytes=20_000,
@@ -233,7 +235,7 @@ def test_boundary_admission_rejects_wrong_head_endpoint_and_supporting_paths(ass
     )
     result = ledger.propose(
         target="O1", disposition="covered", reason="Runtime parsing matches the input default.",
-        evidence_ids=(source.id,), next_actions=(), evidence=store.snapshot(),
+        evidence_ids=(source.id,), evidence=store.snapshot(),
         eligible=_assessment_evidence_satisfies, assessed_paths=assessed_paths,
     )
     assert not result.accepted
@@ -276,18 +278,68 @@ def _assessment(obligation_id, evidence_id, *, disposition=ObligationDisposition
     )
 
 
-def test_partial_boundary_assessment_does_not_request_source_already_retained():
-    from dataclasses import replace
+def test_boundary_packets_keep_distinct_interactions_and_both_sides_of_a_conflict():
+    store = EvidenceStore()
+    schema = _record(store, path="contracts/message.proto", content="string showId = 1;")
+    producer = _record(store, path="backend/send.py", content="showId = show.database_id")
+    consumer = _record(store, path="worker/read.py", content="load_external(showId)", contradicts=(producer.id,))
+    other = _record(store, path="backend/delete.py", content="deleteId = request.id")
+    ledger = InvestigationLedger(HEAD_SHA)
+    for interaction, owner, evidence in (
+        ("show request ID", "backend", producer),
+        ("show request ID", "worker", consumer),
+        ("delete request ID", "backend", other),
+    ):
+        ledger.open(
+            owner, question=f"Does {interaction} retain identity?", next_action="Inspect caller",
+            affected_paths=(evidence.source_path,), evidence_ids=(evidence.id,),
+            boundary_crossings=(BoundaryCrossing(_boundary().id, interaction, owner),),
+        )
+    args = (
+        _boundary(), (_assessment("backend", producer.id), _assessment("worker", consumer.id)), store.snapshot(),
+    )
+    packet = build_boundary_context(*args, max_bytes=20_000, expected_head_sha=HEAD_SHA,
+                                    investigations=ledger.snapshot().investigations)
+    groups = {item["interaction"]: item for item in packet["interactions"]}
+    assert groups["show request ID"]["participant_evidence_ids"] == {
+        "backend": [producer.id], "worker": [consumer.id],
+    }
+    assert groups["delete request ID"]["missing_participants"] == ["worker"]
+    assert {item["id"] for item in packet["evidence"]} == {schema.id, producer.id, consumer.id, other.id}
+    assert packet["incomplete"]
+    first = ledger.get("I1")
+    ledger.update("backend", "I1", first.revision, status="answered", conclusion="Local path verified.")
+    after = build_boundary_context(*args, max_bytes=20_000, expected_head_sha=HEAD_SHA,
+                                    investigations=ledger.snapshot().investigations)
+    assert after["input_fingerprint"] == packet["input_fingerprint"]
 
+
+def test_shared_contract_read_alone_cannot_prove_both_sides_of_an_interaction():
+    policy = replace(_boundary(), endpoint_paths={"backend": ("contracts/**",), "worker": ("contracts/**",)})
+    store = EvidenceStore()
+    schema = _record(store, path="contracts/message.proto", content="string showId = 1;")
+    ledger = InvestigationLedger(HEAD_SHA)
+    ledger.open(
+        "", question="Do both endpoints use the contract?", next_action="Inspect endpoints",
+        affected_paths=("contracts/message.proto",), evidence_ids=(schema.id,),
+        boundary_crossings=tuple(BoundaryCrossing(policy.id, "show.id", owner) for owner in policy.participants),
+    )
+    context = build_boundary_context(
+        policy, (), store.snapshot(), investigations=ledger.snapshot().investigations,
+        max_bytes=20_000, expected_head_sha=HEAD_SHA,
+    )
+    assert context["incomplete"]
+    assert context["interactions"][0]["missing_participants"] == list(policy.participants)
+    assert context["contract_evidence_ids"] == [schema.id]
+
+
+def test_partial_boundary_assessment_does_not_request_source_already_retained():
     store = EvidenceStore()
     _record(store, path="contracts/message.proto", content="string showId = 1;")
     producer = _record(store, path="backend/Producer.java", content="send(show.id)")
     consumer = _record(store, path="worker/consumer.py", content="load(message.showId)")
-    partial = replace(
-        _assessment("OB-backend", producer.id,
-                    disposition=ObligationDisposition.PARTIALLY_COVERED),
-        next_actions=("Confirm the changed identifier conversion.",),
-    )
+    partial = _assessment("OB-backend", producer.id,
+                          disposition=ObligationDisposition.PARTIALLY_COVERED)
     context = build_boundary_context(
         _boundary(), (partial, _assessment("OB-worker", consumer.id)),
         store.snapshot(), max_bytes=20_000,
@@ -296,7 +348,6 @@ def test_partial_boundary_assessment_does_not_request_source_already_retained():
     assert context["incomplete"] is True
     assert context["participant_evidence_ids"]["backend"] == [producer.id]
     assert "missing usable source evidence for participant backend" not in context["diagnostics"]
-    assert "Confirm the changed identifier conversion." in context["suggested_investigation"]
     assert "assessment" in context["suggested_investigation"]
 
 

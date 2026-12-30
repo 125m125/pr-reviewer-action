@@ -178,6 +178,7 @@ def test_read_pr_diff_uses_bounded_file_scoped_merge_base_argv(
         "--literal-pathspecs",
         "diff",
         "--no-ext-diff",
+        "--no-textconv",
         "--no-color",
         "--find-renames",
         "--unified=20",
@@ -185,6 +186,40 @@ def test_read_pr_diff_uses_bounded_file_scoped_merge_base_argv(
         "--",
         "src/app.py",
     ]
+
+
+def test_read_pr_diff_reads_link_patch_without_following_link(monkeypatch, tmp_path):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    target = tmp_path / "external"
+    target.write_text("never expose this content")
+    try:
+        (root / "link").symlink_to(target)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+
+    class Process:
+        def __init__(self, argv, **kwargs):
+            assert argv[-2:] == ["--", "link"]
+            assert "--no-textconv" in argv and "--literal-pathspecs" in argv
+            self.stdout = io.BytesIO(b"+../external\n")
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr(tool_executors.subprocess, "Popen", Process)
+
+    def diff(path):
+        return tool_executors.execute_tool_request(
+            "read_pr_diff", {"path": path}, str(root), set(), "", (), 12000, 15,
+            base_sha="1" * 40, head_sha="2" * 40,
+            allowed_diff_paths=("link", ".env", "../external"),
+        )
+    assert diff("link")["result"]["patch"] == "+../external\n"
+    assert diff(".env")["result"]["policy_blocked"]
+    assert diff("../external")["status"] == "error"
+    assert diff("external")["status"] == "error"
+    assert tool_executors._resolve_workspace_path("link", root)[0] is None
 
 
 def test_read_pr_diff_can_render_explicit_left_and_right_coordinates(

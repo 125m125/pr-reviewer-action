@@ -6,7 +6,6 @@ import pytest
 
 from pr_reviewer.specialist_runtime.adjudication import (
     AdjudicatedReview,
-    CandidateDisposition,
     ReviewHandoffContext,
     ReviewOrientationTopic,
     adjudicate_candidates,
@@ -14,6 +13,7 @@ from pr_reviewer.specialist_runtime.adjudication import (
     build_review_handoff,
     build_review_notes,
     consolidate_candidates,
+    concise_finding_text,
     project_review_handoff,
 )
 from pr_reviewer.specialist_runtime.evidence import EvidenceStore
@@ -26,6 +26,40 @@ from pr_reviewer.specialist_runtime.types import (
 
 
 CHANGED_FILES = ("src/store.py",)
+
+
+def test_project_policy_suggestions_are_bounded_unanchored_advice():
+    from pr_reviewer.github_review_notes import normalize_note
+
+    notes = build_review_notes(
+        AdjudicatedReview(), EvidenceStore(), obligations={}, changed_files=(
+            "packages/store/src/store.py", "packages/store-old/src/app.py",
+            "components/web/main.py", "components/api/main.py", "components/worker/main.py",
+        ),
+        policy_file=".github/custom-policy.json",
+        project_policy_suggestions=(
+            {"path_prefix": "../packages", "reason": "Not repository relative"},
+            {"path_prefix": "packages/*", "reason": "Only literal directory paths are accepted"},
+            {"path_prefix": "components/we", "reason": "Only descendant paths match"},
+            {"path_prefix": "packages/store", "reason": "Own manifest <script> and token=private"},
+            {"path_prefix": "packages/store", "reason": "Duplicate should be ignored"},
+            {"path_prefix": "components/web", "reason": "Web component"},
+            {"path_prefix": "components/api", "reason": "API component"},
+            {"path_prefix": "components/worker", "reason": "Fourth valid suggestion"},
+        ),
+    )
+    assert len(notes) == 3
+    assert all(note.kind is ReviewNoteKind.PROJECT_POLICY_SUGGESTION for note in notes)
+    assert all(not note.file and not note.severity for note in notes)
+    store = next(note for note in notes if "packages/store/**" in note.markdown)
+    assert ".github/custom-policy.json" in store.markdown
+    assert "Own manifest &lt;script&gt;" in store.markdown
+    assert "token=private" not in store.markdown
+    assert "Duplicate should be ignored" not in store.markdown
+    assert all("components/worker/**" not in note.markdown for note in notes)
+    published = normalize_note(store)
+    assert published.kind is store.kind and published.fingerprint == store.fingerprint
+    assert published.anchor is None and not published.actionable
 
 
 @pytest.mark.parametrize("contradiction", [False, True])
@@ -128,6 +162,52 @@ def _store(*, status: str = "ok") -> tuple[EvidenceStore, str]:
     return store, record.id
 
 
+def test_reader_text_omits_internal_submission_note_without_stripping_code_identifiers():
+    from pr_reviewer.specialist_runtime.adjudication import concise_finding_text
+
+    claim = "Switching loses state (see C1 and I11)."
+    note = " (Same defect as active candidate C1; filed here to link investigation I11 per lead instruction.)"
+    assert concise_finding_text(claim + note) == claim
+
+
+@pytest.mark.parametrize("line,basis,expected", [(44, True, 1), (44, False, 2), (43, True, 2), (60, True, 2)])
+def test_nearby_merge_requires_two_confirmed_anchors_and_critic_proof(line, basis, expected):
+    store = EvidenceStore(added_lines={"src/store.py": frozenset({41, 44, 60})})
+    ids = [store.add_tool_result(
+        session_id=f"session-{i}", tool="read_file", arguments={"path": "src/store.py", "offset": i},
+        result={"status": "ok", "content": f"write_with_retry({i})"}, category="implementation",
+    ).id for i in (1, 2)]
+    source = _candidate("source", claim="An ambiguous response repeats persistence",
+                        location=f"src/store.py:{line}", evidence_ids=(ids[0],))
+    target = _candidate("target", evidence_ids=(ids[1],))
+    merge = {"candidate_id": "source", "action": "merge", "target_id": "target"}
+    if basis:
+        merge["merge_basis"] = {"same_fix": "Deduplicate retried writes by request key.",
+                                "source_evidence_id": ids[0], "target_evidence_id": ids[1]}
+    result = _adjudicate((source, target), {"decisions": [
+        {"candidate_id": "target", "action": "keep"}, merge,
+    ]}, store)
+    assert len(result.accepted) == expected
+
+
+@pytest.mark.parametrize("reason,expected", [("Same function.", 2), ("Replace both break sites in the loop.", 1)])
+def test_distant_same_file_merge_needs_shared_expression_and_specific_fix(reason, expected):
+    store = EvidenceStore(added_lines={"src/store.py": frozenset({41, 410})})
+    ids = [store.add_tool_result(
+        session_id=f"s{i}", tool="read_file", arguments={"path": "src/store.py", "offset": i},
+        result={"status": "ok", "content": f"for item in items: break # {i}"}, category="implementation",
+    ).id for i in (1, 2)]
+    candidates = [_candidate(name, claim=f"{name} uses `break` in `for item in items` and skips later writes",
+                             location=f"src/store.py:{line}", evidence_ids=(eid,))
+                  for name, line, eid in zip(("source", "target"), (410, 41), ids)]
+    result = _adjudicate(candidates, {"decisions": [
+        {"candidate_id": "target", "action": "keep"},
+        {"candidate_id": "source", "action": "merge", "target_id": "target",
+         "merge_basis": {"same_fix": reason, "source_evidence_id": ids[0], "target_evidence_id": ids[1]}},
+    ]}, store)
+    assert len(result.accepted) == expected
+
+
 def test_cross_batch_dedup_can_only_merge_previously_accepted_findings():
     from pr_reviewer.specialist_runtime.adjudication import merge_accepted_findings
 
@@ -146,7 +226,9 @@ def test_cross_batch_dedup_can_only_merge_previously_accepted_findings():
     after = merge_accepted_findings(before, {"actions": [
         {"candidate_id": "C1", "action": "reject"},
         {"candidate_id": "C3", "action": "merge", "target_id": "C1"},
-        {"candidate_id": "C2", "action": "merge", "target_id": "C1"},
+        {"candidate_id": "C2", "action": "merge", "target_id": "C1",
+         "merge_basis": {"same_fix": "Make the retry idempotent.",
+                         "source_evidence_id": evidence_id, "target_evidence_id": evidence_id}},
     ]}, store)
     assert [item.candidate_id for item in after.accepted] == ["C1"]
     assert set(after.accepted[0].contributor_candidate_ids) == {"C1", "C2"}
@@ -241,7 +323,7 @@ def test_cross_file_merge_requires_a_same_fix_and_retained_evidence_on_both_side
         ),
     ),
 )
-def test_controller_root_identity_consolidates_production_shaped_specialist_clusters(
+def test_shared_anchor_leaves_paraphrases_for_critic(
     path,
     anchor_field,
     anchor,
@@ -276,19 +358,40 @@ def test_controller_root_identity_consolidates_production_shaped_specialist_clus
         valid_evidence_ids=("evidence:a", "evidence:b"),
     )
 
-    assert len(result.candidates) == 1
-    assert result.candidates[0].contributor_candidate_ids == (
-        "specialist-a",
-        "specialist-b",
+    assert {item.claim for item in result.candidates} == {first_claim, second_claim}
+    assert len({item.controller_root_fingerprint for item in result.candidates}) == 2
+    assert not result.dispositions
+
+
+@pytest.mark.parametrize("cross_batch", [False, True])
+def test_shared_helper_and_evidence_do_not_collapse_independent_defects(cross_batch):
+    from pr_reviewer.specialist_runtime.adjudication import merge_accepted_findings
+
+    store, eid = _store()
+    candidates = tuple(replace(
+        _candidate(key, location=f"src/store.py:{line}", claim=claim, evidence_ids=(eid,),
+                   causal_chain=f"The retry repeats a write after an ambiguous response. persist_once {cause}."),
+        investigation_id="I8",
+    ) for key, line, claim, cause in (
+        ("C1", 41, "A missing transaction repeats the write", "runs before commit"),
+        ("C2", 48, "An expired retry key repeats the write", "receives an expired key"),
+    ))
+    result = consolidate_candidates(
+        candidates, changed_files=CHANGED_FILES, change_facts={"src/store.py": {"symbols": ("persist_once",)}},
+        obligations=_obligations(), evidence=store,
     )
-    assert result.dispositions == (
-        CandidateDisposition(
-            candidate_id="specialist-b",
-            action="merge",
-            reason="controller-root-identity",
-            target_id="specialist-a",
-        ),
-    )
+    assert len(result.candidates) == 2
+    assert len({c.root_cause_fingerprint for c in result.candidates}) == 2
+    assert not result.dispositions
+    merge = {"candidate_id": "C2", "action": "merge", "target_id": "C1"}
+    review = _adjudicate(result.candidates, [
+        {"candidate_id": "C1", "action": "keep"},
+        {"candidate_id": "C2", "action": "keep"} if cross_batch else merge,
+    ], store)
+    if cross_batch:
+        review = merge_accepted_findings(review, [merge], store)
+    assert {item.line for item in review.accepted} == {41, 48}
+    assert len({item.root_cause_fingerprint for item in review.accepted}) == 2
 
 
 def test_controller_root_merge_retains_precise_location_valid_evidence_obligations_and_severity():
@@ -306,14 +409,14 @@ def test_controller_root_merge_retains_precise_location_valid_evidence_obligatio
     )
     second = _candidate(
         "budget-b",
-        claim="The output-token guard can exceed the remaining model context",
+        claim="validate_budget permits an oversized output allowance",
         location="src/store.py",
         category="budget-validation",
         evidence_ids=("evidence:b",),
         contradicting_ids=("evidence:contradiction", "missing:contradiction"),
         obligation_ids=(contract.id,),
         severity="major",
-        causal_chain="The changed validate_budget contract uses the same incorrect comparison.",
+        causal_chain="validate_budget compares the wrong remaining-token value.",
     )
 
     result = consolidate_candidates(
@@ -371,11 +474,11 @@ def test_controller_root_merge_prefers_evidence_backed_changed_line():
     )
     correct = _candidate(
         "budget-b",
-        claim="The validate_budget output guard can exceed remaining context",
+        claim="validate_budget permits an oversized output allowance",
         location="src/store.py:41",
         category="budget-validation",
         evidence_ids=(evidence_id, diff.id),
-        causal_chain="The changed validate_budget contract uses the wrong comparison.",
+        causal_chain="validate_budget compares the wrong remaining-token value.",
     )
 
     result = consolidate_candidates(
@@ -457,11 +560,11 @@ def test_unsupported_duplicate_cannot_supply_a_more_precise_location():
     )
     unsupported = _candidate(
         "unsupported",
-        claim="The validate_budget output guard can overrun remaining context",
+        claim="validate_budget permits an oversized output allowance",
         location="src/store.py:1",
         category="budget-validation",
         evidence_ids=("missing:evidence",),
-        causal_chain="The changed validate_budget contract uses the same comparison.",
+        causal_chain="validate_budget compares the wrong remaining-token value.",
     )
 
     result = consolidate_candidates(
@@ -501,11 +604,11 @@ def test_obligation_irrelevant_evidence_cannot_promote_merged_severity():
     )
     unsupported_blocker = _candidate(
         "unsupported-blocker",
-        claim="The validate_budget output guard can overrun remaining context",
+        claim="validate_budget permits an oversized output allowance",
         category="budget-validation",
         evidence_ids=(unrelated.id,),
         severity="blocker",
-        causal_chain="The changed validate_budget contract uses the same comparison.",
+        causal_chain="validate_budget compares the wrong remaining-token value.",
     )
 
     result = consolidate_candidates(
@@ -532,12 +635,12 @@ def test_shared_valid_evidence_cannot_launder_location_or_severity():
     )
     hostile_duplicate = _candidate(
         "candidate-b",
-        claim="The validate_budget output guard causes total service failure",
+        claim="validate_budget permits an oversized output allowance",
         location="src/store.py:1",
         category="budget-validation",
         evidence_ids=(evidence_id,),
         severity="blocker",
-        causal_chain="The changed validate_budget contract uses the same comparison.",
+        causal_chain="validate_budget compares the wrong remaining-token value.",
     )
 
     result = consolidate_candidates(
@@ -572,12 +675,12 @@ def test_unique_unrelated_evidence_cannot_unlock_shared_support_donation():
     )
     hostile_duplicate = _candidate(
         "candidate-b",
-        claim="The validate_budget output guard causes total service failure",
+        claim="validate_budget permits an oversized output allowance",
         location="src/store.py:1",
         category="budget-validation",
         evidence_ids=(shared_id, unrelated.id),
         severity="blocker",
-        causal_chain="The changed validate_budget contract uses the same comparison.",
+        causal_chain="validate_budget compares the wrong remaining-token value.",
     )
 
     result = consolidate_candidates(
@@ -653,6 +756,27 @@ def test_fingerprint_normalizes_file_category_claim_and_ignores_line():
     assert first_review.accepted[0].root_cause_fingerprint == second_review.accepted[0].root_cause_fingerprint
     assert first_review.accepted[0].affected_file == "src/store.py"
     assert second_review.accepted[0].line == 99
+
+
+def test_full_diff_overrides_retained_last_page_through_critic_and_publication():
+    store, evidence_id = _store()
+    store.add_tool_result(
+        session_id="session-1", tool="read_pr_diff", arguments={"path": "src/store.py"},
+        result={"status": "ok", "result": {"patch": "@@ -685,0 +686 @@\n+later\n"}},
+        category="implementation", source="src/store.py",
+    )
+    store = EvidenceStore.from_snapshot(replace(
+        store.snapshot(), added_lines={"src/store.py": frozenset({396, 686})},
+    ))
+    for location, expected in (("src/store.py:396", 396), ("src/store.py:397", None),
+                               ("src/store.py", None)):
+        candidate = _candidate(evidence_ids=(evidence_id,), location=location)
+        review = _adjudicate((candidate,), {candidate.candidate_id: "keep"}, store)
+        assert review.accepted[0].line == expected
+        notes = build_review_notes(
+            review, store, "review_comment", obligations=_obligations(), changed_files=CHANGED_FILES,
+        )
+        assert notes[0].line == expected
 
 
 def test_non_exact_candidate_location_stays_general_without_inferred_anchor():
@@ -954,14 +1078,19 @@ def test_merge_cannot_launder_missing_evidence():
 
 @pytest.mark.parametrize("cross_batch", [False, True])
 @pytest.mark.parametrize("confirmed", [False, True])
-def test_critic_can_merge_independent_proofs_at_confirmed_changed_line(cross_batch, confirmed):
+@pytest.mark.parametrize("paged", [False, True])
+def test_critic_can_merge_independent_proofs_at_confirmed_changed_line(cross_batch, confirmed, paged):
     from pr_reviewer.specialist_runtime.adjudication import merge_accepted_findings
 
     store, first = _store()
     second = store.add_tool_result(
-        session_id="session-2", tool="read_file",
+        session_id="session-2", tool="read_pr_diff" if paged else "read_file",
         arguments={"path": "src/store.py", "start_line": 40},
-        result={"status": "ok", "content": "retry repeats write_with_retry()"},
+        result={"status": "ok", "result": {
+            "patch": "+retry repeats write_with_retry()\n",
+            "range": {"offset": 1, "lines": 1, "returned_lines": 1,
+                      "next_offset": 2, "truncated": True, "has_more": True},
+        }} if paged else {"status": "ok", "content": "retry repeats write_with_retry()"},
         category="implementation",
     ).id
     if confirmed:
@@ -982,7 +1111,9 @@ def test_critic_can_merge_independent_proofs_at_confirmed_changed_line(cross_bat
                 root_cause_fingerprint="root-b"),
     )
     keep = {"candidate_id": "C1", "action": "keep"}
-    merge = {"candidate_id": "C2", "action": "merge", "target_id": "C1"}
+    merge = {"candidate_id": "C2", "action": "merge", "target_id": "C1",
+             "merge_basis": {"same_fix": "Deduplicate retried writes by request key.",
+                             "source_evidence_id": second, "target_evidence_id": first}}
     review = _adjudicate(candidates, (keep, {"candidate_id": "C2", "action": "keep"}
                                      if cross_batch else merge), store)
     if cross_batch:
@@ -1301,6 +1432,13 @@ def test_finding_note_renders_validated_exact_remediation_as_suggestion():
     assert note.start_line == 41
 
 
+def test_long_finding_prose_prefers_sentences_then_words_and_marks_omissions():
+    assert concise_finding_text("A short fix.") == "A short fix."
+    assert concise_finding_text("Fix the config. Rearrange the file.", 21) == "Fix the config.…"
+    assert concise_finding_text("Move this setting above the handler", 14) == "Move this…"
+    assert len(concise_finding_text("x" * 1500)) == 1000
+
+
 def test_finding_note_renders_guidance_without_machine_diagnostics():
     store, evidence_id = _store()
     candidate = _candidate(evidence_ids=(evidence_id,))
@@ -1438,6 +1576,33 @@ def test_changed_location_ranges_and_symbols_keep_file_anchor(location):
     assert notes[0].kind is ReviewNoteKind.FINDING
     assert notes[0].file == "src/store.py"
     assert notes[0].line is None
+
+
+@pytest.mark.parametrize("severity", ["major", "blocker"])
+def test_pre_existing_defects_stay_visible_and_do_not_block_by_default(severity):
+    from pr_reviewer.specialist_runtime.controller import _partial_critic_result
+    from pr_reviewer.specialist_runtime.policy import parse_review_policy
+
+    store, evidence_id = _store()
+    candidate = replace(_candidate(evidence_ids=(evidence_id,), severity=severity), change_relationship="introduced")
+    decision = {"candidate_id": candidate.candidate_id, "action": "keep", "change_relationship": "pre_existing"}
+    rows, missing = _partial_critic_result({"actions": [decision]}, (candidate,))
+    assert not missing
+    review = _adjudicate((candidate,), {"actions": rows}, store)
+    assert review.accepted[0].change_relationship == "pre_existing"
+    notes = build_review_notes(review, store, "review_comment", obligations=_obligations(), changed_files=CHANGED_FILES)
+    assert "Pre-existing issue" in notes[0].markdown
+    kwargs = dict(model_verdict="approve", unresolved=(), allow_approve=True, evidence=store,
+                  obligations=_obligations(), changed_files=CHANGED_FILES)
+    assert apply_runtime_verdict_policy(review=review, **kwargs).verdict == "approve"
+    policy = parse_review_policy({"version": 3, "verdict_policy": {"block_pre_existing": True}})
+    assert apply_runtime_verdict_policy(review=review, policy=policy.verdict_policy, **kwargs).verdict == "request_changes"
+    with pytest.raises(ValueError, match="block_pre_existing"):
+        parse_review_policy({"version": 3, "verdict_policy": {"block_pre_existing": "true"}})
+    for relationship in ("exacerbated", "introduced", "uncertain"):
+        changed = replace(candidate, change_relationship=relationship)
+        result = _adjudicate((changed,), {changed.candidate_id: "keep"}, store)
+        assert apply_runtime_verdict_policy(review=result, **kwargs).verdict == "request_changes"
 
 
 def test_runtime_supported_severity_policy_and_approval_gate():

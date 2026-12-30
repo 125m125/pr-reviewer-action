@@ -36,7 +36,7 @@ from pr_reviewer.specialist_runtime.obligation_assessment import (
 )
 from pr_reviewer.specialist_runtime.policy import parse_review_policy
 from pr_reviewer.specialist_runtime.session import SessionResult
-from pr_reviewer.specialist_runtime.scheduler import WaveSnapshot
+from pr_reviewer.specialist_runtime.scheduler import WaveResult, WaveSnapshot
 from pr_reviewer.specialist_runtime.types import (
     BudgetUsage,
     CoverageObligation,
@@ -168,6 +168,7 @@ def test_existing_lead_path_schedules_delegation_with_live_global_lease(tmp_path
         expected_evidence=("backend",), estimated_turns=3,
         reason="Run the queued delegation.", expected_coverage_gain=1,
         lead_ids=(receipt["request_id"],),
+        investigation_id=receipt["investigation_id"], action_revision=1,
     )
 
     scheduled = controller._followup_assignments(state, (action,))
@@ -179,6 +180,59 @@ def test_existing_lead_path_schedules_delegation_with_live_global_lease(tmp_path
     assert 0 < child.tool_call_limit <= state.inputs.config.max_total_tool_calls
     assert state.investigation_leads[receipt["request_id"]].status \
         is InvestigationLeadStatus.SCHEDULED
+
+
+@pytest.mark.parametrize("archive_child", [False, True])
+def test_linked_delegation_keeps_question_id_and_recovers_scope_when_launch_fails(tmp_path, archive_child):
+    controller = _controller(tmp_path)
+    state = _state(tmp_path)
+    paths = state.assignments["backend"].owned_changed_paths
+    evidence = state.evidence.add_tool_result(
+        session_id="session:backend", tool="read_file", arguments={"path": "backend/cast.py"},
+        result={"status": "ok", "content": "Cast can preserve the numeric value."},
+    )
+    work = state.investigations.open(
+        "backend", question="Can cast change the stored value?", next_action="Read cast mapping",
+        affected_paths=("backend/cast.py",),
+    )
+    receipt = controller._admit_delegation_request(state, "backend", "session:backend", {
+        "question": work.question, "changed_paths": list(work.affected_paths),
+        "reason": "The mapping is separable.", "investigation_id": work.investigation_id,
+        "evidence_ids": [evidence.id],
+    })
+    assert receipt["investigation_id"] == work.investigation_id
+    linked = state.investigations.get(work.investigation_id)
+    assert linked.evidence_ids == (evidence.id,)
+    action = NegotiationAction(
+        "new_session", (), ("repository",), 1, "Run child.", 1,
+        lead_ids=(receipt["request_id"],),
+        investigation_id=work.investigation_id, action_revision=linked.revision,
+    )
+    child, = controller._followup_assignments(state, (action,))
+    assert state.investigations.get(work.investigation_id).owner_assignment_id == child.id
+    assert child.investigation_leads[0].evidence_ids == (evidence.id,)
+    controller._complete_investigation_attempts(state, WaveResult(
+        RunPhase.FOLLOWUP, (), (), (), (), (child.id,), (), (),
+    ))
+    assert state.investigations.get(work.investigation_id).owner_assignment_id == child.id
+    assert child.id in state.assignments
+    if archive_child:
+        child_session = state.assignment_sessions.pop(child.id)
+        controller._retain_session_result(state, child.id, child_session, SessionResult(
+            child_session, SessionState.CHECKPOINT, SessionCheckpoint(child_session, SessionState.CHECKPOINT),
+            BudgetUsage(),
+        ))
+        state.quarantined_session_ids.add(child_session)
+        state.preserved_session_ids.add(child_session)
+    controller._settle_investigation_attempts(state, {}, set())
+    recovered = state.investigations.get(work.investigation_id)
+    assert recovered.owner_assignment_id == "backend"
+    assert state.assignments["backend"].owned_changed_paths == paths
+    assert recovered.question == work.question
+    assert (child.id in state.assignments) is archive_child
+    if archive_child:
+        retained = controller._negotiation_state(state, SimpleNamespace(snapshot=state.coverage.snapshot()), 1)
+        assert any(item.assignment_id == child.id for item in retained.session_ownership)
 
 
 def test_reserved_delegation_validates_and_schedules_at_last_followup_slot(
@@ -249,7 +303,6 @@ def test_negotiation_uses_latest_retained_checkpoint_for_target_visibility(
         old,
         disposition=ObligationDisposition.PARTIALLY_COVERED,
         reason="New retained work reopened an unassessed path.",
-        next_actions=("Inspect backend/cast.py.",),
         assessment_version=2,
     )
     for retained_assignment, session_id, assessment in (
@@ -546,6 +599,7 @@ def test_single_worker_parent_gets_queued_receipt_before_child_runs(tmp_path):
     action = NegotiationAction(
         "new_session", (), ("backend",), 1, "Run child.", 1,
         lead_ids=(lead.lead_id,),
+        investigation_id=lead.investigation_id, action_revision=1,
     )
     followups = controller._followup_assignments(state, (action,))
     controller._run_wave(state, followups, RunPhase.FOLLOWUP)
@@ -595,6 +649,7 @@ def test_more_than_two_queued_delegations_can_be_selected(tmp_path):
         action = NegotiationAction(
             "new_session", (), ("backend",), 1, "Run child.", 1,
             lead_ids=(receipt["request_id"],),
+            investigation_id=receipt["investigation_id"], action_revision=1,
         )
         scheduled.extend(controller._followup_assignments(state, (action,)))
 
@@ -698,6 +753,7 @@ def test_boundary_gap_lead_is_sanitized_and_followup_owns_participants(tmp_path)
         expected_evidence=("repository",), estimated_turns=2,
         reason="Resolve boundary evidence.", expected_coverage_gain=1,
         lead_ids=(lead.lead_id,),
+        investigation_id=lead.investigation_id, action_revision=1,
     )
     followups = controller._followup_assignments(state, (action,))
     participant_ids = {

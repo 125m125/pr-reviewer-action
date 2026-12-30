@@ -94,6 +94,27 @@ class TestApiKeyOutOfArgv:
         cap, _ = _call(api_key='odd"key')
         assert 'odd\\"key' in cap.config_content
 
+    @pytest.mark.parametrize("key", [" sk-secret-789\r\n", "Bearer sk-secret-789", "bEaReR\t sk-secret-789"])
+    def test_openai_key_normalized(self, key):
+        cap, _ = _call(api_key=key)
+        assert cap.config_content == 'header = "Authorization: Bearer sk-secret-789"\n'
+
+    def test_anthropic_key_trimmed_without_changing_scheme(self):
+        cap, _ = _call(api_format="anthropic", api_key=" Bearer sk-secret-789\r\n")
+        assert cap.config_content == 'header = "x-api-key: Bearer sk-secret-789"\n'
+
+    def test_whitespace_only_key_is_omitted(self):
+        cap, _ = _call(api_key=" \r\n\t")
+        assert "--config" not in cap.argv
+
+    def test_multiline_key_is_rejected_before_curl(self):
+        with mock.patch.object(transport, "safe_run") as run:
+            with pytest.raises(ValueError, match="API key must not contain line breaks"):
+                transport.run_chat_request(
+                    "http://localhost:11434/v1", "openai", {}, "sk-secret\nheader = injected", 5,
+                )
+        run.assert_not_called()
+
 
 def test_http_error_preserves_status_and_redacted_body():
     completed = types.SimpleNamespace(

@@ -548,7 +548,16 @@ def build_change_facts(
                 "reason": "immutable diff path unavailable",
             })
             continue
-        patch = patch.encode("utf-8")[:_MAX_LOCAL_PATCH_BYTES].decode(
+        # Count only hunk bodies, before the excerpt cap. File headers also start with +/-.
+        first_hunk = re.search(r"^@@ ", patch, re.MULTILINE)
+        start = first_hunk.start() if first_hunk else len(patch)
+        encoded_patch = patch.encode("utf-8")
+        workload = {
+            "diff_bytes": len(encoded_patch),
+            "additions": patch.count("\n+", start),
+            "deletions": patch.count("\n-", start),
+        }
+        patch = encoded_patch[:_MAX_LOCAL_PATCH_BYTES].decode(
             "utf-8", errors="replace",
         )
         facts[path] = _facts_from_patch(
@@ -556,7 +565,7 @@ def build_change_facts(
             local_status.get(path, "modified"),
             patch,
             include_intent=True,
-        )
+        ) | workload
     return {
         "facts": facts,
         "bounded": True,

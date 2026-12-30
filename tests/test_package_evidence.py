@@ -7,12 +7,30 @@ from pr_reviewer.specialist_runtime.package_evidence import NpmPackageAdapter, P
 from pr_reviewer.specialist_runtime.cli import _same_head_check_context
 
 
+@pytest.mark.parametrize("code, message", [
+    ("E404", "exact version unavailable"), ("ETIMEDOUT", "connection failed"),
+    ("E403", "denied access"), ("E500", "registry request failed"),
+])
+def test_npm_failure_categories_do_not_leak_stderr(tmp_path, monkeypatch, code, message):
+    import subprocess
+
+    def fail(argv, **kwargs):
+        kwargs["stderr"].write((code + " sensitive text").encode())
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(ValueError, match=message) as error:
+        NpmPackageAdapter()._invoke(["view"], tmp_path, 1)
+    assert "sensitive" not in str(error.value)
+
+
 def test_npm_lookup_is_field_selective_and_reads_only_requested_text():
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
         for path, body in {
             "package/package.json": '{"name":"@demo/widget","version":"1.2.3","exports":{"huge":"do-not-return"}}',
-            "package/lib/widget.d.ts": "\nexport declare class Widget {}\n",
+            "package/lib/widget.d.ts": "// surface\nexport declare class Widget {}\n",
+            "package/lib/long.js": "x" * 1001 + "\nsecond",
         }.items():
             contents = body.encode()
             info = tarfile.TarInfo(path)
@@ -39,10 +57,30 @@ def test_npm_lookup_is_field_selective_and_reads_only_requested_text():
     def read(operation, **options):
         return lookup.lookup({**request, "operation": operation, **options}, 4096, 3, None)
     assert read("metadata", fields=["name"])["metadata"] == {"name": "@demo/widget"}
+    assert read("metadata")["metadata"] == {"name": "@demo/widget", "version": "1.2.3"}
     assert calls == ["metadata"]
+    assert read("grep", path="lib/widget.d.ts", query="class Widget")["matches"][0]["line"] == 2
     assert read("find", pattern="widget.d.ts")["paths"] == ["lib/widget.d.ts"]
     assert read("grep", pattern="**/*.d.ts", query="class Widget")["matches"][0]["line"] == 2
+    assert read("grep", path="**/*.d.ts", query="class Widget")["matches"][0]["line"] == 2
+    with pytest.raises(ValueError, match="use 'pattern' instead of 'path'"):
+        read("grep", path="lib/*.d.ts", query="class Widget")
+    with pytest.raises(ValueError, match="read an exact returned path"):
+        read("read", path="**/*.d.ts")
+    with pytest.raises(ValueError, match="requires 'pattern'"):
+        read("grep", path="**/../*.d.ts", query="class Widget")
     assert read("read", path="lib/widget.d.ts", start_line=2)["lines"][0]["text"].startswith("export")
+    from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+
+    for path, intact in [("lib/widget.d.ts", True), ("lib/long.js", False)]:
+        page = read("read", path=path, limit=1)
+        assert page["truncated"]
+        record = EvidenceStore().add_tool_result(
+            session_id="s", tool="inspect_dependency", arguments={"path": path, "operation": "read"},
+            result={"status": "ok", "result": page}, category="tool-result",
+        )
+        assert record.truncated
+        assert record.has_intact_excerpt is intact
     assert calls == ["metadata", "archive"]
     with pytest.raises(ValueError):
         read("read", path="../package.json")

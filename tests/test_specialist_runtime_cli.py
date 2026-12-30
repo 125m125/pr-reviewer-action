@@ -26,6 +26,30 @@ from pr_reviewer.specialist_runtime.types import (
 )
 
 
+def test_search_warning_respects_tool_gate_and_recovery(monkeypatch):
+    from types import SimpleNamespace
+    config = SimpleNamespace(search_url="https://example.org/search", allow_private_search_url=False,
+                             environment={"IS_FORK_PR": "true", "REPO": "a/b"})
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(args)
+        raise ConnectionRefusedError("private diagnostic")
+
+    monkeypatch.setattr(cli.SearxngSearchProvider, "search", fail)
+    policy = SimpleNamespace(has_approved_sources=True)
+    assert not cli._search_unavailable(config, policy)
+    assert not calls
+    config.environment["IS_FORK_PR"] = "false"
+    assert cli._search_unavailable(config, policy)
+    result = ReviewResult(artifact={})
+    warned = cli._search_notice(result, True)
+    assert "Search warning" in warned.handoff.markdown
+    assert "private diagnostic" not in warned.handoff.markdown
+    recovered = ReviewResult(artifact={"tool_activity": [{"tool": "web_search", "successful": 1}]})
+    assert cli._search_notice(recovered, True) is recovered
+
+
 def test_historical_collection_uses_action_root_and_immutable_identity(monkeypatch, tmp_path):
     from pr_reviewer.github_review_notes import GhReviewClient
     observed = {}
@@ -101,12 +125,16 @@ def test_controller_role_prompts_do_not_inherit_repository_review_instructions()
         assert "Tools are unavailable" in prompt
 
 
-def test_critic_requests_verification_only_for_one_concrete_missing_fact():
+def test_critic_preserves_concrete_uncertainty_and_requires_merge_basis():
     prompt = cli._ROLE_SYSTEM["critic"]
 
-    assert "plausible concrete defect consequence" in prompt
-    assert "exactly one clearly identified missing fact" in prompt
-    assert "vague or speculative concern" in prompt
+    assert "Prefer request_verification over reject" in prompt
+    assert "ask which fact would confirm or rule out the failure" in prompt
+    assert "verification_question naming the decisive missing fact" in prompt
+    assert "Reject disproved claims and vague speculation" in prompt
+    assert "For every merge include merge_basis" in prompt
+    assert "if unsure, keep the candidates separate" in prompt
+    assert "Report independently fixable defects separately" in cli._SPECIALIST_SYSTEM
 
 
 def test_planner_projection_declares_controller_owned_transform_permissions():
@@ -1200,12 +1228,13 @@ def test_build_controller_uses_openai_gateway_role_models_and_bounded_session(mo
 
     gateway = controller.change_summarizer.gateway
     assert gateway.role_models == {
-        "change_summarizer": "planner", "planner": "planner",
+        "change_summarizer": "planner", "planner": "planner", "remainder_planner": "planner",
         "specialist": "worker", "negotiator": "critic",
         "boundary_evaluator": "critic", "critic": "critic", "thread_matcher": "critic",
         "remediator": "critic", "finalizer": "finalizer",
     }
     assert controller.change_summarizer.gateway is gateway
+    assert controller.remainder_planner.gateway is gateway
     assert controller.remediator.gateway is gateway
     assert controller.thread_matcher.gateway is gateway
     assert controller.thread_matcher.max_tokens == 768
@@ -1397,7 +1426,7 @@ def test_git_changed_files_uses_merge_base_when_target_branch_advances(tmp_path)
         ["git", "checkout", "-q", "-b", "feature"], cwd=tmp_path, check=True,
         capture_output=True, text=True,
     )
-    (tmp_path / "feature.txt").write_text("feature\n", encoding="utf-8")
+    (tmp_path / "feature.txt").write_text("feature\fvalue\n+++ header-like text\n", encoding="utf-8")
     subprocess.run(
         ["git", "add", "feature.txt"], cwd=tmp_path, check=True,
         capture_output=True, text=True,
@@ -1431,6 +1460,17 @@ def test_git_changed_files_uses_merge_base_when_target_branch_advances(tmp_path)
     assert cli._git_changed_files(
         tmp_path, advanced_base_sha, head_sha,
     ) == ("feature.txt",)
+    assert cli._git_added_lines(tmp_path, advanced_base_sha, head_sha) == {"feature.txt": {1, 2}}
+
+
+def test_summary_projection_samples_across_directories_and_preserves_input():
+    paths = [f"pkg/a/{i}" for i in range(200)] + ["pkg/b/file"]
+    context = {"changed_files": paths, "change_facts": {"facts": {p: {"symbols": ["x"*500]} for p in paths}}}
+    assert cli._summary_context(context, 300000) is context
+    projected = cli._summary_context(context, 4000)
+    assert 0 < projected["omitted_paths"] < len(paths)
+    assert "pkg/b/file" in projected["changed_files"]
+    assert len(context["change_facts"]["facts"]) == len(paths)
 
 
 def test_change_summarizer_context_limit_stops_oversized_request_before_transport(
@@ -1487,14 +1527,17 @@ def _successful_transport(captured):
     return transport
 
 
+@pytest.mark.parametrize("no_reasoning_effort", [None, "off"])
 def test_change_summarizer_continues_truncated_reasoning_then_forces_json_response(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, no_reasoning_effort,
 ):
     monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("AI_MODEL", "local-model")
     monkeypatch.setenv("AI_RESPONSE_FORMAT", "json_schema")
     monkeypatch.setenv("AI_REASONING_EFFORT", "high")
     monkeypatch.setenv("SPECIALIST_PLANNER_MAX_TOKENS", "8192")
+    if no_reasoning_effort is not None:
+        monkeypatch.setenv("AI_NO_REASONING_EFFORT", no_reasoning_effort)
     controller = cli.build_controller(cli.CliConfig.from_env(workspace=tmp_path))
     payloads = []
     responses = iter((
@@ -1562,7 +1605,8 @@ def test_change_summarizer_continues_truncated_reasoning_then_forces_json_respon
         }
         for message in payloads[2]["messages"]
     )
-    assert payloads[2]["reasoning_effort"] == "none"
+    assert payloads[0]["reasoning_effort"] == "high"
+    assert payloads[2]["reasoning_effort"] == (no_reasoning_effort or "none")
     assert payloads[2]["response_format"] == {"type": "json_object"}
 
 
@@ -1615,6 +1659,21 @@ def test_negotiator_continues_truncated_reasoning_then_forces_json_response(
     )
     assert payloads[1]["reasoning_effort"] == "none"
     assert payloads[1]["response_format"] == {"type": "json_object"}
+
+
+def test_investigation_critic_uses_separate_contract_on_same_gateway(monkeypatch, tmp_path):
+    monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
+    monkeypatch.setenv("AI_MODEL", "local-model")
+    controller = cli.build_controller(cli.CliConfig.from_env(workspace=tmp_path))
+    payloads = []
+    controller.critic.gateway.transport = _successful_transport(payloads)
+    request = _role_request("critic", RunPhase.FINALIZATION)
+    controller.critic.complete(replace(request, context={"unresolved_investigations": [{"investigation_id": "I1"}]}))
+    controller.critic.complete(request)
+    questions, candidates = [p["messages"][0]["content"] for p in payloads]
+    assert cli._ROLE_SYSTEM["investigation_critic"] in questions
+    assert cli._ROLE_SYSTEM["critic"] not in questions
+    assert cli._ROLE_SYSTEM["critic"] in candidates
 
 
 def test_critic_reasoning_only_length_response_is_retained_for_forced_json(
@@ -1732,11 +1791,14 @@ def test_change_summarizer_repair_keeps_reasoning_and_partial_content(
     assert payloads[1]["reasoning_effort"] == "none"
 
 
+@pytest.mark.parametrize("no_reasoning_effort", [None, "off"])
 def test_finalizer_continues_length_response_even_when_interim_text_is_empty(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, no_reasoning_effort,
 ):
     monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("AI_MODEL", "local-model")
+    if no_reasoning_effort is not None:
+        monkeypatch.setenv("AI_NO_REASONING_EFFORT", no_reasoning_effort)
     controller = cli.build_controller(cli.CliConfig.from_env(workspace=tmp_path))
     payloads = []
     responses = iter((
@@ -1768,7 +1830,7 @@ def test_finalizer_continues_length_response_even_when_interim_text_is_empty(
         _role_request("finalizer", RunPhase.FINALIZATION)
     ) == {"recommendation": "Review the boundary."}
     assert len(payloads) == 2
-    assert payloads[1]["reasoning_effort"] == "none"
+    assert payloads[1]["reasoning_effort"] == (no_reasoning_effort or "none")
 
 
 def test_finalizer_continues_reasoning_only_response_even_when_provider_says_stop(
@@ -2069,6 +2131,36 @@ def test_default_lm_studio_requests_use_role_and_session_protocols_not_legacy_ve
     }
 
 
+def test_specialist_structured_payload_uses_configured_no_reasoning_effort(monkeypatch, tmp_path):
+    from pr_reviewer.specialist_runtime.assignments import Assignment
+    from pr_reviewer.specialist_runtime.coverage import CoverageLedger
+    from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+
+    config = cli.CliConfig.from_env({
+        "AI_BASE_URL": "http://localhost:8080/v1", "AI_MODEL": "qwen4",
+        "AI_REASONING_EFFORT": "high", "AI_NO_REASONING_EFFORT": "off",
+    }, workspace=tmp_path)
+    controller = cli.build_controller(config)
+    session = controller._cli_session_factory(
+        Assignment(
+            id="a", title="A", objective="Review", obligation_ids=(), recipe_ids=(),
+            lenses=(), seed_paths=(), boundary_paths=(), expected_evidence=(),
+            estimated_turns=1, priority="normal",
+        ),
+        SessionLease(RunPhase.INITIAL, 10**20), None, EvidenceStore(), CoverageLedger(()),
+        (), "session:test:g0",
+    )
+    gateway = controller.change_summarizer.gateway
+    payloads = []
+    gateway.transport = _successful_transport(payloads)
+    for tools, budget in ((True, None), (False, None), (False, 256)):
+        gateway.complete(session._renderable_request(
+            tools_enabled=tools, schema=None, max_tokens=512, thinking_budget_tokens=budget,
+        ))
+
+    assert [payload["reasoning_effort"] for payload in payloads] == ["high", "off", "high"]
+
+
 def test_json_schema_mode_uses_json_object_for_each_controller_role(monkeypatch, tmp_path):
     monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("AI_MODEL", "local-model")
@@ -2089,6 +2181,53 @@ def test_json_schema_mode_uses_json_object_for_each_controller_role(monkeypatch,
     assert len(captured) == len(roles)
     for payload in captured:
         assert payload["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.parametrize(("role", "phase"), [
+    ("change_summarizer", RunPhase.PLANNING),
+    ("negotiator", RunPhase.FOLLOWUP),
+    ("finalizer", RunPhase.FINALIZATION),
+])
+@pytest.mark.parametrize(("enable_thinking", "no_effort", "expected"), [
+    (False, "off", "off"),
+    (False, None, "none"),
+    (True, "off", "high"),
+])
+def test_controller_template_thinking_setting_agrees_with_effort_after_fallback(
+    tmp_path, role, phase, enable_thinking, no_effort, expected,
+):
+    from pr_reviewer.transport import ModelRequestError
+
+    env = {
+        "AI_BASE_URL": "http://localhost:8081/v1",
+        "AI_MODEL": "qwen4",
+        "AI_RESPONSE_FORMAT": "json_schema",
+        "AI_REASONING_EFFORT": "high",
+        "SPECIALIST_STRUCTURED_CHAT_TEMPLATE_KWARGS": json.dumps({
+            "enable_thinking": enable_thinking,
+        }),
+    }
+    if no_effort is not None:
+        env["AI_NO_REASONING_EFFORT"] = no_effort
+    controller = cli.build_controller(cli.CliConfig.from_env(env, workspace=tmp_path))
+    adapter = getattr(controller, role)
+    payloads = []
+    successful = _successful_transport(payloads)
+
+    def transport(*args, **kwargs):
+        if not payloads:
+            payloads.append(args[2])
+            raise ModelRequestError("unsupported response format", status=400)
+        return successful(*args, **kwargs)
+
+    adapter.gateway.transport = transport
+    assert adapter.complete(_role_request(role, phase)) == {}
+    structured, fallback = payloads
+    assert structured["response_format"] == {"type": "json_object"}
+    assert "response_format" not in fallback
+    for payload in payloads:
+        assert payload["chat_template_kwargs"]["enable_thinking"] is enable_thinking
+        assert payload["reasoning_effort"] == expected
 
 
 def test_handoff_summarizer_prompt_limits_prose_to_controller_facts(
@@ -2144,7 +2283,7 @@ def test_dependency_tool_advertises_installed_backends_unless_disabled(
     controller = cli.build_controller(cli.CliConfig.from_env(workspace=workspace))
     assignment = Assignment(
         id="dependencies", title="Dependencies", objective="Review the dependency changes",
-        obligation_ids=(), recipe_ids=(), lenses=(), seed_paths=(), boundary_paths=(),
+        obligation_ids=(), recipe_ids=(), lenses=(), seed_paths=("ui/package.json",), boundary_paths=(),
         expected_evidence=(), estimated_turns=1, priority="normal",
     )
     session = controller._cli_session_factory(
@@ -2156,6 +2295,71 @@ def test_dependency_tool_advertises_installed_backends_unless_disabled(
     assert (tool is not None) == advertised
     if tool:
         assert tool["parameters"]["properties"]["ecosystem"]["enum"] == ["npm"]
+        grep = {"ecosystem": "npm", "package": "example", "version": "1.0.0", "operation": "grep"}
+        for overrides, hint in (
+            ({"package": "github.com/cli/go-gh/v2"}, "'package'"),
+            ({"version": "v1.0.0"}, "'version'"),
+            ({"operation": "metadata", "fields": []}, "'fields'"),
+            ({"query": "example"}, "'pattern'"),
+            ({"pattern": "**/*.js"}, "'query'"),
+        ):
+            result = session.execute_tool("inspect_dependency", {**grep, **overrides})
+            assert result["status"] == "error"
+            assert hint in result["error"]
+    users = [event["content"] for event in session.conversation.events if event["kind"] == "user"]
+    assert len(users) == 1
+    assignment_payload = json.loads(users[0].split("\n", 1)[1])
+    assert ("dependency_evidence_hint" in assignment_payload) == advertised
+
+
+@pytest.mark.parametrize("assigned_path, changed_paths, tracked_manifests, expect_hint", [
+    ("ui/package.json", ("ui/package.json",), (), True),
+    ("ui/src/runtime.ts", ("ui/pnpm-lock.yaml", "ui/src/runtime.ts"), ("ui/package.json",), True),
+    ("ui/src/runtime.ts", ("ui/src/runtime.ts",), ("ui/package.json",), False),
+    ("ui/src/runtime.ts", ("other/pnpm-lock.yaml", "ui/src/runtime.ts"), ("ui/package.json",), False),
+    ("ui/src/runtime.ts", ("pnpm-lock.yaml", "ui/src/runtime.ts"), ("ui/package.json",), False),
+    ("java/src/runtime.js", ("pnpm-lock.yaml", "java/src/runtime.js"), ("java/pom.xml",), False),
+    ("pom.xml", ("pom.xml", "ui/pnpm-lock.yaml"), ("ui/package.json",), False),
+    ("ui/docs/README.md", ("ui/pnpm-lock.yaml", "ui/docs/README.md"), ("ui/package.json",), False),
+])
+def test_dependency_hint_is_scoped_to_the_assignment_and_keeps_ci_context(
+    monkeypatch, tmp_path, assigned_path, changed_paths, tracked_manifests, expect_hint,
+):
+    from pr_reviewer.specialist_runtime.assignments import Assignment
+    from pr_reviewer.specialist_runtime.coverage import CoverageLedger
+    from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+
+    monkeypatch.setenv("AI_BASE_URL", "http://localhost:1234/v1")
+    monkeypatch.setenv("AI_MODEL", "local-model")
+    monkeypatch.setenv("IS_FORK_PR", "false")
+    monkeypatch.setenv("SPECIALIST_DEPENDENCY_LOOKUP", "true")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(tmp_path / "npm"))
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    controller = cli.build_controller(cli.CliConfig.from_env(workspace=workspace))
+    factory = controller._cli_session_factory
+    factory.pr_changed_files = changed_paths
+    factory.tracked_manifests = tracked_manifests
+    factory.ci_check_context = "Same-head CI context"
+    assignment = Assignment(
+        id="one-component", title="Review one component", objective="Assess the changed behavior",
+        obligation_ids=(), recipe_ids=(), lenses=(), seed_paths=(assigned_path,), boundary_paths=(),
+        expected_evidence=(), estimated_turns=1, priority="normal",
+    )
+    session = factory(
+        assignment, SessionLease(RunPhase.INITIAL, 10**20), None,
+        EvidenceStore(), CoverageLedger(()), (), "session:test:g0",
+    )
+
+    users = [event["content"] for event in session.conversation.events if event["kind"] == "user"]
+    assert users[1:] == ["Same-head CI context"]
+    payload = json.loads(users[0].split("\n", 1)[1])
+    hint = payload.get("dependency_evidence_hint", "")
+    assert bool(hint) == expect_hint
+    if expect_hint:
+        assert "may use inspect_dependency" in hint
+        assert "exact resolved version" in hint
+        assert "npm" not in hint
 
 
 def test_specialist_prompt_requires_exact_honest_changed_locations(
@@ -2183,6 +2387,8 @@ def test_specialist_prompt_requires_exact_honest_changed_locations(
 
     assert "exact changed repository path or `path:line`" in prompt
     assert "omit the line rather than inferring" in prompt
+    assert "even when intent or real-world reachability is uncertain" in prompt
+    assert "precise missing fact in the candidate itself" in prompt
 
 
 def test_specialist_prompt_requires_authoritative_external_contract_evidence(
@@ -2672,7 +2878,37 @@ def test_automatic_policy_change_uses_base_head_non_widening_policy(
     assert "non-widening" in " ".join(workspace.inputs.configuration_warnings)
 
 
-def test_manual_rereview_authorizes_validated_head_policy(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("environment", "allowed"), [
+    ({"PR_REVIEWER_LOCAL_COMPETITION": "true"}, True),
+    ({"GITHUB_EVENT_NAME": "pull_request", "PR_REVIEWER_LOCAL_COMPETITION": "true"}, False),
+    ({"GITHUB_ACTIONS": "true", "PR_REVIEWER_LOCAL_COMPETITION": "true"}, False),
+])
+def test_head_only_policy_source_requires_arena_or_hosted_authorization(
+    monkeypatch, tmp_path, environment, allowed,
+):
+    policy_path = tmp_path / "arena-policy.json"
+    policy_path.write_text(json.dumps({
+        "version": 3,
+        "sources": [{"host": "developer.themoviedb.org", "path_prefixes": ["/reference"]}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout=b'{"version":3,"sources":[]}',
+    ))
+    config = cli.CliConfig.from_env({
+        "REVIEW_POLICY_FILE": "arena-policy.json", **environment,
+    }, workspace=tmp_path)
+
+    decision, degraded, _ = cli._authorized_policy(config, base_sha="a" * 40)
+
+    assert decision.authorized is allowed
+    assert degraded is not allowed
+    assert [source.host for source in decision.policy.sources] == (
+        ["developer.themoviedb.org"] if allowed else []
+    )
+
+
+@pytest.mark.parametrize("event_name", ["workflow_dispatch", "pull_request"])
+def test_manual_rereview_authorizes_validated_head_policy(monkeypatch, tmp_path, event_name):
     write_review_workspace(tmp_path)
     policy = tmp_path / ".github" / "ai-review-policy.json"
     policy.parent.mkdir(exist_ok=True)
@@ -2695,7 +2931,12 @@ def test_manual_rereview_authorizes_validated_head_policy(monkeypatch, tmp_path)
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("REPO", "owner/repo")
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event_name)
+    if event_name == "pull_request":
+        event_path = tmp_path / "event.json"
+        event_path.write_text('{"action":"labeled","label":{"name":"ai-review"}}', encoding="utf-8")
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+        monkeypatch.setenv("REREVIEW_LABEL", "ai-review")
     monkeypatch.setattr(cli, "_git_changed_files", lambda *_: ("src/app.py",))
     monkeypatch.setattr(cli, "_tracked_paths", lambda *_: ())
     monkeypatch.setattr(cli.subprocess, "run", lambda *args, **kwargs: Result())
@@ -2752,6 +2993,56 @@ def test_deleting_v3_policy_cannot_switch_automatic_run_to_legacy_authority(
     assert workspace.inputs.policy.publishing["allowed_modes"] == ("comment",)
     assert workspace.inputs.pr_metadata["policy_authorization"]["changed"] is True
     assert "non-widening" in " ".join(workspace.inputs.configuration_warnings)
+
+
+@pytest.mark.parametrize("support,accepted", [
+    ("docs/DeveloperGuide.md", True),
+    ("docs/Untracked.md", False),
+    ("docs/.env", False),
+    ("docs/Missing.md", False),
+])
+def test_cli_accepts_only_readable_tracked_lead_support(monkeypatch, tmp_path, support, accepted):
+    from pr_reviewer.specialist_runtime.assignments import Assignment
+    from pr_reviewer.specialist_runtime.coverage import CoverageLedger
+    from pr_reviewer.specialist_runtime.evidence import EvidenceStore
+
+    monkeypatch.setenv("AI_BASE_URL", "http://model.invalid/v1")
+    monkeypatch.setenv("AI_MODEL", "model")
+    monkeypatch.setenv("IS_FORK_PR", "false")
+    (tmp_path / "docs").mkdir()
+    for path in ("review.py", "docs/DeveloperGuide.md", "docs/Untracked.md", "docs/.env"):
+        (tmp_path / path).write_text("fallback contract", encoding="utf-8")
+    factory = cli.build_controller(cli.CliConfig.from_env(workspace=tmp_path))._cli_session_factory
+    factory.pr_changed_files = ("review.py",)
+    factory.tracked_paths = frozenset({"review.py", "docs/DeveloperGuide.md", "docs/.env", "docs/Missing.md"})
+    session = factory(
+        Assignment(
+            id="lead", title="Lead", objective="Review the fallback", obligation_ids=(),
+            recipe_ids=(), lenses=(), seed_paths=("review.py",), boundary_paths=(),
+            expected_evidence=(), estimated_turns=1, priority="normal",
+        ),
+        SessionLease(RunPhase.INITIAL, 10**20), None,
+        EvidenceStore(), CoverageLedger(()), (), "session:test:g0",
+    )
+    session._execute_calls(({
+        "id": "read-anchor", "name": "read_file",
+        "arguments": json.dumps({"path": "review.py"}),
+    },))
+    evidence_id = json.loads(session.conversation.events[-1]["content"])["evidence_id"]
+    session._execute_calls(({
+        "id": "report", "name": "report_investigation_lead",
+        "arguments": json.dumps({
+            "summary": "The fallback may contradict its documented contract.",
+            "affected_paths": ["review.py"],
+            "supporting_paths": [support],
+            "evidence_ids": [evidence_id],
+            "next_action": "Read the documented fallback.",
+            "required_capability": "repository",
+        }),
+    },))
+
+    assert json.loads(session.conversation.events[-1]["content"])["accepted"] is accepted
+    assert session.changed_files == ("review.py",)
 
 
 @pytest.mark.parametrize("fork_state", ["true", "false"])

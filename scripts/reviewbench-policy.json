@@ -1,0 +1,14 @@
+{
+  "version": 3,
+  "components": [],
+  "sources": [
+    {"host": "docs.python.org", "path_prefixes": ["/3/library"]},
+    {"host": "nodejs.org", "path_prefixes": ["/api", "/docs", "/download/release/v20.1.0/docs/api/diagnostics_channel.html"]},
+    {"host": "sqlite.org", "path_prefixes": ["/wal.html", "/walformat.html"]},
+    {"host": "www.sqlite.org", "path_prefixes": ["/wal.html", "/walformat.html"]},
+    {"host": "go.dev", "path_prefixes": ["/doc", "/ref"]},
+    {"host": "pkg.go.dev", "path_prefixes": ["/net", "/os", "/time"]},
+    {"host": "learn.microsoft.com", "path_prefixes": ["/en-us/dotnet/api", "/en-us/dotnet/core/project-sdk"]},
+    {"host": "doc.rust-lang.org", "path_prefixes": ["/std"]}
+  ]
+}

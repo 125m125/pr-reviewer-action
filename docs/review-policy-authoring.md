@@ -30,6 +30,60 @@ below before running the workflow. A small repository needs no boundaries or
 recipes initially. Add them when concrete ownership or compatibility questions
 justify them, not to enumerate every file.
 
+## Diff scan
+
+Initial specialists receive their assigned diff in chunks by default (`"diff_scan_mode": "chunked"`). The controller groups neighbouring paths, follows longer files across pages and checks that the rendered request leaves room for the response. The specialist calls `advance_scan` with new `investigations` or a brief reason for opening none. Each new question needs a changed `path`, a `question` and a `next_action`. For complex chunks, the specialist can record intermediate work via `update_investigation` before advancing. It can submit another batch for the same chunk with `more: true`. Each batch accepts up to eight updates.
+
+Within a chunk, new receipts and corrections follow the original diff so the model server can reuse its prompt cache. If context is tight, repairs receive just the rejected entries and feedback. Acknowledged chunks remain delivered even when individual questions fail validation. Accepted questions survive, and deep review receives a warning if a repair fails.
+
+Each new chunk replaces the previous diff in the prompt. The same specialist keeps the initial overview, bounded scan notes and investigation records. Retained evidence can be reopened by ID. Acknowledging a chunk records delivery only and grants no obligation coverage. After the scan the specialist gets the full review tools.
+
+During a chunked scan the specialist can group deliberately dismissed changes in `triage`, for example `[{"paths":["P1","P3"],"reason":"Only indentation changed."}]`. Path IDs are local to the current chunk. A file spanning chunks needs a decision in each chunk to count as set aside. Triage is optional and never grants obligation coverage.
+
+The artifact records paths linked to investigations, paths assessed separately through validated component assessments, paths set aside during triage, and unclassified paths. Each path counts once in that order. When normal follow-ups run out and budget remains, the controller can assign one second look per initial assignment for unclassified, unassessed paths with unresolved component obligations. This uses the existing follow-up session limit and respects scan opt-outs. The handoff can summarize these counts and unresolved boundaries when material coverage is incomplete.
+
+Set `"diff_scan_mode": "paginated"` at the policy root to have the specialist request pages with `read_pr_diff`, record questions through `update_investigation` and call `finish_scan`. This is also the fallback when automatic delivery or acknowledgement fails and scan budget remains. Unacknowledged ranges stay unread. A partial scan or a scan that opens no questions needs a short reason.
+
+Initial specialists share the remaining phase time according to the number of queued assignments and available workers. The controller checks the scan budget between turns and reserves roughly half the session time, model turns and tool calls for deep review. A partial scan keeps its unread cursor. Paths explicitly blocked by the sensitive-file guard are recorded in `policy_blocked_paths` and stay uncovered. Transient errors remain retryable.
+
+If a paginated scan pauses early, the controller first resumes that specialist with the scan tools and retained diff cursor. A retry that reads new ranges or advances an investigation can continue within the remaining budget. A stalled retry with unread ranges is recorded as degraded. Once all ranges have been delivered, a stalled specialist gets one turn with only `finish_scan`. If that turn produces no valid receipt, the controller records `controller_completed` and unlocks deep review in the same session. This records diff delivery only. The specialist still needs to verify and report suspected defects.
+
+During the scan, specialists can open and answer a question in one update. Scan checkpoints may leave untouched obligations pending, including when the session compacts. This grants no coverage credit. After the scan, normal obligation accounting resumes. The runtime keeps blocked or exhausted questions open until deep-review tools are available. A different specialist can take an actionable investigation with the relevant retained evidence.
+
+Both `finish_scan` and checkpoints accept up to eight pending changes in `investigation_updates`. Each uses the same arguments as `update_investigation`. The checkpoint field `unresolved` lists obligation handles. If the specialist puts a structured open question there with a changed path and next action, the controller attempts to register it through the same validation and duplicate checks. Free text alone creates no scheduled work.
+
+Specialists can also open questions inside `propose_obligation_resolution` or a checkpoint's individual `obligation_updates` entries. These nested `investigation_updates` take a `question`, a `next_action`, and an owned changed `path`. The current obligation supplies the target. A single assessed path can supply the path. Nested and top-level entries share the checkpoint's eight-update budget. Edit existing investigations at the top level or through `update_investigation`. Focused coverage corrections cannot create new work.
+
+An investigation can include an optional `line` on its changed `path`, either when opened or in a later update. The reviewer checks that line against the added lines in the PR. An invalid hint leaves the investigation intact. The reviewer can still use a file comment when the correct line is unknown.
+
+At finalization, the critic considers unresolved investigations even when there are no candidate findings. In native review modes it can select distinct, concrete questions for non-blocking verification comments. General coverage limitations remain in the handoff. In comment-only mode, selected questions inform Human focus. Existing high-risk coverage rules still apply. If the critic is unavailable or time runs out, the review retains the investigation records without creating unverified comments automatically.
+
+When a checkpoint contains rejected investigation updates, the specialist gets one focused repair attempt if budget permits. Accepted siblings remain recorded. Failed edits leave the prior investigation state intact, and failed opens create no scheduler work. A brief notice travels with continuation memory. These failures alone do not degrade the review.
+
+The specialist can mark a conclusion as `no_defect`, `suspected_defect`, or `confirmed_defect`. Suspected and confirmed defects stay open for verification and reporting. An admitted candidate linked by `investigation_id` resolves that work. Normal attempt and review budgets still apply.
+
+During the initial diff scan, recording questions counts as progress. During deep review, opening more questions or rewording an assessment alone cannot reset the no-progress check. Specialists should investigate software behavior and keep administrative notes in working memory.
+
+The scheduler can `merge` equivalent open questions owned by one assignment or `dismiss` work that is administrative, already settled or no longer actionable. A merge keeps the survivor's next check and combines evidence, conclusions, paths, obligation links and boundary information. Both decisions retain a reason in the investigation history and leave coverage unchanged. Delegations, candidate verification, controller-required checks and suspected or confirmed defects remain protected.
+
+Specialists submit supported defects through `report_candidate` during deep review or `new_candidates` at a checkpoint. Link applicable obligations using local handles. When a consulted investigation has no matching local obligation, the lead itself provides the link. A rejected candidate can also be retried with empty `related_targets` for the same claim and location if no obligation applies. Neither route grants coverage credit or relaxes evidence requirements.
+
+Specialists should report a supported conditional failure even if its real-world applicability is uncertain. They should name the missing fact in the candidate. A critic can request verification of that fact. A specialist dismissing a concrete concern should explain which evidence rules it out.
+
+During focused verification the specialist can submit one different finding uncovered by that check in `new_candidate`, even when dropping the original. It must cite newly collected evidence and pass normal admission. The critic assesses it independently. Any remaining verification request goes to the reviewer without another automated round.
+
+When a rejected draft still needs evidence after local repairs, the scheduler can assign its proof gap as an investigation. The specialist receives the rejected draft and diagnostic, and can resubmit it, explain why the claim is false, or record what remains unresolved. A malformed field alone does not trigger a research pass. Reworded retries of the same input path can share a research draft when the line, investigation, condition, evidence and consequences agree. This comparison never merges admitted candidates.
+
+A file-only candidate remains eligible for review. The specialist can supply a verified added line immediately with `repair_candidate_line` or later with `added_line` in an active checkpoint update. The controller checks the line against the complete local PR diff. Failed line repairs leave the candidate intact.
+
+A shared symbol, obligation or investigation can cover several defects. Before critic review, automatic consolidation requires the same normalized claim and causal chain within a group. For distinct reports, the critic must explain how a single fix addresses both and cite supporting evidence from each. If a concrete concern depends on an unresolved premise, keep it active and identify the missing fact for verification.
+
+The critic receives the retained text of cited sources when it fits. The controller splits findings into batches before shortening evidence for an oversized individual finding. If the critic supplies a specific `verification_question` and a follow-up slot is available, a fresh specialist can check that premise with the original assignment's read permissions. Each candidate gets at most one verification pass of up to five turns. The controller reserves at least half the remaining finalization time for other work. New evidence is required to dismiss the claim or send it back to the critic. Unresolved questions remain available for human review. The final duplicate check runs after reassessment.
+
+A paginated diff or a set of matched documentation passages can establish facts visible in the supplied text. The reviewer must still account for omitted content before drawing conclusions about the whole source. Interrupted downloads, missing matches and incomplete lines cannot serve as complete proof.
+
+Set `"diff_scan": false` at the top level to skip this phase for the entire review. Set the same field on a component to skip it for that component alone. The review-wide opt-out takes precedence. The scan uses the specialist's existing budget. The review artifact records the scan status and remaining diff paths.
+
 ## Owners and shared boundaries
 
 A component is an investigation owner, not a language. Two Java services can be
@@ -37,7 +91,30 @@ two owners; multiple languages can be one coherent owner. Shared contracts do
 not need an extra specialist by default. When no component owns a changed
 contract path, its configured `contract_change_owner` owns that change.
 Unmatched changed files enter one `repository-remainder` owner and remain
-visible as missing ownership configuration.
+visible as missing ownership configuration. The planner can divide that work
+among specialists using exact paths or literal directories, including directories
+outside the planner's abbreviated list. Each group claims
+the remaining matches in order. A final `["<remaining>"]` group can collect
+leftovers. Above 160 files the planner sees a sample, but the controller
+expands groups against every unowned changed path. It keeps one assignment
+if a group is empty or the partition is incomplete. Prefer whole directories.
+For sampled directories, the controller can reunite unseen leftovers with
+their visible siblings. A group object with `paths` and a `rationale` records
+a deliberate split. Configured components retain their ownership.
+
+When a planner check spans groups, the scheduler receives one investigation
+after the initial scans. A specialist can also list multiple changed sides in
+`affected_paths`, including at least one path it owns, and append changed paths
+to an open question. The scheduler can assign one independent specialist to
+compare those files with relevant prior evidence. This grants no general
+coverage credit for either assignment. Configured boundaries remain mandatory
+when activated.
+
+The initial change overview stays available alongside optional `specialist_notes`
+(up to 800 characters) from `finish_scan` and checkpoints. Scan notes stay fixed.
+A later checkpoint replaces only the running notes. Omit the field to retain
+the prior value. These notes provide context for follow-ups and finalization.
+They cannot satisfy an obligation or serve as evidence.
 
 A boundary activates when a changed path matches `contract_paths` or explicit
 `endpoint_paths`; configured relationships alone are orientation. Local checks
@@ -144,9 +221,20 @@ without drive letters, leading slashes, or `..` segments.
 | `recipes[]` | Required `id`; `title` defaults to the ID; `objective` defaults to a generic correctness review. Set both explicitly. `execution` defaults to `integrated`; `match` defaults to an empty object; `lenses`, `seed_paths`, `related_paths`, `invariants`, `expected_evidence`, `evidence_requirements` default to empty arrays. `priority`: `critical`, `high`, `normal` (default), or `low`; unknown priorities currently fall back to `normal`. Legacy `source` is accepted but not needed. |
 | `coverage_rules[]` | Required `id` and nonempty `required_recipe_ids` referencing existing recipes. Put matching filters directly on the rule, not inside `match`. `risk_tier`: `critical`, `high` (default), `normal`, `low`. `unresolved_policy`: `block_when_unresolved` (default) or `record_unknown`. |
 | `recipes[].evidence_requirements[]` | Required `id` (unique within recipe) and `category`; optional `when`, `seed_paths`, `related_paths`. `mode`: `required` (default), `optional`, or `one_of:<group>` with lowercase alphanumeric/hyphen group name. See examples below. |
-| `sources[]` | Required concrete lowercase DNS `host`. `schemes` must be `["https"]` (default). `include_subdomains` must remain `false` (default; true is currently unsupported). `path_prefixes` default to empty, allowing the whole host: specify narrow absolute URL paths. `classification` defaults to `reference`. Optional `max_age_hours` must be a positive integer. |
+| `sources[]` | Required concrete lowercase DNS `host`. `schemes` must be `["https"]` (default). `include_subdomains` defaults to `false`. Set it to `true` for dot-delimited descendants within the same registrable domain. Public suffixes, including private suffixes such as `github.io`, cannot grant subdomain access. `path_prefixes` default to empty, allowing the whole host. Specify narrow absolute URL paths. `classification` defaults to `reference`. Optional `max_age_hours` must be a positive integer. |
+| `sources[].subdomain_label_pattern` | Optional regex for exactly one extra DNS label. The literal `host` also matches. Use with `include_subdomains: false` or leave that field unset. The pattern is limited to 128 characters and supports lowercase letters, digits, hyphens, character classes, `\d`, and alternation. Each alternative can contain one quantifier, such as `+` or `{1,3}`. |
+
+For versioned Angular Material docs, use a literal host and a separate label pattern.
+
+```json
+{"host":"material.angular.dev","subdomain_label_pattern":"v[0-9]+","path_prefixes":["/components"]}
+```
+
+This allows `material.angular.dev/components` and
+`v21.material.angular.dev/components`. The match stays within the host's
+registrable domain and applies the same HTTPS and path checks.
 | `generated_artifacts[]` | Required `id`; `source_of_truth`, `generator_config`, `output_paths` are repository-path arrays. Describe how outputs are produced; listing an output does not make an absent build artifact available to tools. |
-| `verdict_policy` | `blocker_requires_request_changes` and `require_evidence_for_findings` default to true and cannot be disabled. `blocking_severities` defaults to `["blocker", "major"]` and must be a nonempty subset of those values. `request_changes_severities` is a fallback alias; use the canonical field. `high_risk_tiers` defaults to `["critical", "high"]` and must be a nonempty subset of those values. |
+| `verdict_policy` | `blocker_requires_request_changes` and `require_evidence_for_findings` default to true and cannot be disabled. Findings marked `pre_existing` remain visible but are excluded from severity gating unless `block_pre_existing` is true. Defects made worse by the change follow normal severity rules. `blocking_severities` defaults to `["blocker", "major"]` and must be a nonempty subset of those values. `request_changes_severities` is a fallback alias; use the canonical field. `high_risk_tiers` defaults to `["critical", "high"]` and must be a nonempty subset of those values. |
 | `publishing` | `allowed_modes` is a nonempty array of `comment`, `review_comment`, or `review_verdict`; parser default is `["review_verdict"]`. Set it explicitly to match the workflow. `allow_approve` defaults to false; policy permission alone does not override other approval safeguards. |
 | `exclude` | `paths`, `components`, `lenses`, `recipes` default to empty arrays. Exclusions are deliberate coverage suppression, not a remedy for an overly broad trigger. |
 

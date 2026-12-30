@@ -10,13 +10,14 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from .source_alternatives import domain_parts
 from .types import BudgetLimits, PhaseShares
 
 
 _V3_TOP_LEVEL_KEYS = frozenset({
     "version", "components", "recipes", "coverage_rules", "sources",
     "generated_artifacts", "verdict_policy", "publishing", "exclude",
-    "ownership_precedence", "boundaries",
+    "ownership_precedence", "boundaries", "diff_scan", "diff_scan_mode",
 })
 _V1_TOP_LEVEL_KEYS = frozenset({
     "version", "components", "recipes", "generated_artifacts", "exclude",
@@ -27,7 +28,7 @@ _MATCH_KEYS = frozenset({
 _EXECUTION_MODES = frozenset({"integrated", "independent"})
 _COMPONENT_KEYS = frozenset({
     "id", "paths", "responsibilities", "related_components", "contracts",
-    "invariants",
+    "invariants", "diff_scan",
 })
 _RECIPE_KEYS = frozenset({
     "id", "title", "objective", "execution", "match", "lenses",
@@ -43,7 +44,7 @@ _EVIDENCE_REQUIREMENT_KEYS = frozenset({
 })
 _SOURCE_KEYS = frozenset({
     "host", "include_subdomains", "path_prefixes", "classification",
-    "max_age_hours", "schemes",
+    "max_age_hours", "schemes", "subdomain_label_pattern",
 })
 _ARTIFACT_KEYS = frozenset({
     "id", "source_of_truth", "generator_config", "output_paths",
@@ -54,7 +55,7 @@ _COVERAGE_RULE_KEYS = frozenset({
 })
 _VERDICT_POLICY_KEYS = frozenset({
     "blocker_requires_request_changes", "require_evidence_for_findings",
-    "blocking_severities", "request_changes_severities", "high_risk_tiers",
+    "blocking_severities", "request_changes_severities", "high_risk_tiers", "block_pre_existing",
 })
 _PUBLISHING_KEYS = frozenset({"allowed_modes", "allow_approve"})
 _PUBLISHING_MODES = ("comment", "review_comment", "review_verdict")
@@ -66,6 +67,10 @@ _UNRESOLVED_POLICIES = frozenset({
 })
 _HOST_RE = re.compile(
     r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+_DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_LABEL_PATTERN_ATOM = re.compile(
+    r"(?:[a-z0-9-]|\\d|\[[a-z0-9-]+\])(?P<repeat>[+*?]|\{[0-9]{1,2}(?:,[0-9]{0,2})?\})?"
 )
 
 
@@ -154,6 +159,21 @@ class SourceRule:
     classification: str = "reference"
     max_age_hours: int | None = None
     schemes: tuple[str, ...] = ("https",)
+    subdomain_label_pattern: str | None = field(default=None, metadata={"omit_none": True})
+
+    def matches_host(self, host: str) -> bool:
+        if host == self.host:
+            return True
+        suffix = "." + self.host
+        if not host.endswith(suffix):
+            return False
+        if self.subdomain_label_pattern is not None:
+            label = host[:-len(suffix)]
+            if not _DNS_LABEL_RE.fullmatch(label) or not re.fullmatch(self.subdomain_label_pattern, label):
+                return False
+        elif not self.include_subdomains:
+            return False
+        return domain_parts(host) == domain_parts(self.host)
 
 
 @dataclass(frozen=True)
@@ -210,6 +230,15 @@ class ReviewPolicy:
         default_factory=lambda: MappingProxyType({"paths": (), "components": (), "lenses": (), "recipes": ()})
     )
 
+    diff_scan: bool = True
+    diff_scan_mode: str = "chunked"
+
+    def diff_scan_for(self, component_id: str) -> bool:
+        return self.diff_scan and not any(
+            item["id"] == component_id and item.get("diff_scan") is False
+            for item in self.components
+        )
+
     @classmethod
     def minimal(cls, *, recipes: tuple[RecipePolicy, ...] = ()) -> "ReviewPolicy":
         return cls(recipes=recipes)
@@ -245,6 +274,8 @@ class ReviewPolicy:
             })
         return {
             "version": self.version,
+            **({"diff_scan_mode": self.diff_scan_mode} if self.diff_scan_mode != "chunked" else {}),
+            **({"diff_scan": False} if not self.diff_scan else {}),
             "components": [_thaw(item) for item in self.components],
             "ownership_precedence": list(self.ownership_precedence),
             "boundaries": [
@@ -287,7 +318,7 @@ class RuntimeConfig:
     phase_shares: PhaseShares = field(default_factory=PhaseShares)
     concurrency: int = 1
     max_sessions: int = 8
-    max_followup_sessions: int = 2
+    max_followup_sessions: int = 16
     max_total_model_turns: int = 320
     max_total_tool_calls: int = 640
     remediator_max_evidence_chars: int = 32_000
@@ -338,7 +369,7 @@ class RuntimeConfig:
                 "SPECIALIST_MAX_SESSIONS", 8, alias="SPECIALIST_MAX_INITIAL_PASSES"
             ),
             max_followup_sessions=setting(
-                "SPECIALIST_MAX_FOLLOWUP_SESSIONS", 2, alias="SPECIALIST_MAX_FOLLOWUP_PASSES"
+                "SPECIALIST_MAX_FOLLOWUP_SESSIONS", 16, alias="SPECIALIST_MAX_FOLLOWUP_PASSES"
             ),
             max_total_model_turns=setting(
                 "SPECIALIST_MAX_TOTAL_MODEL_TURNS", 320,
@@ -394,8 +425,12 @@ def _component_policy(raw: Mapping[str, Any]) -> Mapping[str, Any]:
         )
     if not raw.get("id"):
         raise ValueError("every specialist component requires an id")
+    scan = raw.get("diff_scan", True)
+    if not isinstance(scan, bool):
+        raise ValueError("component diff_scan must be a boolean")
     return MappingProxyType({
         "id": _slug(raw["id"]),
+        **({"diff_scan": False} if not scan else {}),
         "paths": _repository_paths(raw.get("paths", []), field_name="component paths"),
         "responsibilities": _strings(raw.get("responsibilities", []), field_name="responsibilities"),
         "related_components": tuple(
@@ -564,6 +599,28 @@ def _boundary_policy(
     )
 
 
+def _validate_subdomain_label_pattern(value: object) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= 128:
+        raise ValueError("source rule subdomain_label_pattern must be a non-empty regex of at most 128 characters")
+    # Keep evaluation bounded even for repository-controlled patterns. Each
+    # alternative has at most one quantified atom and runs on a single DNS label.
+    for branch in value.split("|"):
+        offset = repetitions = 0
+        while atom := _LABEL_PATTERN_ATOM.match(branch, offset):
+            offset = atom.end()
+            repetitions += bool(atom["repeat"])
+        if not branch or offset != len(branch) or repetitions > 1:
+            raise ValueError(
+                "source rule subdomain_label_pattern supports literals, character classes, "
+                r"\d and alternatives with at most one repetition per alternative"
+            )
+    try:
+        re.compile(value)
+    except re.error as exc:
+        raise ValueError(f"source rule subdomain_label_pattern is invalid: {exc}") from exc
+    return value
+
+
 def _source_rule(raw: Mapping[str, Any]) -> SourceRule:
     unknown = set(raw) - _SOURCE_KEYS
     if unknown:
@@ -585,11 +642,13 @@ def _source_rule(raw: Mapping[str, Any]) -> SourceRule:
     include_subdomains = raw.get("include_subdomains", False)
     if not isinstance(include_subdomains, bool):
         raise ValueError("source rule include_subdomains must be boolean")
-    if include_subdomains:
-        raise ValueError(
-            "source rule include_subdomains is unsupported until registrable-domain "
-            "validation is available"
-        )
+    label_pattern = None
+    if "subdomain_label_pattern" in raw:
+        if include_subdomains:
+            raise ValueError("source rule subdomain_label_pattern cannot be combined with include_subdomains: true")
+        label_pattern = _validate_subdomain_label_pattern(raw["subdomain_label_pattern"])
+    if (include_subdomains or label_pattern is not None) and not domain_parts(host)[0]:
+        raise ValueError(f"source rule cannot grant access under a public suffix: {host}")
     path_prefixes = []
     for prefix in _strings(raw.get("path_prefixes", []), field_name="source rule path_prefixes"):
         if not prefix.startswith("/") or "/../" in f"{prefix}/" or "://" in prefix:
@@ -608,6 +667,7 @@ def _source_rule(raw: Mapping[str, Any]) -> SourceRule:
         classification=classification.strip()[:100],
         max_age_hours=max_age_hours,
         schemes=schemes,
+        subdomain_label_pattern=label_pattern,
     )
 
 
@@ -725,6 +785,10 @@ def _verdict_policy(raw: Any) -> Mapping[str, Any]:
     )
     if not high_risk or any(item not in _BLOCKING_RISK_TIERS for item in high_risk):
         raise ValueError("verdict_policy high_risk_tiers is invalid")
+    if "block_pre_existing" in data:
+        if not isinstance(data["block_pre_existing"], bool):
+            raise ValueError("verdict_policy block_pre_existing must be boolean")
+        normalized["block_pre_existing"] = data["block_pre_existing"]
     normalized["blocking_severities"] = blocking
     normalized["high_risk_tiers"] = high_risk
     return MappingProxyType(normalized)
@@ -766,6 +830,12 @@ def _parse_v3_policy(data: Mapping[str, Any]) -> ReviewPolicy:
         raise ValueError(f"policy contains unknown top-level keys: {', '.join(sorted(unknown))}")
     if not (set(data) - {"version"}):
         raise ValueError("review policy must define at least one configuration section")
+    mode = data.get("diff_scan_mode", "chunked")
+    if mode not in ("chunked", "paginated"):
+        raise ValueError("diff_scan_mode must be chunked or paginated")
+    scan = data.get("diff_scan", True)
+    if not isinstance(scan, bool):
+        raise ValueError("policy diff_scan must be a boolean")
     components = tuple(
         _component_policy(item)
         for item in _entries(data.get("components"), field_name="components")
@@ -805,6 +875,8 @@ def _parse_v3_policy(data: Mapping[str, Any]) -> ReviewPolicy:
     if len(recipe_ids) != len(recipes):
         raise ValueError("recipe ids must be unique")
     return ReviewPolicy(
+        diff_scan=scan,
+        diff_scan_mode=mode,
         components=components,
         ownership_precedence=precedence,
         boundaries=boundaries,
@@ -827,6 +899,8 @@ def _parse_v3_policy(data: Mapping[str, Any]) -> ReviewPolicy:
 
 def _policy_sections(policy: ReviewPolicy) -> dict[str, object]:
     return {
+        "diff_scan": policy.diff_scan,
+        "diff_scan_mode": policy.diff_scan_mode,
         "components": policy.components,
         "ownership_precedence": policy.ownership_precedence,
         "boundaries": policy.boundaries,
@@ -907,6 +981,8 @@ def authorize_policy_change(
             # base component map prevents an automatic head-policy edit from
             # making a base recipe silently stop matching.
             components=base_policy.components,
+            diff_scan=base_policy.diff_scan,
+            diff_scan_mode=base_policy.diff_scan_mode,
             ownership_precedence=base_policy.ownership_precedence,
             boundaries=base_policy.boundaries,
             recipes=recipes,

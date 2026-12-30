@@ -88,7 +88,13 @@ def test_new_followup_receives_relevant_prior_claims_and_retained_sources(tmp_pa
         )
 
     controller = ReviewController(artifact_output_root=tmp_path, session_factory=factory)
+    work = state.investigations.open(
+        "", question=lead.summary, next_action=lead.next_action,
+        affected_paths=lead.affected_paths, evidence_ids=lead.evidence_ids,
+        source_key=("lead", lead.lead_id),
+    )
     action = NegotiationAction(
+        investigation_id=work.investigation_id, action_revision=work.revision,
         kind="new_session", obligation_ids=(), lead_ids=(lead_id,), expected_evidence=("repository",),
         estimated_turns=1, reason="Check the remaining response question.", expected_coverage_gain=1,
     )
@@ -112,7 +118,11 @@ def test_new_followup_receives_relevant_prior_claims_and_retained_sources(tmp_pa
     handle = controller._create_isolated_session(state, assignment, state.deadline.lease_for(RunPhase.INITIAL), empty_snapshot, "independent", None)
     assert received == [], "initial independent work must not receive prior conclusions"
     state.ownership["independent"] = SessionOwnership("independent", assignment.id)
-    controller._followup_assignments(state, (replace(action, kind="resume", session_id="independent"),))
+    attempt, = state.investigations.snapshot().attempts
+    work = state.investigations.finish(attempt, completed=False)
+    controller._followup_assignments(state, (replace(
+        action, kind="resume", session_id="independent", action_revision=work.revision,
+    ),))
     assert received[0][1]["candidates"][0]["candidate_id"] == "C-existing"
     assert "independent" in received[0][2].get(source.id).imported_by
     handle._validate_owned_outputs(SimpleNamespace(checkpoint=SessionCheckpoint("independent", SessionState.CHECKPOINT)))

@@ -1,0 +1,6 @@
+**
+!pr_reviewer/
+!pr_reviewer/**
+!scripts/
+!scripts/**
+**/__pycache__/

@@ -56,8 +56,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "gh_api",
         "description": (
             "Read-only GitHub REST API call returning structured JSON. Path "
-            "must start with repos/, issues/, search/, releases/, git/ and "
-            "target an allowlisted repo. Prefer this over web_fetch for "
+            "must start with repos/, issues/, search/code, releases/, or git/ and "
+            "target an allowlisted repo. For GitHub code search use one repo qualifier, "
+            "e.g. search/code?q=repo:owner/name+SomeSymbol. Prefer this over web_fetch for "
             "anything on github.com: releases (repos/o/r/releases/tags/TAG) "
             "and version diffs (repos/o/r/compare/BASE...HEAD) — it avoids the "
             "HTML pages that often 404."

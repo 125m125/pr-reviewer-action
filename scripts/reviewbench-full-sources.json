@@ -1,0 +1,80 @@
+[
+  {
+    "host": "koza.monarchinitiative.org",
+    "path_prefixes": ["/Ingests/", "/Usage/CLI/"]
+  },
+  {
+    "host": "developer.mozilla.org",
+    "path_prefixes": ["/en-US/docs/Web/HTTP/Reference/Headers/Last-Modified"]
+  },
+  {
+    "host": "manpages.debian.org",
+    "path_prefixes": ["/bookworm/iputils-ping/ping.8.en.html"]
+  },
+  {
+    "host": "docs.kernel.org",
+    "path_prefixes": ["/networking/ip-sysctl.html"]
+  },
+  {
+    "host": "git-scm.com",
+    "path_prefixes": ["/docs/"]
+  },
+  {
+    "host": "vite.dev",
+    "path_prefixes": ["/guide/"]
+  },
+  {
+    "host": "libtiff.gitlab.io",
+    "path_prefixes": ["/libtiff/"]
+  },
+  {
+    "host": "pandas.pydata.org",
+    "path_prefixes": ["/docs/reference/api/"]
+  },
+  {
+    "host": "docs.npmjs.com",
+    "path_prefixes": ["/cli/"]
+  },
+  {
+    "host": "docs.github.com",
+    "path_prefixes": [
+      "/en/actions/using-workflows/workflow-syntax-for-github-actions",
+      "/en/actions/reference/workflows-and-actions/workflow-syntax",
+      "/en/rest/pulls/reviews",
+      "/en/pages/getting-started-with-github-pages/using-custom-actions-for-deployment",
+      "/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages",
+      "/en/rest/commits/commits",
+      "/en/rest/pulls/pulls",
+      "/en/rest/using-the-rest-api/using-pagination-in-the-rest-api"
+    ]
+  },
+  {
+    "host": "livewire.laravel.com",
+    "path_prefixes": [
+      "/docs/3.x/navigate",
+      "/docs/4.x/directive-persist",
+      "/docs/4.x/navigate",
+      "/docs/4.x/upgrading"
+    ]
+  },
+  {
+    "host": "learn.microsoft.com",
+    "path_prefixes": ["/en-us/windows/package-manager/package/manifest"]
+  },
+  {
+    "host": "pkg.go.dev",
+    "path_prefixes": ["/github.com/cli/go-gh/v2@v2.13.0/pkg/api", "/github.com/cli/go-gh/v2/pkg/api"]
+  },
+  {
+    "host": "kotlinlang.org",
+    "path_prefixes": ["/api/core/kotlin-stdlib/kotlin.concurrent/"]
+  },
+  {
+    "host": "playwright.dev",
+    "path_prefixes": ["/docs/api/class-download"]
+  },
+  {
+    "host": "code.claude.com",
+    "path_prefixes": ["/docs/en/sub-agents"]
+  }
+]

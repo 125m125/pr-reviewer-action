@@ -39,6 +39,39 @@ def test_curl_timeout_is_distinguished_from_endpoint_failure(monkeypatch, code, 
     assert transport.is_model_endpoint_unavailable(raised.value) is (not is_timeout)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_connection_retries_share_original_deadline(monkeypatch, stream):
+    elapsed = [0]
+    attempts = []
+    monkeypatch.setattr(transport.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(transport.time, "sleep", lambda delay: elapsed.__setitem__(0, elapsed[0] + delay))
+
+    def run(args, timeout, *watchdog):
+        attempts.append(float(args[args.index("--max-time") + 1]))
+        elapsed[0] += 1
+        return subprocess.CompletedProcess(args, 7, "\n000", "connection refused")
+
+    monkeypatch.setattr(transport, "safe_run_streaming" if stream else "safe_run", run)
+    with pytest.raises(transport.ModelRequestError, match="exit code 7"):
+        transport.run_chat_request("http://model", "openai", {"stream": stream}, "", 10,
+                                   stream_watchdog=lambda line: False)
+    assert attempts == [10, 8, 5]
+
+
+@pytest.mark.parametrize("code,stdout", [(7, "partial\n000"), (28, ""), (52, "")])
+def test_never_replay_possible_inference(monkeypatch, code, stdout):
+    calls = []
+
+    def run(args, timeout):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, code, stdout, "failed")
+
+    monkeypatch.setattr(transport, "safe_run", run)
+    with pytest.raises(transport.ModelRequestError):
+        transport.run_chat_request("http://model", "openai", {}, "", 20)
+    assert len(calls) == 1
+
+
 def _sse(data: dict) -> str:
     return "data: " + json.dumps(data) + "\n"
 

@@ -24,7 +24,7 @@ inputs:
     description: Model name for the primary analysis pass
     required: true
   ai_api_key:
-    description: Optional API key for the primary AI endpoint
+    description: Optional API key for the primary AI endpoint (raw token or Bearer-prefixed value for OpenAI format)
     required: false
     default: ""
   ai_allow_insecure_tls:
@@ -70,6 +70,12 @@ inputs:
       inherits ai_reasoning_effort. Ignored for Anthropic-format endpoints.
     required: false
     default: ""
+  ai_no_reasoning_effort:
+    description: >-
+      Value sent as reasoning_effort when the specialist runtime deliberately disables
+      reasoning. Use off for endpoints that require that spelling.
+    required: false
+    default: "none"
   ai_tokens_param:
     description: >-
       Token-limit field name for OpenAI-compatible requests: max_tokens (default) or
@@ -112,9 +118,9 @@ inputs:
     required: false
     default: "8"
   specialist_max_followup_sessions:
-    description: Maximum bounded follow-up specialist sessions for one review run.
+    description: Maximum new exploration follow-up sessions per review. Critic verification has two separate slots.
     required: false
-    default: "2"
+    default: "16"
   specialist_max_model_turns_per_session:
     description: Lifetime model-turn limit for one logical specialist session, including resume and recovery.
     required: false
@@ -158,7 +164,7 @@ inputs:
   specialist_max_followup_passes:
     description: Deprecated one-release alias for specialist_max_followup_sessions.
     required: false
-    default: "2"
+    default: "16"
   specialist_max_tool_calls_per_pass:
     description: Deprecated one-release alias for specialist_max_tool_calls_per_session.
     required: false
@@ -241,9 +247,9 @@ inputs:
     required: false
     default: "2"
   specialist_planner_max_context_bytes:
-    description: Maximum diff/context bytes supplied to the planning scout before tool exploration.
+    description: Optional byte ceiling for initial change summarization and planning. Defaults to a model-context-based limit.
     required: false
-    default: "60000"
+    default: ""
   specialist_packet_max_bytes:
     description: Deprecated no-op retained for one release; durable sessions do not build packet-mode specialist inputs.
     required: false
@@ -1000,6 +1006,7 @@ runs:
         AI_RESPONSE_FORMAT: ${{ inputs.ai_response_format }}
         AI_REASONING_EFFORT: ${{ inputs.ai_reasoning_effort }}
         AI_VERDICT_REASONING_EFFORT: ${{ inputs.ai_verdict_reasoning_effort }}
+        AI_NO_REASONING_EFFORT: ${{ inputs.ai_no_reasoning_effort }}
         AI_TOKENS_PARAM: ${{ inputs.ai_tokens_param }}
         REVIEW_STRATEGY: ${{ inputs.review_strategy }}
         REVIEW_POLICY_FILE: ${{ inputs.review_policy_file }}

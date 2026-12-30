@@ -257,22 +257,15 @@ def test_forgejo_curl_sends_user_agent(monkeypatch):
     assert any("User-Agent: ai-pr-reviewer/1.0" in tok for tok in cmd), cmd
 
 
-def test_forgejo_search_prefix_check_passes(monkeypatch):
-    """``search/...`` (no repo key) passes the prefix check on both backends.
-
-    Search endpoints do not have a repo key, so the repo-allowlist check
-    rejects them (the same way the pre-seam code did — see
-    ``tests/test_gh_api.py::TestGhApiPathValidation::test_allowed_search_prefix_passes``).
-    The Forgejo backend must not weaken that: the error must be about the
-    repo allowlist, not a translation failure.
-    """
+def test_forgejo_does_not_forward_github_code_search(monkeypatch):
     monkeypatch.setenv("PLATFORM", "forgejo")
     monkeypatch.setenv("FORGEJO_API_URL", _FORGEJO_BASE)
     monkeypatch.setenv("FORGEJO_TOKEN", "fj-test")
     with patch("pr_reviewer.platform.subprocess.run") as mock_run:
-        result = gh_api("search/code?q=foo", allowed_repos=set(), current_repo=_REPO)
-    # Fails on the repo allowlist — the prefix check still passed.
-    assert "not allowed" in result.get("error", "").lower(), result
+        unscoped = gh_api("search/code?q=foo", allowed_repos=set(), current_repo=_REPO)
+        scoped = gh_api(f"search/code?q=foo+repo:{_REPO}", allowed_repos=set(), current_repo=_REPO)
+    assert "not allowed" in unscoped["error"]
+    assert "not supported on PLATFORM=forgejo" in scoped["error"]
     mock_run.assert_not_called()
 
 

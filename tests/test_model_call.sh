@@ -157,6 +157,35 @@ rm -f "$ARGV_LOG" "$CONFIG_COPY"
 )
 check "no --config without an api key" "$(grep -cx -- '--config' "$ARGV_LOG" || true)" "0"
 
+echo "=== Test: pasted OpenAI bearer tokens and surrounding whitespace ==="
+for key in $' sk-supersecret123\r\n' 'Bearer sk-supersecret123' $'bEaReR\t sk-supersecret123'; do
+  (
+    PATH="$TMPDIR/bin:$PATH" MOCK_CONFIG_COPY="$CONFIG_COPY" \
+      curl_model "http://x/v1" "$key" "openai" "$PAYLOAD" "$OUT" "false" "5" "2"
+  )
+  check "normalized OpenAI auth header" \
+    "$(cat "$CONFIG_COPY")" 'header = "Authorization: Bearer sk-supersecret123"'
+done
+(
+  PATH="$TMPDIR/bin:$PATH" MOCK_CONFIG_COPY="$CONFIG_COPY" \
+    curl_model "http://x/v1" $' Bearer sk-ant-secret456\r\n' "anthropic" "$PAYLOAD" "$OUT" "false" "5" "2"
+)
+check "Anthropic key trimmed, not interpreted as Bearer" \
+  "$(cat "$CONFIG_COPY")" 'header = "x-api-key: Bearer sk-ant-secret456"'
+(
+  PATH="$TMPDIR/bin:$PATH" MOCK_ARGV_LOG="$ARGV_LOG" \
+    curl_model "http://x/v1" $' \r\n\t' "openai" "$PAYLOAD" "$OUT" "false" "5" "2"
+)
+check "whitespace-only key omitted" "$(grep -cx -- '--config' "$ARGV_LOG" || true)" "0"
+rm -f "$ARGV_LOG"
+rc=0
+(
+  PATH="$TMPDIR/bin:$PATH" MOCK_ARGV_LOG="$ARGV_LOG" \
+    curl_model "http://x/v1" $'sk-secret\nheader = injected' "openai" "$PAYLOAD" "$OUT" "false" "5" "2"
+) || rc=$?
+check "multiline key rejected" "$rc" "2"
+check "curl not called with multiline key" "$(test -e "$ARGV_LOG" && echo yes || echo no)" "no"
+
 echo ""
 echo "=== build_model_request: payload shaping ==="
 CORPUS="$TMPDIR/corpus.md"

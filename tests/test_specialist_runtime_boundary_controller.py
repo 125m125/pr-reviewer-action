@@ -7,10 +7,90 @@ from pr_reviewer.specialist_runtime.controller import ReviewController, _RunStat
 from pr_reviewer.specialist_runtime.coverage import CoverageLedger, derive_obligations
 from pr_reviewer.specialist_runtime.events import EventJournal
 from pr_reviewer.specialist_runtime.evidence import EvidenceStore, EvidenceProvenance
+from pr_reviewer.specialist_runtime.investigations import BoundaryCrossing
 from pr_reviewer.specialist_runtime.obligation_assessment import ObligationAssessment, ObligationDisposition
 from pr_reviewer.specialist_runtime.policy import parse_review_policy
 from pr_reviewer.specialist_runtime.types import ObligationStatus, SessionCheckpoint, SessionState
 from types import SimpleNamespace
+
+
+def test_missing_crossing_side_queues_one_question_for_its_component(tmp_path):
+    policy = parse_review_policy({
+        "version": 3,
+        "components": [{"id": "a", "paths": ["a/**"]}, {"id": "b", "paths": ["b/**"]}],
+        "boundaries": [{"id": "api", "participants": ["a", "b"], "contract_paths": ["contract.json"],
+                        "contract_change_owner": "a", "objective": "Request IDs agree",
+                        "endpoint_paths": {"a": ["a/**"], "b": ["b/**"]}}],
+    })
+    paths = ("a/send.py", "b/read.py")
+    inputs = replace(_inputs(tmp_path), policy=policy, changed_files=paths, topology={
+        "changed_files": list(paths),
+        "components": [{"id": owner, "changed_files": [path]} for owner, path in zip(("a", "b"), paths)],
+    })
+    obligations = derive_obligations(inputs.topology, {}, policy)
+    state = _RunState(
+        inputs, EventJournal(), RunDeadline(0, 100, inputs.config.phase_shares), EvidenceStore(),
+        obligations=obligations, coverage=CoverageLedger(obligations),
+    )
+    controller = ReviewController(clock=lambda: 0, artifact_output_root=tmp_path)
+    state.assignments = {item.id: item for item in controller._plan(state).assignments}
+    owners = {item.owner_component_id: item.id for item in state.assignments.values()}
+    # A report-only finalization of the older session cannot displace newer work.
+    for sid in ("old", "new", "old"):
+        controller._retain_session_result(
+            state, owners["a"], sid,
+            SimpleNamespace(checkpoint=SessionCheckpoint(sid, SessionState.CHECKPOINT)),
+        )
+    assert state.session_result_revisions[owners["a"], "old"] < state.session_result_revisions[owners["a"], "new"]
+    witness = state.evidence.add_tool_result(
+        session_id="a", tool="read_file", arguments={"path": paths[0]},
+        result={"status": "ok", "content": "encode(request.id)"},
+        provenance=EvidenceProvenance(head_sha=inputs.head_sha),
+    )
+    state.investigations.open(
+        owners["a"], question="Does request identity cross the API?", next_action="Read encoder",
+        affected_paths=(paths[0],), evidence_ids=(witness.id,),
+        boundary_crossings=(BoundaryCrossing("api", "request.id", "a"),),
+    )
+
+    controller._evaluate_boundaries(state)
+    controller._evaluate_boundaries(state)
+    original, gap = state.investigations.snapshot().investigations
+    assert original.status == "open"
+    assert gap.owner_assignment_id == owners["b"]
+    assert gap.affected_paths == (paths[1],)
+    assert "request.id" in gap.question
+    assert gap.boundary_crossings == (BoundaryCrossing("api", "request.id", "b"),)
+    assert "boundary:api" not in state.investigation_leads
+
+    def retain(path, content):
+        return state.evidence.add_tool_result(
+            session_id="source", tool="read_file", arguments={"path": path, "start_line": 5},
+            result={"status": "ok", "content": content},
+            provenance=EvidenceProvenance(head_sha=inputs.head_sha),
+        )
+
+    retain("contract.json", '{"other_id":"string"}')
+    for participant, path in zip(("a", "b"), paths):
+        witness = retain(path, "preserve(other_id)")
+        state.investigations.open(
+            owners[participant], question="What is the other ID?", next_action="Read its definition",
+            affected_paths=(path,), evidence_ids=(witness.id,),
+            boundary_crossings=(BoundaryCrossing("api", "other.id", participant),),
+        )
+    evaluated = []
+
+    def evaluate(request):
+        packet = request.context
+        evaluated.append(packet["interactions"][0]["interaction"])
+        return {"question": packet["question"], "outcome": "supported", "reason": "Both sides preserve the other ID.",
+                "evidence_ids": list(packet["source_evidence_ids"])}
+
+    controller.boundary_evaluator = evaluate
+    controller._evaluate_boundaries(state)
+    controller._evaluate_boundaries(state)
+    assert evaluated == ["other.id"]
+    assert state.boundary_evaluations["api"].outcome == "insufficient_evidence"
 
 
 def test_boundary_followup_includes_lead_causal_path_outside_participant_scope(tmp_path):
@@ -38,7 +118,13 @@ def test_boundary_followup_includes_lead_causal_path_outside_participant_scope(t
         investigation_leads={lead.lead_id: lead},
     )
     controller = ReviewController(artifact_output_root=tmp_path)
+    work = state.investigations.open(
+        "", question=lead.summary, next_action=lead.next_action,
+        affected_paths=lead.affected_paths, evidence_ids=lead.evidence_ids,
+        source_key=("lead", lead.lead_id),
+    )
     action = NegotiationAction(
+        investigation_id=work.investigation_id, action_revision=work.revision,
         kind="new_session", obligation_ids=(), lead_ids=(lead.lead_id,),
         expected_evidence=("repository",), estimated_turns=1,
         reason="Existing sessions cannot inspect the causal path.", expected_coverage_gain=1,
@@ -194,11 +280,15 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
     assert state.investigation_leads[lead_id].next_action == "Read a/legacy.py for identifier normalization."
     from pr_reviewer.specialist_runtime.negotiation import compact_negotiation_context
 
-    negotiation = controller._negotiation_state(
-        replace(state, session_results={}), SimpleNamespace(snapshot=state.coverage.snapshot()), 0,
-    )
-    lead_targets = [row for row in compact_negotiation_context(negotiation)["targets"]
-                    if row["handle"].startswith("L")]
+    def negotiation_context(started):
+        negotiation_state = replace(state, session_results={})
+        negotiation_state.investigations = state.investigations
+        return compact_negotiation_context(controller._negotiation_state(
+            negotiation_state, SimpleNamespace(snapshot=state.coverage.snapshot()), started,
+        ))
+
+    lead_targets = [row for row in negotiation_context(0)["targets"]
+                    if row["handle"].startswith("I")]
     assert "+ request_id = payload.id" in lead_targets[0]["boundary_change_scope"]
 
     state.investigation_leads[lead_id] = replace(
@@ -206,11 +296,15 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
         status=InvestigationLeadStatus.RESOLVED_NO_ISSUE,
         resolution_reason="The legacy caller never receives the unnormalized ID.",
     )
+    record = state.investigations.get(state.investigation_leads[lead_id].investigation_id)
+    state.investigations.update(
+        record.owner_assignment_id, record.investigation_id, record.revision,
+        status="answered", conclusion="The legacy caller never receives the unnormalized ID.",
+    )
     reopened = replace(
         assessments[0], disposition=ObligationDisposition.PARTIALLY_COVERED,
         assessed_paths=("a/endpoint.py", "contract.json"), omitted_paths=("a/types.py",),
-        next_actions=("Check legacy caller normalization again.",),
-        next_actions_consumed=True, assessment_version=2,
+        assessment_version=2,
     )
     state.session_results[("A", "S1")] = SimpleNamespace(checkpoint=SessionCheckpoint("S1", SessionState.CHECKPOINT, obligation_assessments=(reopened, *assessments[1:])))
     controller._evaluate_boundaries(state)
@@ -221,27 +315,29 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
     assert "assessment remains incomplete" in failure.reason
     lead = state.investigation_leads[lead_id]
     assert lead.status is InvestigationLeadStatus.OPEN
-    negotiation = controller._negotiation_state(
-        replace(state, session_results={}), SimpleNamespace(snapshot=state.coverage.snapshot()), 1,
-    )
-    target = next(row for row in compact_negotiation_context(negotiation)["targets"]
-                  if row["handle"].startswith("L"))
+    target = next(row for row in negotiation_context(1)["targets"]
+                  if row["handle"].startswith("I"))
     assert "legacy caller never receives" in target["last_conclusion"]
-    assert "a/types.py" in target["next_actions"][0]
-    assert "normalization again" not in target["next_actions"][0]
+    assert "a/types.py" in target["next_action"]
+    assert "normalization again" not in target["next_action"]
 
     assignment = controller._plan(state).assignments[0]
     prior, _ = controller._followup_prior_work(state, assignment, lead)
-    assert prior["missing_question"] == target["next_actions"][0]
+    assert prior["missing_question"] == target["next_action"]
     assert prior["prior_hypothesis_resolution"] == target["last_conclusion"]
     partial = next(item for item in prior["assessments"] if item["obligation_id"] == reopened.obligation_id)
     assert partial["disposition"] == "partially_covered"
     assert partial["omitted_paths"] == ["a/types.py"]
-    assert not partial["next_actions"]
+    assert "next_actions" not in partial
 
     from pr_reviewer.specialist_runtime import controller as controller_module
     state.investigation_leads[lead_id] = replace(
         state.investigation_leads[lead_id], status=InvestigationLeadStatus.BLOCKED,
+    )
+    record = state.investigations.get(state.investigation_leads[lead_id].investigation_id)
+    state.investigations.update(
+        record.owner_assignment_id, record.investigation_id, record.revision,
+        status="blocked", conclusion="No new source was available.",
     )
     build_context = controller_module.build_boundary_context
 
@@ -258,5 +354,17 @@ def test_boundary_evaluator_uses_sources_and_does_not_repeat_unchanged_inputs(tm
                 "suggested_investigation": "Check encoding of numeric request identifiers."}
 
     monkeypatch.setattr(controller_module, "build_boundary_context", distinct_question)
+    before = state.investigations.snapshot().investigations
+    controller._evaluate_boundaries(state, phase=controller_module.RunPhase.FINALIZATION)
+    assert state.investigations.snapshot().investigations == before
+    assert controller._boundary_checks(state)
+    state.boundary_evaluations.clear()
     controller._evaluate_boundaries(state)
     assert state.investigation_leads[lead_id].status is InvestigationLeadStatus.OPEN
+
+    # Reusing the same packet at cutoff must settle the pending lead too.
+    turns = state.boundary_model_turns
+    controller._evaluate_boundaries(state, phase=controller_module.RunPhase.FINALIZATION)
+    assert state.boundary_model_turns == turns
+    assert state.investigation_leads[lead_id].status is InvestigationLeadStatus.BLOCKED
+    assert controller._boundary_checks(state)

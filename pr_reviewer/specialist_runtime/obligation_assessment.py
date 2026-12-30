@@ -31,8 +31,6 @@ class ObligationAttempt:
     disposition: ObligationDisposition
     reason: str
     evidence_ids: tuple[str, ...]
-    next_actions: tuple[str, ...]
-    action_fingerprint: str
     accepted: bool
     validation_reason: str
     evidence_before_count: int = 0
@@ -53,12 +51,11 @@ class ObligationAssessment:
     disposition: ObligationDisposition = ObligationDisposition.PENDING
     reason: str = ""
     evidence_ids: tuple[str, ...] = ()
-    next_actions: tuple[str, ...] = ()
+    missing_requirements: tuple[str, ...] = ()
     attempts: tuple[ObligationAttempt, ...] = ()
     assessed_paths: tuple[str, ...] = ()
     omitted_paths: tuple[str, ...] = ()
     assessment_version: int = 0
-    next_actions_consumed: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,27 +73,13 @@ def _bounded(value: object, limit: int) -> str:
     return " ".join(mask_runtime_text(value, limit=limit).split())[:limit]
 
 
-def _actions(values: Iterable[object]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(
-        item for value in values
-        if (item := _bounded(value, 300))
-    ))[:8]
-
-
 def _paths(values: Iterable[object]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(
         item for value in values if (item := str(value).strip())
     ))
 
 
-def _fingerprint(actions: tuple[str, ...]) -> str:
-    payload = json.dumps(
-        [item.casefold() for item in actions], separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
-
-
-def _missing_requirement_actions(
+def _missing_requirements(
     evidence: EvidenceSnapshot,
     evidence_ids: tuple[str, ...],
     obligation: CoverageObligation,
@@ -159,7 +142,7 @@ def _missing_requirement_actions(
             choices = ", ".join(category for category, _satisfied, unresolved in members if not unresolved)
             missing.append(f"Collect evidence requirement '{mode}' ({choices})."
                            if choices else policy_blocked(mode))
-    return _actions(missing)
+    return tuple(dict.fromkeys(_bounded(item, 300) for item in missing))[:8]
 
 
 def is_retained_empty_repository_search(record: EvidenceRecord) -> bool:
@@ -346,7 +329,7 @@ class ObligationAssessmentLedger:
         for target, oid in handles.items():
             previous = self._assessments.get(target, ObligationAssessment(target, oid))
             obligation = by_id[oid]
-            if obligation.origin == "component":
+            if obligation.follows_owner_paths:
                 owned = set(obligation.scope)
                 previous = replace(previous,
                     assessed_paths=tuple(path for path in previous.assessed_paths if path in owned),
@@ -398,14 +381,6 @@ class ObligationAssessmentLedger:
             }
         )
 
-    def consume_next_actions(self, obligation_ids: Iterable[str]) -> None:
-        selected = set(str(item) for item in obligation_ids)
-        for target, assessment in tuple(self._assessments.items()):
-            if assessment.obligation_id not in selected or not assessment.next_actions:
-                continue
-            # Scheduling must not invalidate the accepted unresolved conclusion.
-            self._assessments[target] = replace(assessment, next_actions_consumed=True)
-
     def explain(self, target: str) -> dict[str, object]:
         assessment = self.assessment(target)
         target = assessment.target
@@ -420,7 +395,7 @@ class ObligationAssessmentLedger:
             "disposition": assessment.disposition.value,
             "last_conclusion": assessment.reason,
             "attempt_count": len(assessment.attempts),
-            "next_actions": list(assessment.next_actions),
+            "missing_requirements": list(assessment.missing_requirements),
             "assessed_paths": list(assessment.assessed_paths),
             "omitted_paths": list(assessment.omitted_paths),
             "assessment_version": assessment.assessment_version,
@@ -434,7 +409,6 @@ class ObligationAssessmentLedger:
         disposition: str,
         reason: object,
         evidence_ids: Iterable[object],
-        next_actions: Iterable[object],
         evidence: EvidenceSnapshot,
         eligible: Callable[[EvidenceRecord, CoverageObligation], bool],
         assessed_paths: Iterable[object] = (),
@@ -456,8 +430,6 @@ class ObligationAssessmentLedger:
         retained_ids = tuple(dict.fromkeys(
             str(item).strip() for item in evidence_ids if str(item).strip()
         ))[:20]
-        actions = _actions(next_actions)
-        submitted_actions = actions
         records = {record.id: record for record in evidence.records}
         obligation = self._obligations[assessment.obligation_id]
         component_scoped = bool(
@@ -523,25 +495,12 @@ class ObligationAssessmentLedger:
             ignored_ids = tuple(
                 item for item in known_ids if item not in eligible_ids
             )
-        requirement_actions = (
-            _missing_requirement_actions(evidence, eligible_ids, obligation)
+        missing_requirements = (
+            _missing_requirements(evidence, eligible_ids, obligation)
             if supported else ()
         )
-        if requirement_actions:
+        if missing_requirements:
             effective = ObligationDisposition.PARTIALLY_COVERED
-            actions = _actions((*actions, *requirement_actions))
-        fingerprint = _fingerprint(actions)
-        # Checkpoints record incremental state, not scheduler attempts. Even an
-        # unchanged remaining action can accompany new evidence or path coverage.
-        made_progress = (
-            set(resolved_assessed) != set(assessment.assessed_paths)
-            or any(
-                item not in assessment.evidence_ids
-                and records[item].is_usable_for_coverage
-                and eligible(records[item], obligation)
-                for item in known_ids
-            )
-        )
         error = ""
         citation_repair = False
         if not conclusion:
@@ -566,14 +525,6 @@ class ObligationAssessmentLedger:
             error = "supported component work requires explicit assessed_paths"
         elif supported and len([item for item in conclusion if item.isalnum()]) < 8:
             error = "supported work requires a substantive reason"
-        elif effective in {
-            ObligationDisposition.COVERED,
-            ObligationDisposition.NOT_APPLICABLE,
-        } and actions:
-            error = (
-                "closed disposition cannot carry next_actions; "
-                "use an empty next_actions array"
-            )
         elif unknown_ids:
             error = "proposal references unknown retained evidence: " + ", ".join(unknown_ids)
         elif supported and not retained_ids:
@@ -609,15 +560,6 @@ class ObligationAssessmentLedger:
                 error += (". The mapped endpoint is unchanged; no reread is needed to establish that. "
                           "Cite an intact triggering diff and explain why the changed interaction cannot affect it.")
             citation_repair = True
-        elif (
-            proposed is ObligationDisposition.PARTIALLY_COVERED
-            and not resolved_omitted
-            and not submitted_actions
-        ):
-            error = (
-                "partially_covered with no omitted paths requires a concrete "
-                "next action"
-            )
         elif (
             proposed is ObligationDisposition.NOT_APPLICABLE
             and obligation.boundary_id
@@ -661,16 +603,6 @@ class ObligationAssessmentLedger:
             for item in retained_ids
         ):
             error = "not_applicable requires changed-state evidence"
-        elif proposed is ObligationDisposition.UNRESOLVED and not actions:
-            error = "unresolved requires a concrete next action"
-        elif proposed is ObligationDisposition.UNRESOLVED and not made_progress and any(
-            item.accepted and item.action_fingerprint == fingerprint
-            for item in assessment.attempts
-        ):
-            error = (
-                "unresolved requires new eligible retained evidence, changed assessed "
-                "paths, or a novel next action"
-            )
         if component_scoped and (contains_glob or invalid_paths or overlap):
             rejected = invalid_paths | overlap | {
                 path for path in proposed_path_set if any(marker in path for marker in "*?[")
@@ -701,8 +633,7 @@ class ObligationAssessmentLedger:
             )
         attempt = ObligationAttempt(
             target=target, disposition=effective, reason=conclusion,
-            evidence_ids=retained_ids, next_actions=actions,
-            action_fingerprint=fingerprint, accepted=not error,
+            evidence_ids=retained_ids, accepted=not error,
             validation_reason=error or "accepted",
             evidence_before_count=len(assessment.evidence_ids),
             evidence_after_count=len(eligible_ids),
@@ -729,7 +660,7 @@ class ObligationAssessmentLedger:
                 tuple(dict.fromkeys((*assessment.evidence_ids, *eligible_ids)))
                 if component_scoped else eligible_ids
             ),
-            next_actions=actions, attempts=attempts,
+            missing_requirements=missing_requirements, attempts=attempts,
             assessed_paths=resolved_assessed, omitted_paths=resolved_omitted,
             assessment_version=assessment.assessment_version + 1,
         )

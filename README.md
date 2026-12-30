@@ -296,13 +296,14 @@ Only three inputs are required: `github_token`, `ai_base_url`, and `ai_model`. E
 | `ai_base_url` | Base URL of the primary AI API | Yes | - |
 | `ai_api_format` | Primary API request/response format: `openai` or `anthropic` | No | `openai` |
 | `ai_model` | Model name for the primary analysis pass | Yes | - |
-| `ai_api_key` | Optional API key for the primary AI endpoint. OpenAI format sends `Authorization: Bearer`; Anthropic format sends `x-api-key` | No | `""` |
+| `ai_api_key` | Optional API key for the primary AI endpoint. OpenAI format sends `Authorization: Bearer` (a raw token or a value prefixed with `Bearer ` is accepted); Anthropic format sends `x-api-key`. Surrounding whitespace is trimmed. | No | `""` |
 | `ai_allow_insecure_tls` | Skip certificate verification for AI model requests, including fallback and routed calls. Only opt in for intentionally trusted self-signed endpoints; prefer adding the certificate or CA to the runner trust store | No | `false` |
 | `ai_max_tokens` | Maximum completion tokens for primary and fallback final review calls. Required by Anthropic-compatible APIs. **Reasoning models** (those that emit a thinking channel, e.g. Gemma) need this headroom — too low a cap is spent on reasoning, leaving empty content (`finish_reason=length`) so the verdict JSON fails to parse and the review needlessly escalates; raise to `16000`+ for verbose reasoners | No | `8192` |
 | `ai_temperature` | Sampling temperature for the review model. Empty string omits the field (some newer cloud models reject non-default temperature) | No | `0.1` |
 | `ai_response_format` | Structured-output mode for OpenAI-compatible endpoints (incl. LiteLLM): `off`, `json_object`, or `json_schema` (enforces the verdict/review_markdown schema). Ignored for `anthropic`. Improves reliability with smaller local models | No | `off` |
 | `ai_reasoning_effort` | Optional `reasoning_effort` for OpenAI-compatible calls. Empty omits the field; ignored for `anthropic` | No | `""` |
 | `ai_verdict_reasoning_effort` | Optional `reasoning_effort` override for final verdict calls. Empty inherits `ai_reasoning_effort`; ignored for `anthropic` | No | `""` |
+| `ai_no_reasoning_effort` | Value to send for specialist requests that deliberately disable reasoning. Set to `off` for endpoints that require that spelling. | No | `"none"` |
 | `ai_tokens_param` | Token-limit field name for OpenAI-compatible requests: `max_tokens` or `max_completion_tokens` (newer OpenAI reasoning models). Ignored for `anthropic` | No | `max_tokens` |
 | `anthropic_version` | `anthropic-version` header used for Anthropic-compatible requests | No | `2023-06-01` |
 
@@ -319,7 +320,7 @@ Only three inputs are required: `github_token`, `ai_base_url`, and `ai_model`. E
 | `specialist_phase_shares` | JSON percentage allocation for planning, initial, follow-up, and finalization; must total 100 | No | `{"planning":10,"initial":60,"followup":20,"finalization":10}` |
 | `specialist_concurrency` | Maximum concurrent specialist sessions | No | `1` |
 | `specialist_max_sessions` | Maximum initial specialist sessions | No | `8` |
-| `specialist_max_followup_sessions` | Maximum bounded follow-up specialist sessions | No | `2` |
+| `specialist_max_followup_sessions` | Maximum new exploration follow-up sessions. Critic verification has two separate sessions per review, subject to the same global time, turn and tool budgets. The artifact records skipped requests as `candidate_verification_skipped` events. | No | `16` |
 | `specialist_max_model_turns_per_session` | Lifetime model-turn limit for one logical specialist session | No | `64` |
 | `specialist_max_tool_calls_per_session` | Lifetime read-only tool-call limit for one logical specialist session | No | `128` |
 | `specialist_max_total_model_turns` | Global model-turn lease shared by all specialist sessions in one review | No | `320` |
@@ -327,13 +328,13 @@ Only three inputs are required: `github_token`, `ai_base_url`, and `ai_model`. E
 | `specialist_remediator_max_evidence_chars` | Maximum cited-evidence characters supplied to each accepted-finding remediation request | No | `32000` |
 | `specialist_max_recoveries_per_session` | Lifetime reconstruction limit for one logical specialist session | No | `1` |
 | `specialist_config_file` | Obsolete legacy path; migrate explicitly to version-3 `review_policy_file` | No | `.github/ai-review-specialists.json` |
-| `specialist_planner_max_tool_calls` | Deprecated no-op; no initial assignment-planner call runs. Use `specialist_max_tool_calls_per_session` | No | `2` |
-| `specialist_planner_max_tokens` | Completion-token ceiling for the change summarizer; no initial assignment-planner call | No | `2048` |
+| `specialist_planner_max_tool_calls` | Deprecated no-op. Planning roles have no tools. Use `specialist_max_tool_calls_per_session` for specialists | No | `2` |
+| `specialist_planner_max_tokens` | Completion-token ceiling for the change summarizer and remainder planner | No | `2048` |
 | `specialist_max_initial_passes` | Deprecated one-release alias for `specialist_max_sessions` | No | `6` |
-| `specialist_max_followup_passes` | Deprecated one-release alias for `specialist_max_followup_sessions` | No | `2` |
+| `specialist_max_followup_passes` | Deprecated one-release alias for `specialist_max_followup_sessions` | No | `16` |
 | `specialist_max_tool_calls_per_pass` | Deprecated one-release alias for `specialist_max_tool_calls_per_session` | No | `128` |
 | `specialist_tool_mode` | `native_loop` uses durable read-only specialist sessions; `packet` is deprecated | No | `native_loop` |
-| `specialist_planner_model` | Change-summarizer model; empty inherits `ai_model`; no assignment-planner call | No | `""` |
+| `specialist_planner_model` | Model for the change summarizer and remainder planner. Empty inherits `ai_model` | No | `""` |
 | `specialist_model` | Specialist model; empty inherits `ai_model` | No | `""` |
 | `specialist_critic_model` | Critic model; empty inherits `specialist_model`, then `ai_model` | No | `""` |
 | `specialist_aggregator_model` | Candidate-ranking model; empty inherits `ai_model` | No | `""` |
@@ -348,7 +349,7 @@ Only three inputs are required: `github_token`, `ai_base_url`, and `ai_model`. E
 | `specialist_structured_chat_template_kwargs` | Optional JSON `chat_template_kwargs` added only to no-tool specialist structured turns; leave empty unless the provider supports it | No | `""` |
 | `specialist_checkpoint_reasoning_budget_tokens` | Opt-in cache-preserving first checkpoint: retains tool schemas/thinking settings and sends nonstandard `thinking_budget_tokens`. Requires server enforcement; tested with ik_llama at `256`. Empty preserves strict checkpoints; `0` requests immediate end of thinking. Repairs remain strict and no checkpoint tool calls execute. | No | `""` |
 | `specialist_max_truncation_continuations` | Deprecated no-op; durable sessions checkpoint instead of issuing truncation-continuation turns | No | `2` |
-| `specialist_planner_max_context_bytes` | Change-summarizer input byte cap; retained despite removal of the initial planner | No | `60000` |
+| `specialist_planner_max_context_bytes` | Optional byte ceiling for the initial summary and remainder planner. Empty uses the model context budget. | No | `""` |
 | `specialist_packet_max_bytes` | Deprecated no-op; durable sessions do not build packet-mode specialist inputs | No | `90000` |
 
 For an executable version-3 migration, policy example, workflow conversion,
@@ -1226,6 +1227,31 @@ You can force specific behavior:
   with:
     review_scope: incremental
 ```
+
+## Local model competition
+
+For pinned PRs with published ground truth, use the [ReviewBench adapter](docs/evaluations/reviewbench.md).
+
+Use [the example config](examples/competition.json) to benchmark local models on one GitHub pull request, including a closed or merged PR. Install PyYAML in your Python environment and have Git, GitHub CLI, and a Linux Docker engine available. Set `GH_TOKEN` to a read-only token with access to the target PR and any repository data the reviewer needs.
+
+```powershell
+python -m pip install PyYAML
+python scripts/competition.py examples/competition.local.json
+```
+
+Copy the example to `examples/competition.local.json` and update its PR URL and model commands. The runner fetches the PR head and base commits from GitHub inside Docker and creates a fresh checkout for each attempt. The token needs read access to repository contents and pull requests. The runner reads the head commit's `.github/workflows/ai-review.yml` by default. Set `workflow_file` to use another workflow with a single `pr-reviewer-action` step. Its review inputs provide the defaults, then the config's shared `inputs` and each model's `inputs` override them. The runner uses the reviewer code from this checkout and the digest-pinned movieHRdb runtime by default. Set `image` to choose another compatible image.
+
+- Set `inputs.search_url` to the search endpoint reachable inside Docker, or provide the workflow variable through `variables`. The example leaves search unset. For values such as `ai_api_key`, use `{"env": "MY_MODEL_API_KEY"}` to read a credential from the host environment.
+- Specialist reviews in competition mode use the policy at the PR head. To select a different policy file within that checkout, set `inputs.review_policy_file` in the shared config or per model. The run records the configured file, and the attempt summary records the effective policy digest and authorization when the specialist artifact is available.
+- To trial a policy on an unchanged historical PR, set the top-level `"policy_file": "../my-review-policy.json"`. This host file is resolved relative to the config and replaces `inputs.review_policy_file` for every model in the run. The runner snapshots it once, stages a copy after each pinned checkout, and records the snapshot's SHA-256 in `run.json`.
+- For Qwen 4 on ik_llama endpoints that require `off`, set `"ai_no_reasoning_effort": "off"` in that model's `inputs`. Keep `ai_reasoning_effort` set to the desired value for regular turns, such as `high`.
+- Set `evidence_providers_file` explicitly in the local config if you trust that file at the PR head and want to run its commands. The other review tools and live enrichment use the workflow settings.
+- `ready_url` is probed from the host. `ai_base_url` is used from inside Docker, so use a hostname or address that reaches the host server from your Docker engine. Readiness uses a successful HTTP response and sends no inference request.
+- Use a foreground `start` command as an argument list. An optional `stop` argument list runs before advancing to the next model. Without it, the runner terminates the foreground process. Set `cwd` relative to the config to run both commands from a different directory. Set `server_log` relative to that working directory to copy a separate server log after shutdown.
+- `attempts` defaults to one. The process stays up between attempts. `startup_timeout_sec` defaults to 300 and `review_timeout_sec` to 10800. For model-to-model comparisons, point any configured specialist, routing, and fallback model inputs at the same model being benchmarked.
+- Windows stays awake through the run. Set `shutdown_after_run` to `true` for the one-minute countdown with **Shut down now** and **Cancel**. Closing the window also cancels shutdown. The window appears after the final model is cleaned up, including when some review attempts failed.
+
+Results go under a timestamped directory inside `output_dir`. Start with `summary.json` for attempt status, timing, verdict, and available usage data. `grading/` contains the PR context and reviews keyed by anonymous run ID. Model folders contain console logs, step outputs, and per-attempt workspaces with the checked-out source and full reviewer artifacts. Allow disk space for a checkout per attempt. The container runs the review itself with live enrichment and tools, and omits the action's GitHub publishing stages.
 
 ## 🔧 Local model troubleshooting
 

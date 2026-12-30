@@ -104,6 +104,37 @@ def empty_snapshot() -> WaveSnapshot:
     )
 
 
+def test_followup_refill_can_reuse_a_finished_assignment_before_the_other_lane_finishes():
+    refilled = Event()
+    slow_started = Event()
+    starts = []
+
+    def factory(item, lease, snapshot):
+        starts.append(item.id)
+        def work():
+            if item.id == "slow":
+                slow_started.set()
+                assert refilled.wait(2), "free slot was never refilled"
+            elif starts.count("fast") == 2:
+                refilled.set()
+            else:
+                assert slow_started.wait(2)
+        return FakeSession(session_result(item.id, evidence_ids=(), statuses=()), before_result=work)
+
+    def refill(finished, running):
+        if len(starts) == 2 and [item.assignment_id for item in finished] == ["fast"]:
+            assert running == ("slow",)
+            return (assignment("fast"),)
+        return ()
+
+    scheduler = SessionScheduler(deadline=deadline(), session_factory=factory,
+                                 wave_snapshot=empty_snapshot(), concurrency=2, clock=FakeClock(0))
+    result = scheduler.run_wave((assignment("fast"), assignment("slow")), RunPhase.FOLLOWUP,
+                                refill=refill)
+    assert not result.failures
+    assert [item.assignment_id for item in result.results] == ["fast", "slow", "fast"]
+
+
 def scheduler_with_completion_order(order: tuple[str, ...]) -> SessionScheduler:
     completion = OrderedCompletion(order)
     results = {
@@ -249,6 +280,18 @@ def test_every_session_gets_same_wave_snapshot_and_phase_bounded_lease():
     assert received[0][0] is snapshot and received[1][0] is snapshot
     assert all(item[1].deadline_at == 70.0 for item in received)
     assert [item[2] for item in received] == [5.0, 5.0]
+
+
+def test_serial_initial_specialists_share_remaining_phase_time():
+    leases = []
+
+    def factory(item, lease, snapshot):
+        leases.append(lease.deadline_at)
+        return FakeSession(session_result(item.id, evidence_ids=(), statuses=()))
+
+    SessionScheduler(deadline=deadline(), session_factory=factory, wave_snapshot=empty_snapshot(),
+                     clock=FakeClock(20.0)).run_wave((assignment("S1"), assignment("S2")), RunPhase.INITIAL)
+    assert leases == [45., 70.]
 
 
 def test_default_concurrency_is_one_and_does_not_share_mutable_session_state():

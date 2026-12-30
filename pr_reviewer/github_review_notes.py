@@ -175,13 +175,18 @@ def _changed_file_set(changed_files: Iterable[object] | None) -> set[str]:
 def _diff_snapshot(diff_text: str) -> tuple[set[str], dict[str, set[int]]]:
     """Return changed paths and added RIGHT-side lines from a unified diff."""
 
+    return diff_snapshot_lines(str(diff_text or "").split("\n"))
+
+
+def diff_snapshot_lines(lines: Iterable[str]) -> tuple[set[str], dict[str, set[int]]]:
+    """Parse LF-delimited Git output, including source containing form feeds."""
     paths: set[str] = set()
     added: dict[str, set[int]] = {}
     current: str | None = None
     new_line = 0
     in_hunk = False
     pending_old_header = False
-    for raw in str(diff_text or "").splitlines():
+    for raw in lines:
         if raw.startswith("diff --git "):
             current = None
             in_hunk = False

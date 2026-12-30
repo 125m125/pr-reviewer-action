@@ -251,7 +251,7 @@ def test_specialist_session_runtime_inputs_have_exact_defaults_and_wiring():
         "specialist_phase_shares": '{"planning":10,"initial":60,"followup":20,"finalization":10}',
         "specialist_concurrency": "1",
         "specialist_max_sessions": "8",
-        "specialist_max_followup_sessions": "2",
+        "specialist_max_followup_sessions": "16",
         "specialist_max_model_turns_per_session": "64",
         "specialist_max_tool_calls_per_session": "128",
         "specialist_max_total_model_turns": "320",

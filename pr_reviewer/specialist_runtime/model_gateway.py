@@ -23,7 +23,8 @@ from pr_reviewer.tool_loop import (
     effective_intermediate_text,
     extract_intermediate_turn_parts,
 )
-from pr_reviewer.transport import is_model_endpoint_unavailable, run_chat_request
+from pr_reviewer.transport import ModelRequestError, is_model_endpoint_unavailable, run_chat_request
+from .callbacks import format_callback_error, mask_runtime_text
 from .performance import request_performance
 
 # ``transport`` adds scripts/ to sys.path before importing this module's
@@ -36,6 +37,22 @@ Transport = Callable[..., dict[str, Any]]
 _CANONICAL_EVIDENCE_ID = re.compile(r"(?<![\w-])evidence:[0-9a-f]{64}(?![\w-])")
 _EVIDENCE_HANDLE = re.compile(r"(?<![\w-])E-[0-9A-Z]{8,52}(?![\w-])")
 _HANDLE_ALPHABET = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", "0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+
+
+def is_context_limit_error(exc: BaseException) -> bool:
+    """Classify provider context pressure separately from format rejection."""
+    if isinstance(exc, (TimeoutError, KeyboardInterrupt)) or type(exc).__name__ == "CancelledError":
+        return False
+    text = format_callback_error(exc, limit=2_000)
+    if isinstance(exc, ModelRequestError):
+        if exc.timeout or exc.status in {401, 403}:
+            return False
+        text += "\n" + mask_runtime_text(exc.body, limit=2_000)
+    text = text.casefold()
+    return any(signal in text for signal in (
+        "exceed_context_size_error", "context_length_exceeded", "context size",
+        "maximum context", "prompt too long", "too many tokens",
+    ))
 
 
 def _rewrite_evidence_refs(value: Any, rewrite: Callable[[str], str]) -> Any:
@@ -337,6 +354,12 @@ class OpenAIModelGateway:
                 measured = request_performance(response.get("usage"), response.get("timings"))
                 with self._performance_lock:
                     measurement.update(measured)
+                if response.get("error"):
+                    error = ModelRequestError(
+                        "model provider returned an error", body=json.dumps(response["error"]),
+                    )
+                    if is_context_limit_error(error):
+                        raise error
             return response
 
         def unstructured_retry() -> dict[str, Any]:
@@ -351,7 +374,7 @@ class OpenAIModelGateway:
             try:
                 return post(candidate)
             except Exception as final_exc:
-                if is_model_endpoint_unavailable(final_exc):
+                if is_model_endpoint_unavailable(final_exc) or is_context_limit_error(final_exc):
                     raise
                 final_error = mask_secrets(str(final_exc))[:1000]
                 raise RuntimeError(
@@ -367,7 +390,7 @@ class OpenAIModelGateway:
         except Exception as exc:
             usable = False
             original_error = mask_secrets(str(exc))[:1000]
-            if is_model_endpoint_unavailable(exc):
+            if is_model_endpoint_unavailable(exc) or is_context_limit_error(exc):
                 raise
             if not allow_fallbacks:
                 raise
@@ -389,7 +412,7 @@ class OpenAIModelGateway:
             try:
                 response = post(fallback)
             except Exception as exc:
-                if "response_format" not in payload:
+                if "response_format" not in payload or is_context_limit_error(exc):
                     raise
                 original_error = original_error or mask_secrets(str(exc))[:1000]
                 response = unstructured_retry()

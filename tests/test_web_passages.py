@@ -57,6 +57,27 @@ def select(doc, terms, budget=4000, fragment=None):
         max_bytes=budget, check_deadline=lambda: None)
 
 
+@pytest.mark.parametrize("terms, expected", [
+    (("configure it",), "Configure it in the project."),
+    (("missing term",), "### ImplicitUsings"),
+    (None, "### ImplicitUsings"),
+])
+def test_missing_anchor_falls_back_to_literal_passages(terms, expected):
+    doc = web_passages.normalize_document(
+        "### ImplicitUsings\nDefault property.\n\n### Configure it\nConfigure it in the project.\n\n"
+        "### Unrelated\nAnother feature.",
+        "text/markdown", check_deadline=lambda: None,
+    )
+    result = select(doc, terms, fragment="implicitusings")
+    assert expected in result.content
+    assert "Another feature." not in result.content
+    assert result.selection["returned_matches"] > 0
+    assert "unresolved" in " ".join(result.selection["limitations"])
+    no_match = select(doc, None, fragment="missing-anchor")
+    assert no_match.content == ""
+    assert no_match.selection["matched_lines"] == 0
+
+
 def test_both_matching_siblings_promote_parent_if_it_fits():
     result = select(document('permissions-like.md'), ('artifacts',))
     assert 'This introduction qualifies both operations.' in result.content

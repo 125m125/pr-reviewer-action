@@ -75,6 +75,7 @@ class ReviewNoteKind(str, Enum):
     FINDING = "finding"
     VERIFICATION_REQUEST = "verification_request"
     SOURCE_ACCESS_REQUEST = "source_access_request"
+    PROJECT_POLICY_SUGGESTION = "project_policy_suggestion"
 
 
 class InvestigationLeadStatus(str, Enum):
@@ -107,6 +108,8 @@ class InvestigationLead:
     attempt_count: int = 0
     last_evidence_delta: int = 0
     last_outcome: str = ""
+    supporting_paths: tuple[str, ...] = ()
+    investigation_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -160,6 +163,11 @@ class CoverageObligation:
         """Compatibility alias for the required evidence categories."""
         return self.required_evidence_categories
 
+    @property
+    def follows_owner_paths(self) -> bool:
+        """These checks follow the changed paths if an owner delegates part of its scope."""
+        return self.origin in {"component", "remainder-check"}
+
 
 @dataclass(frozen=True)
 class SpecialistAssignment:
@@ -194,8 +202,10 @@ class SessionCheckpoint:
     obligation_statuses: tuple[tuple[str, ObligationStatus], ...] = ()
     invariants_evaluated: tuple[str, ...] = ()
     unknowns: tuple[str, ...] = ()
-    proposed_next_actions: tuple[str, ...] = ()
     obligation_assessments: tuple[object, ...] = ()
+
+
+CHANGE_RELATIONSHIPS = ("uncertain", "introduced", "exacerbated", "pre_existing")
 
 
 @dataclass(frozen=True)
@@ -218,6 +228,8 @@ class CandidateFinding:
     contributor_candidate_ids: tuple[str, ...] = ()
     controller_root_fingerprint: str = ""
     investigation_lead_id: str = ""
+    investigation_id: str = ""
+    change_relationship: str = "uncertain"
 
 
 @dataclass(frozen=True)
